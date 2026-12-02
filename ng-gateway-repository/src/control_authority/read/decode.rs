@@ -3,13 +3,13 @@
 use crate::{
     control_operation::{positive, ControlError},
     native_text::{self, TextError},
+    persistence::control_verification,
 };
 use chrono::{DateTime, Utc};
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{
-    domain::control::{
-        ControlAuthority, ControlAuthorityEvent, ControlRouteBinding, ControlVerificationState,
-    },
+#[cfg(test)]
+use ng_gateway_domain::domain::control::ControlAuthorityEvent;
+use ng_gateway_domain::{
+    domain::control::{ControlAuthority, ControlRouteBinding, ControlVerificationState},
     json_copy,
 };
 use ng_gateway_runtime::{
@@ -80,6 +80,7 @@ impl<'a> Receiving<'a> {
     }
 
     /// Complete every original event field in append-order history before publishing it.
+    #[cfg(test)]
     pub(in crate::control_authority) fn event(
         &mut self,
         row: &QueryResult,
@@ -216,8 +217,8 @@ impl<'a> Receiving<'a> {
             .budget()
             .reserve(peak)
             .ok_or(ControlError::ReceivingCapacity)?;
-        match row.try_get("", "state") {
-            Ok(value) => Ok(value),
+        match row.try_get::<control_verification::ControlVerificationState>("", "state") {
+            Ok(value) => Ok(value.into()),
             Err(error) => {
                 let retained = match &error {
                     DbErr::Type(text) => text.capacity(),
@@ -252,7 +253,7 @@ fn text_peak(bytes: usize) -> Result<usize, ControlError> {
 /// Preserve native storage failures; only the selected receiver's admission has a new unit error.
 fn text_error(error: TextError) -> ControlError {
     match error {
-        TextError::Storage(StorageError::DBError(error)) => error.into(),
-        TextError::Storage(_) | TextError::Capacity => ControlError::ReceivingCapacity,
+        TextError::Database(error) => error.into(),
+        TextError::Capacity => ControlError::ReceivingCapacity,
     }
 }

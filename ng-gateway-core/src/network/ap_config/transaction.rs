@@ -1,11 +1,13 @@
 //! One admitted native callback owns publication, exact rollback and durable uncertainty.
 
 use super::PreparedApConfig;
-use ng_gateway_error::{
-    network::{ApChangeEvidence, ApFileFault, ApFileStage},
-    NGError, NGResult,
+use ng_gateway_domain::{
+    error::{
+        network::{ApChangeEvidence, ApFileFault, ApFileStage},
+        NGError, NGResult,
+    },
+    web::input::RequestInput,
 };
-use ng_gateway_models::web::input::RequestInput;
 use std::{
     fs::{self, File, OpenOptions},
     future::Future,
@@ -88,19 +90,17 @@ impl<'a> Applied<'a> {
         prepared: &'a PreparedApConfig,
         context: &'a RequestInput<()>,
     ) -> NGResult<Self> {
-        context
-            .check()
-            .map_err(crate::network::platform::input_failure)?;
+        context.check().map_err(NGError::network_admission)?;
         prepared
             .owner
             .check_output()
-            .map_err(crate::network::platform::input_failure)?;
+            .map_err(NGError::network_admission)?;
         if !context
             .origin()
             .allocation_budget()
             .is_same_domain(prepared.owner.allocation_budget())
         {
-            return Err(crate::network::platform::input_failure(
+            return Err(NGError::network_admission(
                 io::ErrorKind::InvalidInput.into(),
             ));
         }
@@ -176,7 +176,7 @@ impl<'a> Applied<'a> {
         self.context
             .check()
             .and_then(|()| self.prepared.owner.check_output())
-            .map_err(crate::network::platform::input_failure)
+            .map_err(NGError::network_admission)
     }
 
     /// A fixed intent is durable before target mutations; no DOM or late diagnostic allocation.

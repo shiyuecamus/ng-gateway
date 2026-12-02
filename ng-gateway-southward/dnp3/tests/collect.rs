@@ -1,3 +1,4 @@
+#[path = "support/common.rs"]
 mod common;
 
 use anyhow::{bail, Context};
@@ -21,7 +22,7 @@ use std::{sync::Arc, time::Duration};
 /// - Analog Input (Group 30, Index 0)
 #[tokio::test]
 #[ignore]
-async fn dnp3_connect_and_recv_data() -> anyhow::Result<()> {
+async fn manual_dnp3_stream() -> anyhow::Result<()> {
     init_tracing();
 
     let host = std::env::var("NG_DNP3_MANUAL_HOST")
@@ -61,7 +62,7 @@ async fn dnp3_connect_and_recv_data() -> anyhow::Result<()> {
     let mut conn_rx = driver.subscribe_connection_state();
     let wait_connect = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if conn_rx.borrow().is_connected() {
+            if conn_rx.borrow().phase.is_connected() {
                 break;
             }
             if conn_rx.changed().await.is_err() {

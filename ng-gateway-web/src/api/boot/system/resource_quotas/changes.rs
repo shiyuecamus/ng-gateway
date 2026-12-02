@@ -1,39 +1,39 @@
 //! Persist each confirmed TOML edit before publishing it to the original live owner.
 
-use super::{audit_permission, configure_permission, LiveQuota};
+use super::{super::SettingsRead, audit_permission, configure_permission, LiveQuota};
 use crate::{
     ingress::{RequestArrival, RequestJson},
     middleware::RequestContext,
-    AppState,
+    response::{error::WebError, WebResponse, WebResult},
+    ManagementServices,
 };
 use actix_web::web;
-use ng_gateway_common::{
-    settings::resource_quotas::{PreparedQuotaPolicy, QuotaFileWriter},
-    NGAppContext,
-};
-use ng_gateway_error::{auth::AuthError, web::WebError, WebResult};
-use ng_gateway_models::{
+use ng_gateway_common::settings::resource_quotas::{PreparedQuotaPolicy, QuotaFileWriter};
+use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
     domain::resource_quota::{
-        GlobalQuotaPatch, QuotaAmount, QuotaApplyContext,
+        GlobalQuotaPatch, QuotaAmount,
         QuotaChangePhase::{
             Applied, DesiredCommitted, PermissionRevoked, Prepared, RecoveryRequired,
             SourceConflict,
         },
-        QuotaChangeReceipt, QuotaChangeRequest, QuotaPublicationGrant,
+        QuotaChangeReceipt, QuotaChangeRequest,
     },
-    web::{input::RequestInput, WebResponse},
+    error::auth::AuthError,
+    ports::{
+        quota_journal::{QuotaChange, QuotaIntent, QuotaIntentFamily, QuotaSelection},
+        runtime_quotas::{QuotaApplyContext, QuotaPublicationGrant},
+    },
+    web::input::RequestInput,
 };
-use ng_gateway_repository::resource_quota::{QuotaChange, QuotaIntent};
-use sea_orm::DatabaseConnection;
-use std::sync::Arc;
 use uuid::Uuid;
 
 /// Apply one stable request through the original bounded HTTP task owner.
 pub(in crate::api::boot::system) async fn change<P: LiveQuota>(
     arrival: RequestArrival,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
+    settings: web::Data<SettingsRead>,
     input: RequestJson<QuotaChangeRequest<P>>,
 ) -> RequestInput<WebResult<WebResponse<QuotaChangeReceipt<P>>>> {
     let input = input.into_inner();
@@ -43,7 +43,7 @@ pub(in crate::api::boot::system) async fn change<P: LiveQuota>(
     let native = arrival.clone();
     arrival
         .run_input(input, move |request, witness| async move {
-            apply(&native, &witness, &state, &principal, request)
+            apply(&native, &witness, &state, &settings, &principal, request)
                 .await
                 .map(WebResponse::ok)
         })
@@ -51,20 +51,20 @@ pub(in crate::api::boot::system) async fn change<P: LiveQuota>(
 }
 
 /// Read a durable receipt without requesting a runtime effect.
-pub(in crate::api::boot::system) async fn status<P: GlobalQuotaPatch>(
+pub(in crate::api::boot::system) async fn status<P: QuotaIntentFamily>(
     path: web::Path<Uuid>,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<WebResponse<QuotaChangeReceipt<P>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let db = ng_gateway_repository::get_db_connection().await?;
-    let operation = QuotaChange::<P>::get(&db, path.into_inner())
+    let operation = state
+        .read_quota_changes()?
+        .read::<P>(QuotaSelection::Operation(path.into_inner()))
         .await?
         .ok_or_else(missing_change)?;
     if operation.actor_id() != principal.user_id {
         let allowed = state
-            .gateway
-            .authentication()
+            .authentication
             .authorize(
                 principal.user_id,
                 principal.credential_generation,
@@ -79,14 +79,19 @@ pub(in crate::api::boot::system) async fn status<P: GlobalQuotaPatch>(
 }
 
 /// Recover the current caller's operation identity after a lost HTTP acknowledgement.
-pub(in crate::api::boot::system) async fn find_by_request<P: GlobalQuotaPatch>(
+pub(in crate::api::boot::system) async fn find_by_request<P: QuotaIntentFamily>(
     path: web::Path<Uuid>,
     context: RequestContext,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<WebResponse<Option<QuotaChangeReceipt<P>>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let db = ng_gateway_repository::get_db_connection().await?;
-    let operation =
-        QuotaChange::<P>::for_request(&db, principal.user_id, path.into_inner()).await?;
+    let operation = state
+        .read_quota_changes()?
+        .read::<P>(QuotaSelection::Request {
+            actor_id: principal.user_id,
+            request_id: path.into_inner(),
+        })
+        .await?;
     Ok(WebResponse::ok(
         operation.map(|change| change.receipt().clone()),
     ))
@@ -118,7 +123,8 @@ pub(super) async fn current_grant(
 async fn apply<P: LiveQuota>(
     native: &RequestArrival,
     witness: &RequestInput<()>,
-    state: &AppState,
+    state: &ManagementServices,
+    settings: &SettingsRead,
     principal: &AuthenticatedPrincipal,
     request: QuotaChangeRequest<P>,
 ) -> WebResult<QuotaChangeReceipt<P>> {
@@ -132,14 +138,16 @@ async fn apply<P: LiveQuota>(
     let _settings_guard = super::super::SYSTEM_SETTINGS_PATCH_LOCK
         .try_lock()
         .map_err(|_| WebError::TooManyRequests)?;
-    let authority = state.gateway.authentication();
-    current_grant(authority.as_ref(), principal, &configure_permission()).await?;
-    let (settings, db) = {
-        let ctx = NGAppContext::instance().await?;
-        (ctx.settings().clone(), ctx.db_manager()?.get_connection()?)
-    };
-    let previous =
-        QuotaChange::<P>::for_request(&db, principal.user_id, request.request_id).await?;
+    let authority = state.authentication.as_ref();
+    current_grant(authority, principal, &configure_permission()).await?;
+    let settings = settings.current()?.clone();
+    let previous = state
+        .quota_changes
+        .read::<P>(QuotaSelection::Request {
+            actor_id: principal.user_id,
+            request_id: request.request_id,
+        })
+        .await?;
     if let Some(previous) = &previous {
         if previous.intent.edit != request.edit {
             return Err(WebError::Conflict(
@@ -156,7 +164,7 @@ async fn apply<P: LiveQuota>(
     // Preserve the source's actual file and parse backing until this complete
     // request retires, including any prepared bytes shared between native phases.
     native.reserve_quota_source(witness)?;
-    let owner = state.gateway.as_ref();
+    let owner = state.runtime_quotas.as_ref();
     let writer = native
         .blocking(witness.context(), settings, |settings| {
             QuotaFileWriter::open(&settings).map_err(WebError::from)
@@ -198,7 +206,7 @@ async fn apply<P: LiveQuota>(
             ));
         }
         P::validate_live_capacity(owner, &prepared.desired())?;
-        current_grant(authority.as_ref(), principal, &configure_permission()).await?;
+        current_grant(authority, principal, &configure_permission()).await?;
         let intent = QuotaIntent {
             source_id: prepared.source_id(),
             source_after: prepared.after_hash().to_owned(),
@@ -206,8 +214,10 @@ async fn apply<P: LiveQuota>(
             desired: prepared.desired(),
             edit: request.edit,
         };
-        let operation =
-            QuotaChange::<P>::prepare(&db, principal.user_id, request.request_id, intent).await?;
+        let operation = state
+            .quota_changes
+            .prepare(principal.user_id, request.request_id, intent)
+            .await?;
         (operation, FileWork::NeedsWrite(prepared))
     };
     let writer = match pending {
@@ -219,7 +229,7 @@ async fn apply<P: LiveQuota>(
                 operation.intent.edit.expected_policy_revision,
             ) || !P::has_policy(&running, &operation.intent.previous)
             {
-                operation.advance(&db, SourceConflict, None).await?;
+                operation.advance(SourceConflict, None).await?;
                 return Ok(operation.receipt().clone());
             }
             if !facts.accepting {
@@ -229,8 +239,7 @@ async fn apply<P: LiveQuota>(
             match persist(
                 native,
                 witness,
-                &db,
-                authority.as_ref(),
+                authority,
                 principal,
                 &mut operation,
                 prepared,
@@ -243,12 +252,12 @@ async fn apply<P: LiveQuota>(
         }
         FileWork::AlreadySaved(writer) => writer,
         FileWork::Conflict => {
-            operation.advance(&db, SourceConflict, None).await?;
+            operation.advance(SourceConflict, None).await?;
             return Ok(operation.receipt().clone());
         }
     };
     if operation.receipt().phase != DesiredCommitted {
-        operation.advance(&db, DesiredCommitted, None).await?;
+        operation.advance(DesiredCommitted, None).await?;
     }
     let (_writer, policy) = native
         .blocking(
@@ -261,10 +270,10 @@ async fn apply<P: LiveQuota>(
         )
         .await?;
     if policy != operation.intent.desired {
-        operation.advance(&db, SourceConflict, None).await?;
+        operation.advance(SourceConflict, None).await?;
         return Ok(operation.receipt().clone());
     }
-    let grant = current_grant(authority.as_ref(), principal, &configure_permission()).await?;
+    let grant = current_grant(authority, principal, &configure_permission()).await?;
     let running = P::sample(owner)?;
     let facts = P::facts(&running);
     if !facts.accepting {
@@ -302,7 +311,7 @@ async fn apply<P: LiveQuota>(
         }
         actual.witness
     };
-    operation.advance(&db, Applied, Some(applied)).await?;
+    operation.advance(Applied, Some(applied)).await?;
     Ok(operation.receipt().clone())
 }
 
@@ -345,7 +354,6 @@ fn resume_file<P: GlobalQuotaPatch>(
 async fn persist<P: GlobalQuotaPatch>(
     native: &RequestArrival,
     witness: &RequestInput<()>,
-    db: &DatabaseConnection,
     authority: &dyn AuthenticationAuthority,
     principal: &AuthenticatedPrincipal,
     operation: &mut QuotaChange<P>,
@@ -354,7 +362,7 @@ async fn persist<P: GlobalQuotaPatch>(
     let grant = match current_grant(authority, principal, &configure_permission()).await {
         Ok(grant) => grant,
         Err(error @ (WebError::Unauthorized | WebError::Forbidden(_))) => {
-            operation.advance(db, PermissionRevoked, None).await?;
+            operation.advance(PermissionRevoked, None).await?;
             return Err(error);
         }
         Err(error) => return Err(error),
@@ -367,14 +375,14 @@ async fn persist<P: GlobalQuotaPatch>(
     match result {
         Ok(writer) => Ok(Some(writer)),
         Err(error @ (WebError::Unauthorized | WebError::Forbidden(_))) => {
-            operation.advance(db, PermissionRevoked, None).await?;
+            operation.advance(PermissionRevoked, None).await?;
             Err(error)
         }
         Err(error) => {
             let operation_id = operation.receipt().operation_id;
             tracing::warn!(%operation_id, %error, "Quota configuration persistence needs recovery");
             if operation.receipt().phase == Prepared {
-                operation.advance(db, RecoveryRequired, None).await?;
+                operation.advance(RecoveryRequired, None).await?;
             }
             Ok(None)
         }
@@ -389,7 +397,7 @@ fn missing_change() -> WebError {
 mod tests {
     use super::*;
     use ng_gateway_common::settings::resource_quotas::configuration;
-    use ng_gateway_models::{
+    use ng_gateway_domain::{
         domain::resource_quota::{ExtensionStoreQuotaPatch, QuotaEdit},
         settings::Settings,
     };

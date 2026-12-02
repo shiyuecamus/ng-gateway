@@ -73,10 +73,11 @@ impl SouthwardModelConverter for EthernetIpConverter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_gateway_models::value::data_type::DataType;
     use ng_gateway_sdk::{
         southward::{
             model::{ConnectionPolicy, Parameter},
-            types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+            types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         },
         transform::Transform,
     };

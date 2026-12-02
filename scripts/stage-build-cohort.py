@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy the 15 artifacts of one completed xtask build into a private package payload."""
+"""Copy the artifacts of one completed xtask build into a private package payload."""
 
 import argparse
 from collections import Counter
@@ -18,6 +18,7 @@ MANIFEST = "ng-plugin-build-manifest.json"
 CHECKSUMS = "ng-plugin-build-payload.sha256"
 MANIFEST_LIMIT = 64 * 1024
 PAYLOAD_COUNTS = Counter({"bin": 1, "drivers": 10, "plugins": 4})
+SDK_REFERENCE_COUNTS = Counter({"bin": 1, "drivers": 1, "plugins": 1})
 
 
 @contextmanager
@@ -33,7 +34,7 @@ def is_sha256(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def payload_manifest(source, target):
+def payload_manifest(source, target, sdk_reference):
     with open_regular(source / MANIFEST) as stream:
         raw = stream.read(MANIFEST_LIMIT + 1)
     if len(raw) > MANIFEST_LIMIT:
@@ -42,9 +43,10 @@ def payload_manifest(source, target):
     if not isinstance(manifest, dict) or not is_sha256(manifest.get("build_id")):
         raise ValueError("Invalid SDK build identity")
     artifacts = manifest.get("artifacts")
-    if not isinstance(artifacts, list) or len(artifacts) != sum(PAYLOAD_COUNTS.values()):
-        raise ValueError("Package requires one gateway, 10 drivers and four plugins")
     suffix = "so" if TARGETS[target][0] == "Linux" else "dylib"
+    expected = SDK_REFERENCE_COUNTS if sdk_reference else PAYLOAD_COUNTS
+    if not isinstance(artifacts, list) or len(artifacts) != sum(expected.values()):
+        raise ValueError("Build manifest artifact count differs from the selected package")
     names = re.compile(rf"libng_(driver|plugin)_[a-z0-9_]+\.{suffix}")
     counts, files = Counter(), {}
     for row in artifacts:
@@ -64,8 +66,14 @@ def payload_manifest(source, target):
             path = Path(owner) / "builtin" / name
         counts[owner] += 1
         files[name] = (path, digest)
-    if counts != PAYLOAD_COUNTS:
-        raise ValueError("Package requires one gateway, 10 drivers and four plugins")
+    if counts != expected:
+        raise ValueError("Host, driver and plugin counts differ from the selected package")
+    if sdk_reference and set(files) != {
+        "ng-gateway-bin",
+        f"libng_driver_modbus.{suffix}",
+        f"libng_plugin_thingsboard.{suffix}",
+    }:
+        raise ValueError("SDK reference requires the Modbus driver and ThingsBoard plugin")
     return manifest["build_id"], raw, files
 
 
@@ -86,10 +94,10 @@ def copy_verified(source, destination, target, expected):
     destination.chmod(0o755)
 
 
-def stage(source, output, target):
+def stage(source, output, target, *, sdk_reference=False):
     if output.exists() or output.is_symlink():
         raise ValueError(f"Package payload already exists: {output}")
-    build_id, manifest, files = payload_manifest(source, target)
+    build_id, manifest, files = payload_manifest(source, target, sdk_reference)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".gateway-cohort-", dir=output.parent) as temporary:
         payload = Path(temporary) / "payload"
@@ -113,9 +121,11 @@ def main():
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--target", required=True, choices=sorted(TARGETS))
+    parser.add_argument("--sdk-reference", action="store_true",
+                        help="stage the exact host, Modbus and ThingsBoard reference cohort")
     args = parser.parse_args()
     try:
-        stage(args.source, args.output, args.target)
+        stage(args.source, args.output, args.target, sdk_reference=args.sdk_reference)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

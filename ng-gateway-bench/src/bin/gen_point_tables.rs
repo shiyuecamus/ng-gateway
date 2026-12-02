@@ -1,24 +1,17 @@
+#[path = "support/template_metadata.rs"]
+mod template_metadata;
+
 use anyhow::Context;
 use clap::Parser;
-use ng_gateway_sdk::ui_schema::{DriverSchemas, FlattenEntity, TemplateMetadata, UiDataType};
+use ng_gateway_sdk::ui_schema::{FlattenEntity, TemplateMetadata, UiDataType};
 use rust_xlsxwriter::{workbook::Workbook, Color, Format, FormatPattern};
 use serde_json::Value as Json;
 use std::{
     collections::HashMap,
-    ffi::CStr,
     fs,
-    os::raw::c_char,
     path::{Path, PathBuf},
-    ptr, slice,
     time::Instant,
 };
-
-// Link exactly one driver crate to provide the FFI symbols.
-// See ng-gateway-bench/Cargo.toml feature notes about duplicate symbols.
-#[cfg(feature = "modbus")]
-use ng_driver_modbus as _;
-#[cfg(feature = "opcua")]
-use ng_driver_opcua as _;
 
 /// Generate benchmark Excel point tables for `FlattenEntity::DevicePoints`.
 ///
@@ -169,12 +162,6 @@ impl ScenarioPreset {
     }
 }
 
-// FFI symbols exported by exactly one linked driver (see `ng-gateway-bench` feature flags).
-extern "C" {
-    fn ng_driver_metadata_json_ptr(out_ptr: *mut *const u8, out_len: *mut usize);
-    fn ng_driver_type() -> *const c_char;
-}
-
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
@@ -183,8 +170,8 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     let t0 = Instant::now();
-    let schemas = load_driver_schemas_from_ffi().context("load driver schemas from ffi")?;
-    let driver_type = unsafe { cstr_to_string(ng_driver_type()) };
+    let (driver_type, schemas) =
+        template_metadata::driver_schemas().context("load linked driver schemas")?;
     let t_schemas = t0.elapsed();
 
     tracing::info!(
@@ -251,11 +238,11 @@ fn main() -> anyhow::Result<()> {
         );
 
         for ch in 1..=channels {
-            let out_path = build_output_path(&cli.out_dir, &driver_type, ch, scenario_id);
+            let out_path = build_output_path(&cli.out_dir, driver_type, ch, scenario_id);
             write_device_points_workbook(&WriteDevicePointsParams {
                 path: &out_path,
                 locale: &cli.locale,
-                driver_type: &driver_type,
+                driver_type,
                 template: &template,
                 channel_index_1based: ch,
                 devices_per_channel,
@@ -581,26 +568,6 @@ fn must_col(map: &HashMap<&str, usize>, key: &str) -> anyhow::Result<usize> {
     map.get(key)
         .copied()
         .with_context(|| format!("missing required column key: {key}"))
-}
-
-/// Load `DriverSchemas` from the driver-exported metadata JSON bytes.
-fn load_driver_schemas_from_ffi() -> anyhow::Result<DriverSchemas> {
-    let mut ptr: *const u8 = ptr::null();
-    let mut len: usize = 0;
-    unsafe { ng_driver_metadata_json_ptr(&mut ptr as *mut *const u8, &mut len as *mut usize) };
-    if ptr.is_null() || len == 0 {
-        anyhow::bail!("driver returned empty metadata json");
-    }
-    let bytes = unsafe { slice::from_raw_parts(ptr, len) };
-    Ok(serde_json::from_slice::<DriverSchemas>(bytes)?)
-}
-
-/// Convert a C string pointer into a Rust `String`.
-fn cstr_to_string(ptr: *const c_char) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(ptr).to_string_lossy().to_string() }
 }
 
 #[cfg(all(test, feature = "opcua"))]

@@ -4,10 +4,8 @@
 //! - `ThingsBoardConnector`: implements SDK `Connector` and is constructed via `ThingsBoardConnector::new(ctx)`.
 //! - `connect()`: performs credential loading/provisioning and creates an MQTT client + event loop.
 
-use super::config::ProvisionMethod;
-use super::protocol_store::live::checkpoint_error;
 use super::{
-    config::{ConnectionConfig, PublishLimits, ThingsBoardPluginConfig},
+    config::{ConnectionConfig, ProvisionMethod, PublishLimits, ThingsBoardPluginConfig},
     handle::ThingsBoardHandle,
     handlers::{
         handle_device_rpc_request, handle_gateway_device_attributes, handle_gateway_rpc,
@@ -16,6 +14,7 @@ use super::{
     identity::ClientIdentities,
     incoming::MessageInput,
     mqtt::connect_mqtt_client,
+    protocol_store::live::checkpoint_error,
     provision::{
         attempt::ProvisionAttempt,
         store::{unknown, CredentialStore},
@@ -25,24 +24,24 @@ use super::{
     tls_transport::{Preparation, PreparedTransport},
     topics::Topics,
 };
-use ng_gateway_runtime::{
+use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
-};
-use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     mqtt::router::MessageRouter,
-    northward::{extension::ExtensionStore, NorthwardIngress, NorthwardInitContext},
+    northward::event_ingress::NorthwardEventSender,
+    northward::{extension::ExtensionStore, NorthwardInitContext},
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
+
 use std::{
     sync::{atomic::AtomicBool, Arc},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 /// ThingsBoard supervised connector (constructed from init context, no I/O).
@@ -54,7 +53,7 @@ pub struct ThingsBoardConnector {
     extension_store: Arc<dyn ExtensionStore>,
     app_id: i32,
     app_name: String,
-    events_tx: mpsc::Sender<NorthwardIngress>,
+    events_tx: NorthwardEventSender,
     router: Arc<MessageRouter>,
     identities: Arc<ClientIdentities>,
     credentials_gate: Arc<Mutex<()>>,
@@ -84,7 +83,7 @@ impl ThingsBoardConnector {
             app_id: ctx.app_id,
             app_name: ctx.app_name,
             events_tx: ctx.events_tx,
-            router: Arc::new(MessageRouter::new()),
+            router: Arc::new(MessageRouter::default()),
             identities: Arc::new(ClientIdentities::default()),
             credentials_gate: Arc::new(Mutex::new(())),
             registration_uncertain: Arc::new(AtomicBool::new(false)),
@@ -432,42 +431,58 @@ impl Connector for ThingsBoardConnector {
 mod tests {
     use super::ThingsBoardConnector;
     use crate::{
-        config::{CommunicationConfig, ConnectionConfig, ThingsBoardPluginConfig},
+        config::{CommunicationConfig, ConnectionConfig, ProvisionMethod, ThingsBoardPluginConfig},
         identity::tests::MemoryStore,
     };
-    use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{
+        admission::ByteBudget,
+        error::{NorthwardError, NorthwardResult},
         northward::{
-            model::PointMeta,
-            runtime_api::{NorthwardRuntimeApi, ScopeChange},
+            model::PointSnapshot,
+            runtime_api::{NorthwardRuntimeApi, PointChanges, PointList, ScopeChanges},
             NorthwardInitContext,
         },
         retry::RetryPolicy,
-        southward::RuntimeDelta,
-        supervision::{observer::NoopObserverFactory, protocol::Connector},
+        supervision::{
+            observer::NoopObserverFactory,
+            protocol::Connector,
+            r#loop::{SupervisorLoop, SupervisorParams},
+            state::Phase,
+        },
     };
-    use std::{error::Error, sync::Arc};
+
+    use std::{
+        error::Error,
+        sync::{atomic::Ordering, Arc},
+    };
     use tokio::{
-        io::AsyncReadExt,
-        sync::{broadcast, mpsc},
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::mpsc,
+        time::{timeout, Duration},
     };
 
     struct UnusedRuntime;
     impl NorthwardRuntimeApi for UnusedRuntime {
-        fn get_point_meta(&self, _: i32) -> Option<Arc<PointMeta>> {
+        fn get_point_meta(&self, _: i32) -> NorthwardResult<Option<PointSnapshot>> {
             panic!("constructor must not read runtime metadata")
         }
-        fn get_point_meta_by_path(&self, _: &str, _: &str, _: &str) -> Option<Arc<PointMeta>> {
+        fn get_point_meta_by_path(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> NorthwardResult<Option<PointSnapshot>> {
             panic!("constructor must not resolve runtime paths")
         }
-        fn subscribe_runtime_delta(&self) -> broadcast::Receiver<RuntimeDelta> {
-            panic!("constructor must not attach runtime streams")
+        fn subscribe_point_changes(&self) -> NorthwardResult<PointChanges> {
+            Err(NorthwardError::NotConnected)
         }
-        fn list_point_meta(&self) -> Vec<Arc<PointMeta>> {
+        fn list_point_meta(&self) -> NorthwardResult<PointList> {
             panic!("constructor must not enumerate runtime metadata")
         }
-        fn subscribe_scope_changes(&self) -> broadcast::Receiver<ScopeChange> {
-            panic!("constructor must not attach scope streams")
+        fn subscribe_scope_changes(&self) -> NorthwardResult<ScopeChanges> {
+            Err(NorthwardError::NotConnected)
         }
     }
 
@@ -488,7 +503,7 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             }),
-            events_tx: events,
+            events_tx: events.into(),
             runtime: Arc::new(UnusedRuntime),
             retry_policy: RetryPolicy::default(),
             observer_factory: Arc::new(NoopObserverFactory),
@@ -527,17 +542,6 @@ mod tests {
     #[tokio::test]
     async fn supervisor_provisions_once_then_reuses_confirmed_credentials_and_joins_stop(
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        use crate::config::ProvisionMethod;
-        use ng_gateway_sdk::supervision::{
-            r#loop::{SupervisorLoop, SupervisorParams},
-            state::Phase,
-        };
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-            time::{timeout, Duration},
-        };
-
         timeout(Duration::from_secs(15),async {
             let listener=TcpListener::bind("127.0.0.1:0").await?;let port=listener.local_addr()?.port();
             let peer=tokio::spawn(async move {
@@ -578,7 +582,7 @@ mod tests {
                 let (events,_receiver)=mpsc::channel(1);
                 let connector=<ThingsBoardConnector as Connector>::new(NorthwardInitContext {
                     allocation_budget:original.clone(),extension_store:Arc::clone(&store),app_id:1,app_name:"supervisor-bootstrap".into(),config:Arc::clone(&config) as Arc<dyn ng_gateway_sdk::northward::PluginConfig>,
-                    events_tx:events,runtime:Arc::new(UnusedRuntime),retry_policy:RetryPolicy::default(),observer_factory:Arc::new(NoopObserverFactory),
+                    events_tx: events.into(),runtime:Arc::new(UnusedRuntime),retry_policy:RetryPolicy::default(),observer_factory:Arc::new(NoopObserverFactory),
                 }).await?;
                 let (supervisor,mut state)=SupervisorLoop::new_noop(connector,SupervisorParams::default(),None);let supervisor=Arc::new(supervisor);let handle=Arc::clone(&supervisor).start();
                 loop {let phase=state.borrow().phase;if phase==Phase::Connected {break;}assert_ne!(phase,Phase::Failed,"unexpected supervisor failure: {:?}",state.borrow());state.changed().await?;}
@@ -596,17 +600,6 @@ mod tests {
     #[tokio::test]
     async fn uncertain_marker_or_lost_response_never_replays_registration_after_recreation(
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        use crate::config::ProvisionMethod;
-        use ng_gateway_sdk::supervision::{
-            r#loop::{SupervisorLoop, SupervisorParams},
-            state::Phase,
-        };
-        use std::sync::atomic::Ordering;
-        use tokio::{
-            io::AsyncWriteExt,
-            net::TcpListener,
-            time::{timeout, Duration},
-        };
         timeout(Duration::from_secs(15), async {
             for failure in 0..4 {
                 let marker_unknown = failure == 1;
@@ -706,7 +699,7 @@ mod tests {
                             app_name: "uncertain-registration".into(),
                             config: Arc::clone(&config)
                                 as Arc<dyn ng_gateway_sdk::northward::PluginConfig>,
-                            events_tx: events,
+                            events_tx: events.into(),
                             runtime: Arc::new(UnusedRuntime),
                             retry_policy: RetryPolicy::default(),
                             observer_factory: Arc::new(NoopObserverFactory),

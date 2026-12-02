@@ -5,12 +5,13 @@ publish = { workspace = true }
 version = { workspace = true }
 rust-version = { workspace = true }
 
+[features]
+phase01-observation = ["ng-gateway-native/phase01-observation"]
+
 # Local
 [dependencies.ng-gateway-error]
 workspace = true
-[dependencies.ng-gateway-storage]
-workspace = true
-[dependencies.ng-gateway-models]
+[dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-common]
 workspace = true
@@ -19,7 +20,7 @@ workspace = true
 [dependencies.ng-gateway-repository]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.0.0-boot"
+version = "=0.2.0"
 
 [dependencies.ng-engineering-iec61850]
 path = "../ng-gateway-engineering/iec61850"
@@ -71,8 +72,6 @@ workspace = true
 workspace = true
 [dependencies.maitake-sync]
 workspace = true
-[dependencies.sea-orm]
-workspace = true
 [dependencies.libloading]
 workspace = true
 [dependencies.rand]
@@ -90,9 +89,9 @@ version = "0.31.3"
 default-features = false
 features = ["signal", "process", "net", "socket"]
 
-# Reuse the locked safe ancillary-data API; received descriptors never need from_raw_fd.
+# Keep the safe ancillary-data API with the macOS truncation fix.
 [target.'cfg(unix)'.dependencies.rustix]
-version = "=1.1.5"
+version = "=1.1.6"
 default-features = false
 features = ["std", "net"]
 
@@ -102,22 +101,13 @@ workspace = true
 [dev-dependencies.network-interface]
 workspace = true
 
-# Cross-platform Wi-Fi scanning (CoreWLAN on macOS, win32-wlan on Windows, nl80211 on Linux)
+# Wi-Fi scanning uses CoreWLAN on macOS and nl80211 on Linux.
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
 workspace = true
 features = ["proxy"]
 # Config loading (Linux only) — for AP hotspot default config generation from gateway.toml
 [target.'cfg(target_os = "linux")'.dependencies.config]
 workspace = true
-
-[target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.62.2"
-features = [
-    "Win32_NetworkManagement_WiFi",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
-    "Win32_Networking_WinSock",
-]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # CoreWLAN: Wi-Fi STA status, connect, disconnect, scan, saved networks, power management
@@ -156,6 +146,9 @@ workspace = true
 
 
 [dependencies]
+ng-gateway-native.workspace = true
+ng-gateway-models.workspace = true
+ng-gateway-plugin-wire.workspace = true
 ng-gateway-runtime = { workspace = true }
 
 [dependencies.fallible_collections]
@@ -165,6 +158,9 @@ default-features = false
 [dev-dependencies.actix-web]
 workspace = true
 
+[dev-dependencies.sea-orm]
+workspace = true
+
 # Exercise the exact locked Linux wire codec on the host without connecting to a bus.
 [dev-dependencies.zbus]
 workspace = true
@@ -172,3 +168,4 @@ features = ["proxy"]
 
 [dev-dependencies.ng-gateway-test-support]
 path = "../tests/support"
+features = ["sqlite"]

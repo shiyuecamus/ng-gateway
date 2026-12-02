@@ -1,15 +1,23 @@
 [workspace]
 members = [
   "ng-gateway-bin",
+  "ng-gateway-app",
   "ng-gateway-storage",
   "ng-gateway-error",
   "ng-gateway-macros",
   "ng-gateway-models",
+  "ng-gateway-plugin-wire",
+  "ng-gateway-plugin-runtime",
+  "ng-gateway-northward-codec",
+  "ng-gateway-southward-transport",
+  "ng-gateway-contracts",
+  "ng-gateway-domain",
   "ng-gateway-utils",
   "ng-gateway-web",
   "ng-gateway-common",
   "ng-gateway-repository",
   "ng-gateway-core",
+  "ng-gateway-native",
   "ng-gateway-bench",
   "ng-gateway-sdk",
   "tests/support",
@@ -160,20 +168,43 @@ pkcs5 = { path = "./third-party/pkcs5" }
 path = "./ng-gateway-storage"
 [workspace.dependencies.ng-gateway-error]
 path = "./ng-gateway-error"
+version = "=0.2.0"
 [workspace.dependencies.ng-gateway-utils]
 path = "./ng-gateway-utils"
 [workspace.dependencies.ng-gateway-models]
 path = "./ng-gateway-models"
+version = "=0.2.0"
+
+[workspace.dependencies.ng-gateway-plugin-wire]
+path = "./ng-gateway-plugin-wire"
+version = "=0.2.0"
+
+[workspace.dependencies.ng-gateway-plugin-runtime]
+path = "./ng-gateway-plugin-runtime"
+
+[workspace.dependencies.ng-gateway-contracts]
+path = "./ng-gateway-contracts"
+
+[workspace.dependencies.ng-gateway-domain]
+path = "./ng-gateway-domain"
 [workspace.dependencies.ng-gateway-macros]
 path = "./ng-gateway-macros"
 [workspace.dependencies.ng-gateway-web]
 path = "./ng-gateway-web"
 [workspace.dependencies.ng-gateway-common]
 path = "./ng-gateway-common"
+[workspace.dependencies.ng-gateway-app]
+path = "./ng-gateway-app"
 [workspace.dependencies.ng-gateway-repository]
 path = "./ng-gateway-repository"
 [workspace.dependencies.ng-gateway-core]
 path = "./ng-gateway-core"
+[workspace.dependencies.ng-gateway-native]
+path = "./ng-gateway-native"
+[workspace.dependencies.ng-gateway-northward-codec]
+path = "./ng-gateway-northward-codec"
+[workspace.dependencies.ng-gateway-southward-transport]
+path = "./ng-gateway-southward-transport"
 [workspace.dependencies.ng-gateway-runtime]
 path = "./ng-gateway-runtime"
 version = "0.0.0-boot"
@@ -186,6 +217,7 @@ default-features = false
 
 [workspace.dependencies.ng-gateway-sdk]
 path = "./ng-gateway-sdk"
+version = "=0.2.0"
 
 # SCL tokenization uses an audited, already resolved XML reader without async/serde.
 [workspace.dependencies.quick-xml]

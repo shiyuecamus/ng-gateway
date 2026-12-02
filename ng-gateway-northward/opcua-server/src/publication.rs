@@ -57,7 +57,6 @@ pub type RuntimeSubscriber = watch::Receiver<Option<RuntimePublication>>;
 ///
 /// The initial value is `None`; the first session to publish via
 /// `RuntimePublicationGuard::publish` will flip it to `Some(...)`.
-#[inline]
 pub fn channel() -> (RuntimePublisher, RuntimeSubscriber) {
     let (tx, rx) = watch::channel::<Option<RuntimePublication>>(None);
     (Arc::new(tx), rx)
@@ -81,7 +80,6 @@ impl RuntimePublicationGuard {
     /// Sending may fail only when no receivers exist; in that case the channel
     /// is effectively unobservable so we silently discard the error rather
     /// than failing session bring-up.
-    #[inline]
     pub fn publish(publisher: RuntimePublisher, publication: RuntimePublication) -> Self {
         let incarnation = publication.incarnation;
         publisher.send_replace(Some(publication));
@@ -93,7 +91,6 @@ impl RuntimePublicationGuard {
 }
 
 impl Drop for RuntimePublicationGuard {
-    #[inline]
     fn drop(&mut self) {
         self.publisher.send_if_modified(|slot| {
             if slot

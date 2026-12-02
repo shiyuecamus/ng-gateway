@@ -1,8 +1,10 @@
 //! Actual isolated host delivery scheduling/admission; no control registration or driver executes.
 
 use super::*;
-use ng_gateway_sdk::northward::model::{ClientRpcResponse, DeviceConnectedData};
-use ng_gateway_sdk::northward::types::TargetType;
+use ng_gateway_sdk::northward::{
+    model::{ClientRpcResponse, DeviceConnectedData},
+    types::TargetType,
+};
 
 /// Construct synthetic reply data; no command is resolved or physically dispatched.
 fn reply(id: &str, device_id: i32) -> Arc<NorthwardData> {
@@ -31,7 +33,7 @@ async fn ordinary_queue_refusals_name_the_actual_boundary_and_return_the_reserva
         (true, DropPolicy::Block, [0, 1, 0]),
         (false, DropPolicy::Discard, [0, 0, 1]),
     ] {
-        let original = ByteBudget::try_new(64 * 1024 * 1024).map_err(|_| NGError::DataAdmission)?;
+        let original = HostBudget::try_new(64 * 1024 * 1024).map_err(|_| NGError::DataAdmission)?;
         let policy = QueuePolicy {
             capacity: 1,
             buffer_enabled: true,
@@ -48,7 +50,7 @@ async fn ordinary_queue_refusals_name_the_actual_boundary_and_return_the_reserva
         if !connected {
             actor
                 .conn_state
-                .store(Arc::new(ConnectionState::now(Phase::Disconnected, 1)));
+                .observe(&ConnectionState::now(Phase::Disconnected, 1));
         }
         assert!(actor.send_data(lifecycle(7)).await?);
         assert!(!actor.send_data(lifecycle(8)).await?);
@@ -124,7 +126,7 @@ async fn replies_use_additional_tickets_without_crossing_ordinary_lifecycle_orde
     )));
     assert!(actor.send_snapshot(other).await?);
     let ordinary = next(&mut submitted).await;
-    assert_eq!(ordinary.request.data.device_id(), 9);
+    assert_eq!(ordinary.request.data.as_ref().device_id(), 9);
     // Both original ordinary tickets are now awaiting confirmation.
     assert!(actor.send_data(reply("first", 7)).await?);
     let first = next(&mut submitted).await;
@@ -197,13 +199,13 @@ async fn replies_admit_and_flush_while_ordinary_mailbox_and_buffer_are_full() ->
         .store(AppActorState::Running as u8, Ordering::Release);
     actor
         .conn_state
-        .store(Arc::new(ConnectionState::now(Phase::Disconnected, 1)));
+        .observe(&ConnectionState::now(Phase::Disconnected, 1));
     assert!(actor.send_data(lifecycle(7)).await?);
     assert!(actor.send_data(reply("buffered", 7)).await?);
     assert!(!actor.send_data(reply("overload", 7)).await?);
     actor
         .conn_state
-        .store(Arc::new(ConnectionState::now(Phase::Connected, 1)));
+        .observe(&ConnectionState::now(Phase::Connected, 1));
     assert!(actor.send_data(lifecycle(8)).await?);
     assert_eq!(
         AppActor::flush_buffer(

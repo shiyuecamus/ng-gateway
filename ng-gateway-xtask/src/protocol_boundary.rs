@@ -1,261 +1,145 @@
 //! Check the declared boundary of audited protocol libraries using Cargo's resolved metadata.
 
+use crate::architecture::workspace::{Dependency, Member, Workspace};
 use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
-use std::{
-    collections::HashSet,
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
-use syn::{visit::Visit, ItemMod, ItemUse, Visibility};
+use serde::Serialize;
+use std::{fs, io::Write, path::Path};
+use syn::{punctuated::Punctuated, visit::Visit, ItemMod, ItemUse, Meta, Token, Visibility};
 
-#[derive(Deserialize)]
-pub(super) struct Metadata {
-    packages: Vec<Package>,
+const REQUIRED_EXTRACTIONS: [(&str, &str); 6] = [
+    ("ng-proto-cjt188", "ng-driver-cjt188"),
+    ("ng-proto-dlt645", "ng-driver-dlt645"),
+    ("ng-proto-iec104", "ng-driver-iec104"),
+    ("ng-proto-iec61850", "ng-driver-iec61850"),
+    ("ng-proto-mc", "ng-driver-mc"),
+    ("ng-proto-s7", "ng-driver-s7"),
+];
+
+/// The protocol boundaries actually checked in this Cargo declaration scope.
+#[derive(Default, Serialize)]
+pub(crate) struct Overview {
+    kernels: Vec<String>,
+    extracted_drivers: Vec<String>,
+    engineering_adapters: Vec<String>,
+    generation_tools: Vec<String>,
 }
 
-impl Metadata {
-    /// Inspect the workspace packages without building dependencies or applying features.
-    pub(super) fn workspace(root: &Path) -> Result<Self> {
-        let output = Command::new("cargo")
-            .args([
-                "metadata",
-                "--format-version=1",
-                "--no-deps",
-                "--all-features",
-            ])
-            .current_dir(root)
-            .output()
-            .context("Failed to inspect Cargo workspace")?;
-        ensure!(
-            output.status.success(),
-            "Cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).context("Invalid Cargo workspace metadata")
-    }
-
-    /// Package roots owned by the gateway.
-    pub(super) fn owned_package_roots(&self) -> impl Iterator<Item = &Path> {
-        self.packages
-            .iter()
-            .filter(|package| package.name.starts_with("ng-"))
-            .filter_map(|package| package.manifest_path.parent())
-    }
-
-    /// Production Rust sources in the first-party packages.
-    pub(super) fn owned_rust_sources(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.owned_package_roots()
-            .map(|folder| folder.join("src"))
-            .filter(|source| source.is_dir())
-    }
-
-    /// Integration target source paths paired with their declared package test directory.
-    pub(super) fn owned_test_targets(&self) -> impl Iterator<Item = (PathBuf, &Path)> + '_ {
-        self.packages
-            .iter()
-            .filter(|package| package.name.starts_with("ng-"))
-            .filter_map(|package| Some((package, package.manifest_path.parent()?.join("tests"))))
-            .flat_map(|(package, tests)| {
-                package
-                    .targets
-                    .iter()
-                    .filter(|target| target.kind.iter().any(|kind| kind == "test"))
-                    .map(move |target| (tests.clone(), target.src_path.as_path()))
-            })
-    }
-
-    /// Packages exposing test fixtures to a production or build dependency graph.
-    pub(super) fn test_support_runtime_consumers(&self) -> impl Iterator<Item = &str> {
-        self.packages
-            .iter()
-            .filter(|package| {
-                package.dependencies.iter().any(|dep| {
-                    dep.name == "ng-gateway-test-support" && dep.kind.as_deref() != Some("dev")
-                })
-            })
-            .map(|package| package.name.as_str())
-    }
-}
-
-#[derive(Deserialize)]
-struct Package {
-    name: String,
-    manifest_path: PathBuf,
-    dependencies: Vec<Dependency>,
-    targets: Vec<Target>,
-}
-
-impl Package {
-    /// Keep the approved source-artifact producer distinct from runtime engineering adapters.
-    fn verify_codegen_boundary(&self, engineering_root: &Path) -> Result<()> {
-        ensure!(
-            self.name == "ng-gateway-opcua-codegen"
-                && self.manifest_path == engineering_root.join("opcua-codegen/Cargo.toml"),
-            "Generation tool {} must use its reviewed package and manifest identity",
-            self.name
-        );
-        for dependency in self
-            .dependencies
-            .iter()
-            .filter(|dependency| dependency.kind.as_deref() != Some("dev"))
-        {
-            ensure!(
-                dependency.kind.is_none()
-                    && matches!(
-                        dependency.name.as_str(),
-                        "async-opcua-codegen"
-                            | "ng-gateway-runtime"
-                            | "serde"
-                            | "serde_json"
-                            | "sha2"
-                            | "syn"
-                            | "hex"
-                            | "tempfile"
-                    ),
-                "Generation tool {} has forbidden dependency {}",
-                self.name,
-                dependency.name
-            );
+impl Overview {
+    pub(crate) fn write_text(&self, mut output: impl Write) -> Result<()> {
+        for (label, names) in [
+            ("Protocol boundary verified", &self.kernels),
+            (
+                "Extracted driver module ownership verified",
+                &self.extracted_drivers,
+            ),
+            (
+                "Engineering adapter boundary verified",
+                &self.engineering_adapters,
+            ),
+            (
+                "Engineering generation tool boundary verified",
+                &self.generation_tools,
+            ),
+        ] {
+            for name in names {
+                writeln!(output, "{label}: {name}")?;
+            }
         }
-        ensure!(
-            self.targets.iter().any(|target| target.kind == ["lib"])
-                && self.targets.iter().any(|target| target.kind == ["bin"])
-                && self.targets.iter().all(|target| target
-                    .kind
-                    .iter()
-                    .all(|kind| matches!(kind.as_str(), "lib" | "bin" | "test"))
-                    && target
-                        .crate_types
-                        .iter()
-                        .all(|kind| matches!(kind.as_str(), "lib" | "rlib" | "bin"))),
-            "Generation tool {} must retain its library/CLI boundary without a loadable driver or build script",
-            self.name
-        );
         Ok(())
     }
 }
 
-#[derive(Deserialize)]
-struct Dependency {
-    name: String,
-    req: String,
-    kind: Option<String>,
-    features: Vec<String>,
-    uses_default_features: bool,
-}
-
-#[derive(Deserialize)]
-struct Target {
-    kind: Vec<String>,
-    crate_types: Vec<String>,
-    src_path: PathBuf,
-}
-
-pub(super) fn check(root: &Path) -> Result<()> {
-    let root = root
-        .canonicalize()
-        .context("Failed to resolve protocol workspace root")?;
-    let metadata = Metadata::workspace(&root)?;
-    let protocol_root = root.join("ng-gateway-protocols");
-    let kernel_names: HashSet<_> = metadata
-        .packages
+/// Keep the approved source-artifact producer distinct from runtime engineering adapters.
+fn verify_codegen_boundary(package: &Member, engineering_root: &Path) -> Result<()> {
+    ensure!(
+        package.name == "ng-gateway-opcua-codegen"
+            && package.manifest_path == engineering_root.join("opcua-codegen/Cargo.toml"),
+        "Generation tool {} must use its reviewed package and manifest identity",
+        package.name
+    );
+    for dependency in package
+        .dependencies
         .iter()
-        .filter(|package| package.manifest_path.starts_with(&protocol_root))
-        .map(|package| package.name.as_str())
-        .collect();
-    let mut count = 0;
-    for package in metadata
-        .packages
-        .iter()
-        .filter(|package| package.manifest_path.starts_with(&protocol_root))
+        .filter(|dependency| dependency.kind.as_deref() != Some("dev"))
     {
-        count += 1;
         ensure!(
-            package.name.starts_with("ng-proto-"),
-            "Protocol package {} must identify its protocol boundary",
-            package.name
+            dependency.kind.is_none()
+                && matches!(
+                    dependency.name.as_str(),
+                    "async-opcua-codegen"
+                        | "ng-gateway-runtime"
+                        | "serde"
+                        | "serde_json"
+                        | "sha2"
+                        | "syn"
+                        | "hex"
+                        | "tempfile"
+                ),
+            "Generation tool {} has forbidden dependency {}",
+            package.name,
+            dependency.name
         );
-        // This is an explicit review gate, not a blacklist that a renamed runtime
-        // dependency can bypass. Extend only alongside a reviewed kernel requirement.
-        for dependency in package
-            .dependencies
-            .iter()
-            .filter(|dependency| dependency.kind.as_deref() != Some("dev"))
-        {
-            ensure!(
-                dependency.kind.is_none(),
-                "Protocol package {} must not execute a build script dependency {}",
-                package.name,
-                dependency.name
-            );
-            let reviewed_xml = package.name == "ng-proto-iec61850"
-                && dependency.name == "quick-xml"
-                && dependency.features.is_empty()
-                && !dependency.uses_default_features;
-            // S7 calendar formats require deterministic date arithmetic only.
-            // Explicit std without defaults excludes chrono's system clock and IANA/runtime features.
-            let reviewed_calendar = package.name == "ng-proto-s7"
-                && dependency.name == "chrono"
-                && dependency.features == ["std"]
-                && !dependency.uses_default_features;
-            // These exact tools describe IEC104 octets/enums; they do not own I/O or protocol services.
-            let reviewed_fields = package.name == "ng-proto-iec104"
-                && package
-                    .manifest_path
-                    .ends_with("ng-gateway-protocols/iec104/Cargo.toml")
-                && dependency.features.is_empty()
-                && match dependency.name.as_str() {
-                    "bitfield-struct" => dependency.req == "=0.13.0",
-                    "num_enum" => dependency.req == "=0.7.6" && !dependency.uses_default_features,
-                    _ => false,
-                };
-            ensure!(matches!(dependency.name.as_str(), "bytes" | "thiserror") || reviewed_xml || reviewed_calendar || reviewed_fields,
-                "Protocol package {} depends on unreviewed production infrastructure {} (SDK, runtime, transport and IEC implementation dependencies belong outside the kernel)", package.name, dependency.name);
-        }
-        ensure!(
-            package.targets.iter().all(|target| target
+    }
+    ensure!(
+        package.targets.iter().any(|target| target.kind == ["lib"])
+            && package.targets.iter().any(|target| target.kind == ["bin"])
+            && package.targets.iter().all(|target| target
                 .kind
                 .iter()
-                .all(|kind| matches!(kind.as_str(), "lib" | "test" | "bench" | "example"))
+                .all(|kind| matches!(kind.as_str(), "lib" | "bin" | "test"))
                 && target
                     .crate_types
                     .iter()
                     .all(|kind| matches!(kind.as_str(), "lib" | "rlib" | "bin"))),
-            "Protocol package {} cannot be a driver cdylib, executable or custom build target",
-            package.name
-        );
-        println!("Protocol boundary verified: {}", package.name);
-        inspect_module_boundary(package, false)?;
+        "Generation tool {} must retain its library/CLI boundary without a loadable driver or build script",
+        package.name
+    );
+    Ok(())
+}
+
+pub(crate) fn inspect(root: &Path, metadata: &Workspace) -> Result<Overview> {
+    let protocol_root = root.join("ng-gateway-protocols");
+    let kernels: Vec<_> = metadata
+        .members()
+        .filter(|package| package.manifest_path.starts_with(&protocol_root))
+        .collect();
+    for (name, driver) in REQUIRED_EXTRACTIONS {
+        let kernel = kernels
+            .iter()
+            .copied()
+            .find(|package| package.name == name)
+            .with_context(|| format!("Required extracted kernel {name} is missing"))?;
+        require_extraction(root, metadata, kernel, driver)?;
+    }
+    let mut overview = Overview::default();
+    for kernel in &kernels {
+        inspect_kernel(kernel)?;
+        overview.kernels.push(kernel.name.clone());
     }
     let southward_root = root.join("ng-gateway-southward");
-    for package in metadata.packages.iter().filter(|package| {
+    for package in metadata.members().filter(|package| {
         package.manifest_path.starts_with(&southward_root)
             && package.dependencies.iter().any(|dependency| {
-                dependency.kind.is_none() && kernel_names.contains(dependency.name.as_str())
+                dependency.kind.is_none()
+                    && kernels.iter().any(|kernel| {
+                        dependency.name == kernel.name
+                            && dependency.path.as_deref() == Some(kernel.root())
+                    })
             })
     }) {
         inspect_module_boundary(package, true)?;
-        println!(
-            "Extracted driver module ownership verified: {}",
-            package.name
-        );
+        overview.extracted_drivers.push(package.name.clone());
     }
     let engineering_root = root.join("ng-gateway-engineering");
     for package in metadata
-        .packages
-        .iter()
+        .members()
         .filter(|package| package.manifest_path.starts_with(&engineering_root))
     {
         if package.name == "ng-gateway-opcua-codegen"
             || package.manifest_path == engineering_root.join("opcua-codegen/Cargo.toml")
         {
-            package.verify_codegen_boundary(&engineering_root)?;
-            println!(
-                "Engineering generation tool boundary verified: {}",
-                package.name
-            );
+            verify_codegen_boundary(package, &engineering_root)?;
+            overview.generation_tools.push(package.name.clone());
             continue;
         }
         ensure!(
@@ -270,10 +154,14 @@ pub(super) fn check(root: &Path) -> Result<()> {
         {
             ensure!(
                 dependency.kind.is_none()
-                    && matches!(
+                    && (matches!(
                         dependency.name.as_str(),
                         "ng-gateway-sdk" | "ng-proto-iec61850"
-                    ),
+                    ) || reviewed_mms_archive_dependency(
+                        package,
+                        &engineering_root,
+                        dependency
+                    )),
                 "Engineering adapter {} has forbidden dependency {}",
                 package.name,
                 dependency.name
@@ -291,14 +179,155 @@ pub(super) fn check(root: &Path) -> Result<()> {
             "Engineering adapter {} cannot own a driver, runtime binary or build script",
             package.name
         );
-        println!("Engineering adapter boundary verified: {}", package.name);
+        overview.engineering_adapters.push(package.name.clone());
     }
-    ensure!(count > 0, "No protocol kernel packages were inspected");
+    overview.kernels.sort_unstable();
+    overview.extracted_drivers.sort_unstable();
+    overview.engineering_adapters.sort_unstable();
+    overview.generation_tools.sort_unstable();
+    Ok(overview)
+}
+
+/// JSON here records and replays original MMS engineering archives.
+fn reviewed_mms_archive_dependency(
+    package: &Member,
+    engineering_root: &Path,
+    dependency: &Dependency,
+) -> bool {
+    package.name == "ng-engineering-iec61850"
+        && package.manifest_path == engineering_root.join("iec61850/Cargo.toml")
+        && dependency.kind.is_none()
+        && dependency.target.is_none()
+        && !dependency.optional
+        && dependency.rename.is_none()
+        && dependency.path.is_none()
+        && dependency.source.as_deref()
+            == Some("registry+https://github.com/rust-lang/crates.io-index")
+        && dependency.uses_default_features
+        && match dependency.name.as_str() {
+            "serde" => dependency.features == ["derive"],
+            "serde_json" => dependency.features == ["raw_value"],
+            _ => false,
+        }
+}
+
+fn inspect_kernel(package: &Member) -> Result<()> {
+    ensure!(
+        package.name.starts_with("ng-proto-"),
+        "Protocol package {} must identify its protocol boundary",
+        package.name
+    );
+    // This is an explicit review gate, not a blacklist that a renamed runtime
+    // dependency can bypass. Extend only alongside a reviewed kernel requirement.
+    for dependency in package
+        .dependencies
+        .iter()
+        .filter(|dependency| dependency.kind.as_deref() != Some("dev"))
+    {
+        ensure!(
+            dependency.kind.is_none(),
+            "Protocol package {} must not execute a build script dependency {}",
+            package.name,
+            dependency.name
+        );
+        let reviewed_xml = package.name == "ng-proto-iec61850"
+            && dependency.name == "quick-xml"
+            && dependency.features.is_empty()
+            && !dependency.uses_default_features;
+        // S7 calendar formats require deterministic date arithmetic only.
+        // Explicit std without defaults excludes chrono's system clock and IANA/runtime features.
+        let reviewed_calendar = package.name == "ng-proto-s7"
+            && dependency.name == "chrono"
+            && dependency.features == ["std"]
+            && !dependency.uses_default_features;
+        // These exact tools describe IEC104 octets/enums; they do not own I/O or protocol services.
+        let reviewed_fields = package.name == "ng-proto-iec104"
+            && package
+                .manifest_path
+                .ends_with("ng-gateway-protocols/iec104/Cargo.toml")
+            && dependency.features.is_empty()
+            && match dependency.name.as_str() {
+                "bitfield-struct" => dependency.req == "=0.13.0",
+                "num_enum" => dependency.req == "=0.7.6" && !dependency.uses_default_features,
+                _ => false,
+            };
+        ensure!(matches!(dependency.name.as_str(), "bytes" | "thiserror") || reviewed_xml || reviewed_calendar || reviewed_fields,
+            "Protocol package {} depends on unreviewed production infrastructure {} (SDK, runtime, transport and IEC implementation dependencies belong outside the kernel)", package.name, dependency.name);
+    }
+    ensure!(
+        package.targets.iter().all(|target| target
+            .kind
+            .iter()
+            .all(|kind| matches!(kind.as_str(), "lib" | "test" | "bench" | "example"))
+            && target
+                .crate_types
+                .iter()
+                .all(|kind| matches!(kind.as_str(), "lib" | "rlib" | "bin"))),
+        "Protocol package {} cannot be a driver cdylib, executable or custom build target",
+        package.name
+    );
+    verify_pure_library_safety(package)?;
+    inspect_module_boundary(package, false)
+}
+
+fn verify_pure_library_safety(package: &Member) -> Result<()> {
+    let entry = package
+        .targets
+        .iter()
+        .find(|target| target.kind == ["lib"])
+        .context("Protocol kernel has no Cargo library entrypoint")?;
+    let input = fs::read_to_string(&entry.src_path)
+        .with_context(|| format!("Read {}", entry.src_path.display()))?;
+    let source = syn::parse_file(&input)?;
+    for attribute in &source.attrs {
+        if attribute.path().is_ident("forbid") {
+            let lints =
+                attribute.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+            if lints
+                .iter()
+                .any(|lint| matches!(lint, Meta::Path(path) if path.is_ident("unsafe_code")))
+            {
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!(
+        "Pure protocol kernel {} must declare crate-level forbid(unsafe_code) in {}",
+        package.name,
+        entry.src_path.display()
+    )
+}
+
+fn require_extraction(
+    root: &Path,
+    workspace: &Workspace,
+    kernel: &Member,
+    driver: &str,
+) -> Result<()> {
+    let driver_root = root.join("ng-gateway-southward");
+    let package = workspace
+        .members()
+        .find(|package| package.name == driver && package.manifest_path.starts_with(&driver_root))
+        .with_context(|| {
+            format!("Required driver {driver} is missing from the southward workspace")
+        })?;
+    ensure!(
+        package.dependencies.iter().any(|dependency| {
+            dependency.kind.is_none()
+                && dependency.target.is_none()
+                && !dependency.optional
+                && dependency.name == kernel.name
+                && dependency.path.as_deref() == Some(kernel.root())
+        }),
+        "Driver {driver} requires an unconditional normal dependency on workspace kernel {} at {}",
+        kernel.name,
+        kernel.root().display()
+    );
     Ok(())
 }
 
 /// Inspect authored Rust modules rather than matching comments, strings or imported SDK paths.
-fn inspect_module_boundary(package: &Package, driver: bool) -> Result<()> {
+fn inspect_module_boundary(package: &Member, driver: bool) -> Result<()> {
     let source = package
         .manifest_path
         .parent()
@@ -391,10 +420,155 @@ mod tests {
     use super::*;
     use std::{
         env,
+        process::Command,
         sync::atomic::{AtomicU64, Ordering},
     };
 
+    /// Cargo declarations admit only the observed MMS archive dependency boundary.
+    #[test]
+    fn reviewed_mms_archive_scope() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .context("Missing Gateway workspace root")?;
+        let metadata = Workspace::load(root)?;
+        let engine = root.join("ng-gateway-engineering");
+        let adapter = metadata
+            .members()
+            .find(|member| member.name == "ng-engineering-iec61850")
+            .context("Missing IEC 61850 engineering adapter")?;
+        let kernel = metadata
+            .members()
+            .find(|member| member.name == "ng-proto-iec61850")
+            .context("Missing IEC 61850 protocol kernel")?;
+        let archive = ["serde", "serde_json"];
+        for name in archive {
+            let declared = adapter
+                .dependencies
+                .iter()
+                .find(|dependency| dependency.name == name)
+                .context("Missing authored archive dependency")?;
+            assert!(reviewed_mms_archive_dependency(adapter, &engine, declared));
+            assert!(!reviewed_mms_archive_dependency(kernel, &engine, declared));
+        }
+        let overview = inspect(root, &metadata)?;
+        assert!(overview.engineering_adapters.contains(&adapter.name));
+
+        let serde_json = serde_json::json!({
+            "name": "serde_json",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "req": "^1",
+            "kind": null,
+            "rename": null,
+            "optional": false,
+            "uses_default_features": true,
+            "features": ["raw_value"],
+            "target": null,
+            "path": null,
+        });
+        let declared = serde_json::from_value(serde_json.clone())?;
+        assert!(reviewed_mms_archive_dependency(adapter, &engine, &declared));
+        let other_manifest = serde_json::json!({
+            "id": "alternate-engineering-adapter",
+            "name": "ng-engineering-iec61850",
+            "manifest_path": engine.join("unreviewed/Cargo.toml"),
+            "dependencies": [],
+            "targets": [],
+        });
+        let other = serde_json::from_value(other_manifest)?;
+        assert!(!reviewed_mms_archive_dependency(&other, &engine, &declared));
+        for (field, value) in [
+            ("name", serde_json::json!("serde_core")),
+            (
+                "source",
+                serde_json::json!("registry+https://example.invalid/index"),
+            ),
+            ("kind", serde_json::json!("build")),
+            ("rename", serde_json::json!("archive_json")),
+            ("optional", serde_json::json!(true)),
+            ("uses_default_features", serde_json::json!(false)),
+            ("features", serde_json::json!([])),
+            (
+                "features",
+                serde_json::json!(["raw_value", "preserve_order"]),
+            ),
+            ("target", serde_json::json!("cfg(unix)")),
+            ("path", serde_json::json!("/other/vendor/serde_json")),
+        ] {
+            let mut changed = serde_json.clone();
+            changed[field] = value;
+            let dependency = serde_json::from_value(changed)?;
+            assert!(
+                !reviewed_mms_archive_dependency(adapter, &engine, &dependency),
+                "accepted changed archive input {field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn required_kernel_must_belong_to_its_driver() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .context("Missing Gateway workspace root")?;
+        let workspace = Workspace::load(root)?;
+        let kernel = workspace
+            .members()
+            .find(|package| package.name == "ng-proto-s7")
+            .context("Missing S7 kernel")?;
+        require_extraction(root, &workspace, kernel, "ng-driver-s7")?;
+        let error = require_extraction(root, &workspace, kernel, "ng-driver-opcua")
+            .err()
+            .context("Unrelated driver accepted the required S7 kernel")?;
+        assert!(error
+            .to_string()
+            .contains("ng-driver-opcua requires an unconditional normal dependency on workspace kernel ng-proto-s7"));
+        Ok(())
+    }
+
     static NEXT_BOUNDARY_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn forbid_covers_macro_output() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("kernel_macro.rs");
+        fs::write(
+            &source,
+            include_bytes!("../tests/fixtures/policy/RS007/kernel_macros/source.rs"),
+        )?;
+        let output = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=metadata",
+                "--error-format=json",
+            ])
+            .arg(&source)
+            .arg("-o")
+            .arg(directory.path().join("kernel_macro.rmeta"))
+            .output()?;
+        ensure!(
+            output.status.code() == Some(1),
+            "Expected the Rust compiler to reject unsafe macro code"
+        );
+        let stderr = String::from_utf8(output.stderr)?;
+        let events = stderr
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            events.iter().any(|event| {
+                event["level"] == "error"
+                    && event["code"]["code"] == "unsafe_code"
+                    && event["spans"].as_array().is_some_and(|spans| {
+                        spans
+                            .iter()
+                            .any(|span| span["is_primary"] == true && span["expansion"].is_object())
+                    })
+            }),
+            "{stderr}"
+        );
+        Ok(())
+    }
 
     /// Real Cargo metadata and authored AST enforce the exact owner/version/feature boundary.
     #[test]
@@ -405,6 +579,7 @@ mod tests {
             NEXT_BOUNDARY_FIXTURE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
         let result: Result<()> = (|| {
             fs::write(
                 root.join("Cargo.toml"),
@@ -430,8 +605,33 @@ mod tests {
                 protocol.join("src/lib.rs"),
                 "#![forbid(unsafe_code)]\npub struct Raw(u8);\n",
             )?;
+            let verify_fixture = || {
+                let workspace = Workspace::load(&root)?;
+                let package = workspace
+                    .members()
+                    .find(|package| package.root() == protocol)
+                    .context("Cargo fixture kernel is missing")?;
+                inspect_kernel(package)
+            };
             manifest("ng-proto-iec104", valid)?;
-            check(&root)?;
+            verify_fixture()?;
+            fs::write(
+                protocol.join("src/lib.rs"),
+                "#![deny(unsafe_code)]\npub struct Raw(u8);\n",
+            )?;
+            let error = verify_fixture()
+                .err()
+                .context("Lowerable crate safety was accepted")?;
+            ensure!(
+                error
+                    .to_string()
+                    .contains("must declare crate-level forbid(unsafe_code)"),
+                "{error}"
+            );
+            fs::write(
+                protocol.join("src/lib.rs"),
+                "#![forbid(unsafe_code)]\npub struct Raw(u8);\n",
+            )?;
             for (owner, dependencies, expected) in [
                 ("ng-proto-s7", valid.to_owned(), "unreviewed production infrastructure"),
                 ("ng-proto-iec104", valid.replace("default-features = false", "default-features = true"), "unreviewed production infrastructure"),
@@ -440,14 +640,14 @@ mod tests {
                 ("ng-proto-iec104", "[build-dependencies]\nbitfield-struct = { version = \"=0.13.0\", path = \"../../tools/bitfield-struct\" }\n".to_owned(), "build script dependency"),
             ] {
                 manifest(owner, &dependencies)?;
-                let error = check(&root).err().context("forbidden Cargo boundary was accepted")?;
+                let error = verify_fixture().err().context("forbidden Cargo boundary was accepted")?;
                 ensure!(error.to_string().contains(expected), "{error}");
             }
             let tool_manifest = root.join("tools/bitfield-struct/Cargo.toml");
             let original = fs::read_to_string(&tool_manifest)?;
             fs::write(&tool_manifest, original.replace("0.13.0", "0.13.1"))?;
             manifest("ng-proto-iec104", &valid.replace("=0.13.0", "=0.13.1"))?;
-            let error = check(&root)
+            let error = verify_fixture()
                 .err()
                 .context("unreviewed field-tool version was accepted")?;
             ensure!(
@@ -458,8 +658,11 @@ mod tests {
             );
             fs::write(&tool_manifest, original)?;
             manifest("ng-proto-iec104", valid)?;
-            fs::write(protocol.join("src/lib.rs"), "pub use old::Frame;\n")?;
-            let error = check(&root)
+            fs::write(
+                protocol.join("src/lib.rs"),
+                "#![forbid(unsafe_code)]\npub use old::Frame;\n",
+            )?;
+            let error = verify_fixture()
                 .err()
                 .context("compatibility re-export was accepted")?;
             ensure!(
@@ -484,20 +687,22 @@ mod tests {
     fn source_artifact_generator_keeps_a_separate_closed_boundary() -> Result<()> {
         let root = Path::new("/workspace/ng-gateway-engineering");
         let fixture = serde_json::json!({
+            "id": "path+file:///workspace/ng-gateway-engineering/opcua-codegen#test",
             "name": "ng-gateway-opcua-codegen",
             "manifest_path": root.join("opcua-codegen/Cargo.toml"),
             "dependencies": [
                 {"name": "async-opcua-codegen", "req": "*", "kind": null,
-                 "features": [], "uses_default_features": true},
+                 "features": [], "uses_default_features": true, "optional": false},
                 {"name": "ng-gateway-runtime", "req": "*", "kind": null,
-                 "features": [], "uses_default_features": true}
+                 "features": [], "uses_default_features": true, "optional": false}
             ],
             "targets": [
                 {"kind": ["lib"], "crate_types": ["lib"], "src_path": "src/lib.rs"},
                 {"kind": ["bin"], "crate_types": ["bin"], "src_path": "src/main.rs"}
             ]
         });
-        serde_json::from_value::<Package>(fixture.clone())?.verify_codegen_boundary(root)?;
+        let accepted: Member = serde_json::from_value(fixture.clone())?;
+        verify_codegen_boundary(&accepted, root)?;
         for (field, value, diagnostic) in [
             (
                 "name",
@@ -512,13 +717,13 @@ mod tests {
             (
                 "dependencies",
                 serde_json::json!([{"name": "ng-gateway-sdk", "req": "*", "kind": null,
-                "features": [], "uses_default_features": true}]),
+                "features": [], "uses_default_features": true, "optional": false}]),
                 "forbidden dependency",
             ),
             (
                 "dependencies",
                 serde_json::json!([{"name": "async-opcua-codegen", "req": "*", "kind": "build",
-                "features": [], "uses_default_features": true}]),
+                "features": [], "uses_default_features": true, "optional": false}]),
                 "forbidden dependency",
             ),
             (
@@ -534,8 +739,8 @@ mod tests {
         ] {
             let mut candidate = fixture.clone();
             candidate[field] = value;
-            let error = serde_json::from_value::<Package>(candidate)?
-                .verify_codegen_boundary(root)
+            let candidate: Member = serde_json::from_value(candidate)?;
+            let error = verify_codegen_boundary(&candidate, root)
                 .err()
                 .context("unreviewed generation boundary was accepted")?;
             ensure!(error.to_string().contains(diagnostic), "{error}");

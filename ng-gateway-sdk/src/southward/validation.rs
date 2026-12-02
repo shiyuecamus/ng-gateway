@@ -1,12 +1,12 @@
 use crate::{
-    error::{DriverError, DriverResult},
-    southward::{types::DataType, RuntimeParameter},
-    value::NGValue,
-};
-use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::BackingOwner,
+    error::{DriverError, DriverResult},
+    ingress::scalar::JsonScalar,
+    southward::RuntimeParameter,
 };
+
+use ng_gateway_models::value::{data_type::DataType, NGValue};
 use std::{
     alloc::Layout,
     any,
@@ -19,14 +19,14 @@ use std::{
 
 /// The actual typed parameter vector and its original-domain payload responsibility.
 /// Borrowed selection indexes remain count-bound; no private Arc/HashSet layout is charged here.
-pub struct ResolvedActionInputs {
+pub struct ResolvedActionInputs<Credit = ByteLease> {
     /// Actual values retire before their backing receipt on every exit path.
     parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
     /// One receipt follows the vector and all newly decoded variable payloads.
-    backing: ByteLease,
+    backing: Credit,
 }
 
-impl fmt::Debug for ResolvedActionInputs {
+impl<Credit> fmt::Debug for ResolvedActionInputs<Credit> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedActionInputs")
             .field("parameters", &self.parameters.len())
@@ -34,14 +34,14 @@ impl fmt::Debug for ResolvedActionInputs {
     }
 }
 
-impl Deref for ResolvedActionInputs {
+impl<Credit> Deref for ResolvedActionInputs<Credit> {
     type Target = [(Arc<dyn RuntimeParameter>, NGValue)];
     fn deref(&self) -> &Self::Target {
         &self.parameters
     }
 }
 
-impl ResolvedActionInputs {
+impl<Credit> ResolvedActionInputs<Credit> {
     /// Reuse the paid logical vector after the original codec made its one wire conversion.
     /// New variable allocations cannot be smuggled into this receipt as equal-looking values.
     pub fn apply_wire(mut self, wire: &mut [NGValue]) -> DriverResult<Self> {
@@ -63,27 +63,110 @@ impl ResolvedActionInputs {
     /// Move actual parameters into the native driver's existing receiving context without recharging.
     pub fn transfer(
         self,
-        receiving: &DataLease,
+        receiving: &impl ActionInputStorage<Credit = Credit>,
     ) -> DriverResult<Vec<(Arc<dyn RuntimeParameter>, NGValue)>> {
         let Self {
             parameters,
-            backing,
+            mut backing,
         } = self;
-        BackingOwner::new(parameters, backing)
-            .transfer(receiving)
-            .map_err(|_| DriverError::DataAdmission)
+        if receiving.merge(&mut backing).is_err() {
+            drop(parameters);
+            return Err(DriverError::DataAdmission);
+        }
+        Ok(parameters)
+    }
+}
+
+/// Receiving storage that funds a resolved action and its diagnostics.
+pub trait ActionInputStorage {
+    /// A live staged charge from this receiving domain.
+    type Credit;
+    /// Text whose original charge remains live while measuring and formatting errors.
+    type StagedText: Deref<Target = String>;
+
+    /// Charge the fixed array before allocating it.
+    fn reserve(&self, bytes: usize) -> Option<Self::Credit>;
+    /// Decode one scalar and retain the exact backing in the staged charge.
+    fn receive_scalar(
+        &self,
+        decoder: JsonScalar<'_>,
+        output: &mut Self::Credit,
+    ) -> io::Result<Option<NGValue>>;
+    /// Admit a diagnostic directly in the final receiving receipt.
+    fn format(&self, arguments: fmt::Arguments<'_>) -> io::Result<String>;
+    /// Admit a temporary diagnostic through its last formatting consumer.
+    fn format_staged(&self, arguments: fmt::Arguments<'_>) -> io::Result<Self::StagedText>;
+    /// Transfer already-live credit into the receiving owner from this domain.
+    fn merge(&self, credit: &mut Self::Credit) -> io::Result<()>;
+}
+
+impl ActionInputStorage for DataLease {
+    type Credit = ByteLease;
+    type StagedText = BackingOwner<String, ByteLease>;
+
+    fn reserve(&self, bytes: usize) -> Option<Self::Credit> {
+        self.budget().reserve(bytes)
+    }
+
+    fn receive_scalar(
+        &self,
+        decoder: JsonScalar<'_>,
+        output: &mut Self::Credit,
+    ) -> io::Result<Option<NGValue>> {
+        decoder.receive_into(self.budget(), output)
+    }
+
+    fn format(&self, arguments: fmt::Arguments<'_>) -> io::Result<String> {
+        DataLease::format(self, arguments)
+    }
+
+    fn format_staged(&self, arguments: fmt::Arguments<'_>) -> io::Result<Self::StagedText> {
+        self.budget().format(arguments)
+    }
+
+    fn merge(&self, credit: &mut Self::Credit) -> io::Result<()> {
+        DataLease::merge(self, credit)
+    }
+}
+
+impl ActionInputStorage for crate::allocation::Shared<DataLease> {
+    type Credit = ByteLease;
+    type StagedText = BackingOwner<String, ByteLease>;
+
+    fn reserve(&self, bytes: usize) -> Option<Self::Credit> {
+        (**self).reserve(bytes)
+    }
+
+    fn receive_scalar(
+        &self,
+        decoder: JsonScalar<'_>,
+        output: &mut Self::Credit,
+    ) -> io::Result<Option<NGValue>> {
+        (**self).receive_scalar(decoder, output)
+    }
+
+    fn format(&self, arguments: fmt::Arguments<'_>) -> io::Result<String> {
+        (**self).format(arguments)
+    }
+
+    fn format_staged(&self, arguments: fmt::Arguments<'_>) -> io::Result<Self::StagedText> {
+        (**self).format_staged(arguments)
+    }
+
+    fn merge(&self, credit: &mut Self::Credit) -> io::Result<()> {
+        (**self).merge(credit)
     }
 }
 
 /// Stream the original ordered join without constructing another temporary String.
-struct RangeErrors<'a>(&'a [BackingOwner<String, ByteLease>]);
-impl fmt::Display for RangeErrors<'_> {
+struct RangeErrors<'a, Text>(&'a [Text]);
+impl<Text: Deref<Target = String>> fmt::Display for RangeErrors<'_, Text> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (index, text) in self.0.iter().enumerate() {
             if index > 0 {
                 f.write_str("; ")?;
             }
-            f.write_str(text)?;
+            f.write_str(text.as_str())?;
         }
         Ok(())
     }
@@ -259,12 +342,14 @@ impl<'a> ActionInputs<'a> {
     }
 
     /// Convert only sources already admitted as a complete stable ordered set.
-    pub fn resolve(self, receiving: &DataLease) -> DriverResult<ResolvedActionInputs> {
-        let original = receiving.budget();
+    pub fn resolve<Storage: ActionInputStorage>(
+        self,
+        receiving: &Storage,
+    ) -> DriverResult<ResolvedActionInputs<Storage::Credit>> {
         let bytes = Layout::array::<(Arc<dyn RuntimeParameter>, NGValue)>(self.selected.len())
             .map_err(|_| DriverError::DataAdmission)?
             .size();
-        let mut backing = original.reserve(bytes).ok_or(DriverError::DataAdmission)?;
+        let mut backing = receiving.reserve(bytes).ok_or(DriverError::DataAdmission)?;
         let mut out = Vec::new();
         out.try_reserve_exact(self.selected.len())
             .map_err(|_| DriverError::DataAdmission)?;
@@ -276,22 +361,18 @@ impl<'a> ActionInputs<'a> {
             let param = selected.parameter;
             let key = param.key();
             let expected = selected.expected;
-            let ng = NGValue::receive_json_scalar_into(
-                expected,
-                selected.source,
-                original,
-                &mut backing,
-            )
-            .map_err(|_| DriverError::DataAdmission)?
-            .ok_or_else(|| {
-                let message = receiving.format(format_args!(
-                    "Parameter '{key}' type conversion failed (expected {expected:?})"
-                ));
-                match message {
-                    Ok(message) => DriverError::ValidationError(message),
-                    Err(_) => DriverError::DataAdmission,
-                }
-            })?;
+            let ng = receiving
+                .receive_scalar(JsonScalar::new(expected, selected.source), &mut backing)
+                .map_err(|_| DriverError::DataAdmission)?
+                .ok_or_else(|| {
+                    let message = receiving.format(format_args!(
+                        "Parameter '{key}' type conversion failed (expected {expected:?})"
+                    ));
+                    match message {
+                        Ok(message) => DriverError::ValidationError(message),
+                        Err(_) => DriverError::DataAdmission,
+                    }
+                })?;
             // Numeric range checks (only when declared on the parameter).
             let need_range = param.min_value().is_some() || param.max_value().is_some();
             if need_range {
@@ -320,8 +401,8 @@ impl<'a> ActionInputs<'a> {
                     if let Some(min) = param.min_value() {
                         if v < min {
                             range_errors.push(
-                                original
-                                    .format(format_args!("{key} < min_value ({min})"))
+                                receiving
+                                    .format_staged(format_args!("{key} < min_value ({min})"))
                                     .map_err(|_| DriverError::DataAdmission)?,
                             );
                         }
@@ -329,8 +410,8 @@ impl<'a> ActionInputs<'a> {
                     if let Some(max) = param.max_value() {
                         if v > max {
                             range_errors.push(
-                                original
-                                    .format(format_args!("{key} > max_value ({max})"))
+                                receiving
+                                    .format_staged(format_args!("{key} > max_value ({max})"))
                                     .map_err(|_| DriverError::DataAdmission)?,
                             );
                         }
@@ -436,6 +517,12 @@ pub fn downcast_parameters<P: RuntimeParameter + 'static>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::{admission::ByteBudget, allocation::Shared, transform::Transform};
+
+    use ng_gateway_models::value::data_type::DataType;
+    use serde_json::{json, Value};
+
     /// One genuine original domain belongs to this pure codec fixture.
     struct InputsFixture {
         receiving: Shared<DataLease>,
@@ -451,11 +538,6 @@ mod tests {
             Ok(Self { receiving })
         }
     }
-
-    use super::*;
-    use crate::{southward::types::DataType, transform::Transform};
-    use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
-    use serde_json::{json, Value};
 
     #[derive(Debug)]
     struct Parameter {

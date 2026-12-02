@@ -1,23 +1,22 @@
 //! Real isolated boot SQLite and Web ownership for UserInfo/RoleInfo tests.
-//! All seeded identities exist only in this in-memory database; no authentication is exercised.
+//! The installed temporary database is independent of authentication state.
 
+use super::super::{super::role::RoleReads, UserProfileReads};
 use crate::ingress::owner::{Origin, Owner};
-use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_domain::{
+    lifecycle::ApplicationReadiness, settings::Sqlite, web::input::RequestInput,
+};
+use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
-    admission::{native::NativeJoinScope, ByteBudget, ByteLease},
+    admission::{ByteBudget, ByteLease},
     allocation::Shared,
     cancellation::Authority,
     execution::{RuntimeContext, RuntimeOwner},
 };
-use sea_orm::{
-    sqlx::{
-        self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions,
-    },
-    DatabaseConnection, SqlxSqliteConnector,
-};
-use std::{io, time::Instant};
+use ng_gateway_test_support::sqlite::InstalledSqlite;
+use sea_orm::{sqlx, DatabaseConnection};
+use std::{io, sync::Arc, time::Instant};
+use tempfile::TempDir;
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 tokio::task_local! { static TEST_EXECUTION: RuntimeContext; }
@@ -101,35 +100,80 @@ impl<'a> RoleSeed<'a> {
         }
     }
 }
+/// A ready application using its installed repository in this isolated fixture.
+struct Ready;
+
+impl ApplicationReadiness for Ready {
+    fn is_ready(&self) -> bool {
+        true
+    }
+}
+
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) rows: ByteBudget,
-    native: NativeJoinScope,
+    pub(super) roles: Arc<RoleReads>,
+    pub(super) profiles: Arc<UserProfileReads>,
+    pub(super) repository: SqliteRepository,
+    _directory: TempDir,
 }
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
         // Native-worker bookkeeping has its own real domain so tests can observe
         // HTTP input retirement without unrelated worker growth masking it.
         let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let native = TEST_EXECUTION
-            .with(|execution| NativeJoinScope::new(execution.handle(), &native_budget, 2))?;
+        let readiness = Shared::try_new(&native_budget, || Ready)?
+            .map(|ready| ready as &dyn ApplicationReadiness);
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
-            .admitted_on(&native)
-            .row_data_budget(&rows)
-            .max_value_bytes(8 * 1024 * 1024)
-            .max_result_rows(4096)
-            .max_result_bytes(8 * 1024 * 1024)
-            .foreign_keys(true)
-            .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
-        Ok(Self { db, rows, native })
+        let directory = TempDir::new()?;
+        let file = directory.path().join("gateway.db");
+        let config = Sqlite {
+            path: file
+                .to_str()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "temporary SQLite path must be UTF-8",
+                    )
+                })?
+                .into(),
+            max_connections: 1,
+            max_value_bytes: 8 * 1024 * 1024,
+            max_result_rows: 4096,
+            max_result_bytes: 8 * 1024 * 1024,
+            result_storage_bytes: rows.limit(),
+            ..Sqlite::default()
+        };
+        let (repository, db) =
+            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+        let roles = Arc::new(RoleReads::new(repository.role_reader(), readiness.clone()));
+        let profiles = Arc::new(UserProfileReads::new(
+            repository.user_profile_reader(),
+            readiness,
+        ));
+        let pool = db.get_sqlite_connection_pool();
+        let initial = pool.acquire().await?;
+        // Keep the actual installed pool; transfer the next row receipt to this test's meter.
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .row_data_budget(&rows);
+        pool.set_connect_options(options);
+        initial.close().await?;
+        let baseline = rows.used_bytes();
+        let row = sqlx::query("SELECT 1").fetch_one(pool).await?;
+        assert!(rows.used_bytes() > baseline);
+        drop(row);
+        assert_eq!(rows.used_bytes(), baseline);
+        Ok(Self {
+            db,
+            rows,
+            roles,
+            profiles,
+            repository,
+            _directory: directory,
+        })
     }
     pub(super) async fn seed_user(&self, row: UserSeed<'_>) -> TestResult {
         sqlx::query("INSERT INTO main.user(id,username,password,nickname,avatar,phone,email,status,additional_info,created_at,updated_at) VALUES(?,?,'not-an-authentication-fixture',?,'/fixture/avatar','fixture-phone',?,?,?,?,?)")
@@ -218,11 +262,13 @@ impl Fixture {
         Ok(())
     }
     pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
-        let database = db.close().await;
-        let joined = native.shutdown().await;
-        database?;
-        joined?;
+        let Self {
+            _directory,
+            rows,
+            repository,
+            ..
+        } = self;
+        repository.close().await?;
         assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
         Ok(())
     }

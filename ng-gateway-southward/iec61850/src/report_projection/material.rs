@@ -1,11 +1,15 @@
 //! One admitted immutable variable backing for every physical report value group.
 
-use super::staging::{report_capacity, report_local_capacity, value_bytes};
-use super::{error, FieldTarget, MmsCatalog, PointTarget, StagedFields};
+use super::{
+    error,
+    staging::{report_capacity, report_local_capacity, value_bytes},
+    FieldTarget, MmsCatalog, PointTarget, StagedFields,
+};
 use crate::mapping;
 use chrono::{DateTime, Utc};
-use ng_gateway_runtime::admission::ByteLease;
-use ng_gateway_sdk::{error::DriverResult, southward::codec::ValueCodec, value::NGValue};
+use ng_gateway_models::value::NGValue;
+use ng_gateway_sdk::{admission::ByteLease, error::DriverResult, southward::codec::ValueCodec};
+
 use ng_proto_iec61850::mms::data::Data;
 use std::sync::Arc;
 

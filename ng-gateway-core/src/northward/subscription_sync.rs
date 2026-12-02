@@ -65,7 +65,6 @@ pub struct SyncPlan {
 
 impl SyncPlan {
     /// Returns true when the plan would not emit any events.
-    #[inline]
     pub fn is_empty(&self) -> bool {
         self.connect_filter.is_none()
             && self
@@ -106,13 +105,6 @@ pub struct SubscriptionSyncTracker {
 }
 
 impl SubscriptionSyncTracker {
-    /// Create a new subscription tracker.
-    pub fn new() -> Self {
-        Self {
-            states: DashMap::new(),
-        }
-    }
-
     /// Record the fact that an application observed a connected device.
     pub fn mark_connected(
         &self,
@@ -273,7 +265,7 @@ mod tests {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
         let values: [i32; 4096] = std::array::from_fn(|index| index as i32);
         let current = SubscriptionInfo::new(&original, 7, false, Some(&values), 1)?;
-        let tracker = SubscriptionSyncTracker::new();
+        let tracker = SubscriptionSyncTracker::default();
         let occupied = original
             .reserve(original.limit() - original.used_bytes())
             .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
@@ -307,7 +299,7 @@ mod tests {
     #[test]
     fn changed_sync_ids_refuse_full_capacity_and_preserve_exact_differences() -> io::Result<()> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let tracker = SubscriptionSyncTracker::new();
+        let tracker = SubscriptionSyncTracker::default();
         let previous = SubscriptionInfo::new(&original, 7, false, Some(&[1, 3, 5]), 0)?;
         let current = SubscriptionInfo::new(&original, 7, false, Some(&[3, 4, 7]), 0)?;
         let occupied = original
@@ -344,7 +336,7 @@ mod tests {
     #[test]
     fn all_to_specific_tracker_ids_are_admitted_and_filtered() -> io::Result<()> {
         let original = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let tracker = SubscriptionSyncTracker::new();
+        let tracker = SubscriptionSyncTracker::default();
         for id in [4, 7] {
             tracker.states.insert(
                 (7, id),

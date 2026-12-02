@@ -2,9 +2,12 @@
 
 use super::RuntimeChannel;
 use crate::{
+    allocation::Shared,
     error::{DriverError, DriverResult},
+    ffi::operation::Retained,
     revocation::Authority,
 };
+
 use downcast_rs::{impl_downcast, DowncastSync};
 use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -55,7 +58,13 @@ impl_downcast!(sync Resources);
 #[derive(Clone)]
 pub struct Prepared {
     resources: Arc<dyn Resources>,
-    _reservation: Arc<dyn Send + Sync>,
+    _reservation: Reservation,
+}
+
+#[derive(Clone)]
+enum Reservation {
+    Local { _owner: Arc<dyn Send + Sync> },
+    Native { _owner: Shared<Retained> },
 }
 
 impl Prepared {
@@ -63,7 +72,21 @@ impl Prepared {
     pub fn new(resources: Arc<dyn Resources>, reservation: Arc<dyn Send + Sync>) -> Self {
         Self {
             resources,
-            _reservation: reservation,
+            _reservation: Reservation::Local {
+                _owner: reservation,
+            },
+        }
+    }
+
+    pub(crate) fn with_native(
+        resources: Arc<dyn Resources>,
+        reservation: Shared<Retained>,
+    ) -> Self {
+        Self {
+            resources,
+            _reservation: Reservation::Native {
+                _owner: reservation,
+            },
         }
     }
 

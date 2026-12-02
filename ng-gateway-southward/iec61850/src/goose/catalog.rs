@@ -2,11 +2,11 @@
 //! Catalog evidence remains independent of namespace/profile/clock and activation authority.
 
 use crate::config::config_error;
-use ng_engineering_iec61850::{Applicability, ApplicabilityInput};
+use ng_engineering_iec61850::{model, Applicability, ApplicabilityInput};
 use ng_gateway_sdk::{
     engineering::{
         AssetDigest, Compilation, CompilationOutput, CompilationValue, CompileContext, Compiled,
-        DeclarationSource, Graph, Originals, Provenance, ReadContext,
+        DeclarationSource, Originals, Provenance, ReadContext,
     },
     error::{DriverError, DriverResult},
 };
@@ -428,26 +428,28 @@ impl Catalog {
             max_model_bytes: bounds.max_graph_bytes,
         };
         let declaration = originals
-            .model(reference.declaration.digest, context.clone())
+            .model_input(reference.declaration.digest, context.clone())
             .await?;
         let observation = originals
-            .model(reference.observation.digest, context)
+            .model_input(reference.observation.digest, context.clone())
             .await?;
-        if declaration.digest != reference.declaration.digest
-            || observation.digest != reference.observation.digest
-            || !matches!(declaration.provenance, Provenance::Scl { .. })
-            || !matches!(observation.provenance, Provenance::Mms { .. })
+        if declaration.source.digest != reference.declaration.digest
+            || observation.source.digest != reference.observation.digest
+            || !matches!(declaration.source.provenance(), Provenance::Scl { .. })
+            || !matches!(observation.source.provenance(), Provenance::Mms { .. })
         {
             return Err(config_error(
                 "GOOSE source compiler rejected substituted digest or source role",
             ));
         }
-        let provenance = observation.provenance.clone();
-        declaration.declarations.validate(&declaration.provenance)?;
-        observation.declarations.validate(&observation.provenance)?;
-        let declarations = observation.declarations;
-        let declaration = graph(declaration.graph, bounds.max_graph_bytes)?;
-        let observation = graph(observation.graph, bounds.max_graph_bytes)?;
+        let provenance = observation.source.provenance().clone();
+        declaration
+            .declarations
+            .validate(declaration.source.provenance())?;
+        observation.declarations.validate(&provenance)?;
+        let declarations = observation.declarations.clone();
+        let declaration = model::compile(originals, declaration, bounds.max_work, &context).await?;
+        let observation = model::compile(originals, observation, bounds.max_work, &context).await?;
         // The genuine host engineering owner reserves count/bytes before CPU work,
         // retains the job through actual join and attaches its result reservation.
         originals
@@ -534,7 +536,7 @@ impl Compilation for Job {
     fn max_work(&self) -> usize {
         self.bounds.max_work
     }
-    fn execute(self: Box<Self>, context: CompileContext) -> DriverResult<CompilationValue> {
+    fn execute(self: Box<Self>, context: CompileContext<'_>) -> DriverResult<CompilationValue> {
         context.check()?;
         let Self {
             reference,
@@ -722,17 +724,4 @@ impl Compilation for Job {
             retained_bytes,
         })
     }
-}
-
-/// Never copy or erase a graph's host admission to obtain a protocol view.
-fn graph(graph: Arc<dyn Graph>, maximum: usize) -> DriverResult<Arc<Compiled<Model>>> {
-    let graph = graph
-        .downcast_arc::<Compiled<Model>>()
-        .map_err(|_| config_error("host source graph type is not canonical IEC engineering"))?;
-    if graph.reserved_bytes == 0 || graph.reserved_bytes > maximum {
-        return Err(config_error(
-            "host source graph exceeds caller retention admission",
-        ));
-    }
-    Ok(graph)
 }

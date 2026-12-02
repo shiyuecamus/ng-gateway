@@ -1,11 +1,11 @@
 use ng_gateway_sdk::{
-    southward::transport::tcp::Endpoint,
     ui_schema::{
         DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, UiProps, Union,
         UnionCase,
     },
     ui_text,
 };
+use ng_gateway_southward_transport::tcp::Endpoint;
 use serde_json::json;
 
 use crate::types::{DataBits, Endianness, ModbusFunctionCode, Parity, StopBits};

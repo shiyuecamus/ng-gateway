@@ -46,11 +46,9 @@ impl CollectorConcurrencyProfile {
     ///
     /// This is the safe default for serial-bus protocols (Modbus RTU, etc.)
     /// and single-connection drivers.
-    #[inline]
     pub const fn serial() -> Self {
-        // SAFETY: literal 1 is non-zero.
         Self {
-            max_concurrency: unsafe { NonZeroUsize::new_unchecked(1) },
+            max_concurrency: NonZeroUsize::MIN,
         }
     }
 
@@ -58,23 +56,18 @@ impl CollectorConcurrencyProfile {
     ///
     /// Typically set to the I/O pool size (e.g., TCP connection count).
     /// Falls back to 1 if `n` is 0.
-    #[inline]
     pub fn concurrent(n: usize) -> Self {
-        let n = n.max(1);
         Self {
-            // SAFETY: n >= 1 after `max(1)`.
-            max_concurrency: unsafe { NonZeroUsize::new_unchecked(n) },
+            max_concurrency: NonZeroUsize::new(n).unwrap_or(NonZeroUsize::MIN),
         }
     }
 
     /// Returns the maximum concurrency as a plain `usize`.
-    #[inline]
     pub const fn get(&self) -> usize {
         self.max_concurrency.get()
     }
 
     /// Returns `true` if this profile is strictly serialized (`max_concurrency == 1`).
-    #[inline]
     pub const fn is_serial(&self) -> bool {
         self.max_concurrency.get() == 1
     }

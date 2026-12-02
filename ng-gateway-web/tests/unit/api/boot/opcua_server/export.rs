@@ -11,13 +11,13 @@ use crate::{
         import::transport::Service,
     },
     capability::{tests::workbook_fixture, ObservationBody},
+    response::{error::WebError, WebResult},
 };
 use actix_web::body::MessageBody;
 use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
 use chrono::{TimeZone, Utc};
 use futures_util::{future::poll_fn, poll};
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_models::{settings::TemplateImport, web::input::RequestInput};
+use ng_gateway_domain::{settings::TemplateImport, web::input::RequestInput};
 use ng_gateway_sdk::northward::opcua_server::OpcuaServerCertSummary;
 use std::{
     io::{Cursor, Read},

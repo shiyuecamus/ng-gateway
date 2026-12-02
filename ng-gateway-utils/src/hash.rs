@@ -15,7 +15,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_hex_preserves_standard_digest() {
+    fn sha256_known_digest() {
         let data = b"hello world";
         let hash = sha256_hex(data);
         assert_eq!(hash.len(), 64);

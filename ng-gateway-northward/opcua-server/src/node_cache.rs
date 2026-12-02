@@ -8,8 +8,6 @@ use opcua_types::{
     EncodingResult, Error, NodeId, StatusCode,
 };
 use parking_lot::RwLock;
-#[cfg(test)]
-use std::sync::Arc;
 use std::{collections::hash_map::RandomState, hash::BuildHasher};
 use uuid::Uuid;
 
@@ -33,11 +31,11 @@ impl NodeBinding {
             meta: PointMeta {
                 point_id: meta.point_id,
                 channel_id: meta.channel_id,
-                channel_name: scope.arc_str(meta.channel_name.as_ref())?,
+                channel_name: scope.arc_str(meta.channel_name.as_ref())?.into(),
                 device_id: meta.device_id,
-                device_name: scope.arc_str(meta.device_name.as_ref())?,
-                point_name: scope.arc_str(meta.point_name.as_ref())?,
-                point_key: scope.arc_str(meta.point_key.as_ref())?,
+                device_name: scope.arc_str(meta.device_name.as_ref())?.into(),
+                point_name: scope.arc_str(meta.point_name.as_ref())?.into(),
+                point_key: scope.arc_str(meta.point_key.as_ref())?.into(),
                 data_type: meta.data_type,
                 point_type: meta.point_type,
                 access_mode: meta.access_mode,
@@ -45,7 +43,8 @@ impl NodeBinding {
                     .unit
                     .as_ref()
                     .map(|value| scope.arc_str(value.as_ref()))
-                    .transpose()?,
+                    .transpose()?
+                    .map(Into::into),
                 min_value: meta.min_value,
                 max_value: meta.max_value,
                 transform: meta.transform,
@@ -53,7 +52,8 @@ impl NodeBinding {
                     .description
                     .as_ref()
                     .map(|value| scope.arc_str(value.as_ref()))
-                    .transpose()?,
+                    .transpose()?
+                    .map(Into::into),
             },
         })
     }
@@ -369,7 +369,7 @@ mod tests {
             device_name: "device".into(),
             point_name: "point".into(),
             point_key: "key".into(),
-            data_type: ng_gateway_sdk::southward::types::DataType::Float64,
+            data_type: ng_gateway_models::value::data_type::DataType::Float64,
             point_type: ng_gateway_sdk::southward::types::DataPointType::Telemetry,
             access_mode: ng_gateway_sdk::southward::types::AccessMode::ReadWrite,
             unit: Some("℃".into()),
@@ -403,11 +403,14 @@ mod tests {
                 Ok(())
             })?;
         assert_eq!(committed.meta, input);
-        assert!(!Arc::ptr_eq(
-            &committed.meta.channel_name,
-            &input.channel_name
+        assert!(!std::ptr::eq::<str>(
+            committed.meta.channel_name.as_ref(),
+            input.channel_name.as_ref()
         ));
-        assert!(!Arc::ptr_eq(&committed.meta.point_name, &input.point_name));
+        assert!(!std::ptr::eq::<str>(
+            committed.meta.point_name.as_ref(),
+            input.point_name.as_ref(),
+        ));
         input.point_name = "replacement source definition".into();
         assert_eq!(committed.meta.point_name.as_ref(), "原始点位");
         let reader = committed.clone();
@@ -562,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_by_point_clears_reverse() -> EncodingResult<()> {
+    fn point_removal_clears_reverse() -> EncodingResult<()> {
         let (budget, cache, incarnation) = fixture();
         let old = cache.materialize(
             incarnation,

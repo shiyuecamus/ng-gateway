@@ -5,8 +5,10 @@
 //! its failure never becomes a caller-visible syntax or type decision.
 
 use super::read::{ActionRow, ReadError};
-use ng_gateway_models::entities::action::{Parameter, Parameters};
-use ng_gateway_models::json_bound::{prefix_graph_bound, value_bound_from_slice};
+use ng_gateway_domain::{
+    domain::action::{Parameter, Parameters},
+    json_bound::{prefix_graph_bound, value_bound_from_slice},
+};
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::Shared,
@@ -32,13 +34,9 @@ const FIELDS: [&str; 12] = [
 /// eight scalar zeroes, eleven commas and two brackets. It is a syntax bound only.
 const MIN_PARAMETER_BYTES: usize = 33;
 
-/// Checked byte arithmetic refuses admission before any corresponding backing exists.
-fn add(left: usize, right: usize) -> Option<usize> {
-    left.checked_add(right)
-}
 /// Pinned u8 growth/shrink peak including old backing and its replacement.
 fn text_peak(length: usize) -> Option<usize> {
-    add(length, length.checked_mul(2)?.max(8))
+    length.checked_add(length.checked_mul(2)?.max(8))
 }
 /// Decimal width without allocating a diagnostic before its receipt.
 fn digits(mut value: usize) -> usize {
@@ -51,9 +49,12 @@ fn digits(mut value: usize) -> usize {
 }
 /// All input-bearing diagnostics reachable through native Parameters/Parameter.
 fn error_length(input_bytes: usize) -> Option<usize> {
-    let debug = add(input_bytes.checked_mul(6)?, 2)?;
-    let string = add("string ".len(), debug)?;
-    let floating = add("floating point `".len(), 24)?.checked_add("`".len())?;
+    let debug = input_bytes.checked_mul(6)?.checked_add(2)?;
+    let string = "string ".len().checked_add(debug)?;
+    let floating = "floating point `"
+        .len()
+        .checked_add(24)?
+        .checked_add("`".len())?;
     let unexpected = [
         string,
         floating,
@@ -78,13 +79,23 @@ fn error_length(input_bytes: usize) -> Option<usize> {
     .into_iter()
     .map(str::len)
     .max()?;
-    let invalid = add("invalid value: ".len(), unexpected)?
+    let invalid = "invalid value: "
+        .len()
+        .checked_add(unexpected)?
         .checked_add(", expected ".len())?
         .checked_add(expected)?;
     let field = FIELDS.into_iter().map(str::len).max()?;
-    let missing = add("missing field `".len(), field)?.checked_add("`".len())?;
-    let duplicate = add("duplicate field `".len(), field)?.checked_add("`".len())?;
-    let length = add("invalid length ".len(), digits(input_bytes))?
+    let missing = "missing field `"
+        .len()
+        .checked_add(field)?
+        .checked_add("`".len())?;
+    let duplicate = "duplicate field `"
+        .len()
+        .checked_add(field)?
+        .checked_add("`".len())?;
+    let length = "invalid length "
+        .len()
+        .checked_add(digits(input_bytes))?
         .checked_add(", expected ".len())?
         .checked_add("struct Parameter with 12 elements".len())?;
     // DataType's unchanged serde_repr i16 discriminants are0 through14.
@@ -93,8 +104,10 @@ fn error_length(input_bytes: usize) -> Option<usize> {
     ];
     let payload = names
         .iter()
-        .try_fold(0usize, |sum, name| add(sum, name.len()))?;
-    let repr = add("invalid value: ".len(), "-32768".len())?
+        .try_fold(0usize, |sum, name| sum.checked_add(name.len()))?;
+    let repr = "invalid value: "
+        .len()
+        .checked_add("-32768".len())?
         .checked_add(", expected one of: ".len())?
         .checked_add(payload)?
         .checked_add((names.len() - 1).checked_mul(", ".len())?)?;
@@ -132,8 +145,9 @@ pub(super) fn receive(
     let original = receiving.budget();
     let error = error_length(input.len()).ok_or(ReadError::Capacity)?;
     let scratch = text_peak(input.len()).ok_or(ReadError::Capacity)?;
-    let work =
-        add(scratch, text_peak(error).ok_or(ReadError::Capacity)?).ok_or(ReadError::Capacity)?;
+    let work = scratch
+        .checked_add(text_peak(error).ok_or(ReadError::Capacity)?)
+        .ok_or(ReadError::Capacity)?;
     let mut working = original.reserve(work).ok_or(ReadError::Capacity)?;
     let graph = match value_bound_from_slice(input, 0) {
         Ok(bound) => bound,
@@ -155,10 +169,14 @@ pub(super) fn receive(
             .checked_next_power_of_two()
             .ok_or(ReadError::Capacity)?
     };
-    let vector_peak = Layout::array::<Parameter>(add(capacity, count).ok_or(ReadError::Capacity)?)
-        .map_err(|_| ReadError::Capacity)?
-        .size();
-    let peak = add(graph.peak, vector_peak).ok_or(ReadError::Capacity)?;
+    let vector_peak =
+        Layout::array::<Parameter>(capacity.checked_add(count).ok_or(ReadError::Capacity)?)
+            .map_err(|_| ReadError::Capacity)?
+            .size();
+    let peak = graph
+        .peak
+        .checked_add(vector_peak)
+        .ok_or(ReadError::Capacity)?;
     let mut data = original.reserve(peak).ok_or(ReadError::Capacity)?;
     match serde_json::from_slice::<Parameters>(input) {
         Ok(parameters) => {
@@ -169,7 +187,7 @@ pub(super) fn receive(
             }
             let retained = Layout::array::<Parameter>(actual_capacity)
                 .ok()
-                .and_then(|layout| add(graph.retained, layout.size()));
+                .and_then(|layout| graph.retained.checked_add(layout.size()));
             let Some(retained) = retained else {
                 drop(parameters);
                 return Err(ReadError::Capacity);

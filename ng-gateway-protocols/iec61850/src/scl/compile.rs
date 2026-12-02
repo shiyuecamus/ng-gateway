@@ -6,11 +6,13 @@ use super::{
     templates::Templates,
     Limits, Profile,
 };
-use crate::engineering::{
-    AccessPoint, DataNode, DeclaredValue, InstanceValue, LogicalDevice, LogicalNode, Model,
-    NodeKind, PathComponent, Server, ValueKind,
+use crate::{
+    engineering::{
+        AccessPoint, DataNode, DeclaredValue, InstanceValue, LogicalDevice, LogicalNode, Model,
+        NodeKind, PathComponent, Server, ValueKind,
+    },
+    xml::{Document, Node},
 };
-use crate::xml::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem::size_of,

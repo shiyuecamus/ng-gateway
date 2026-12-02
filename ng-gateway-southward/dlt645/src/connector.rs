@@ -106,7 +106,6 @@ impl Connector for Dl645Connector {
     type Handle = Dl645Handle;
     type Session = Dl645Session;
 
-    #[inline]
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where
         Self: Sized,

@@ -9,9 +9,11 @@ rust-version = { workspace = true }
 crate-type = ["cdylib"]
 
 [dependencies]
+ng-gateway-models.workspace = true
 ng-gateway-pki = { workspace = true }
 ng-gateway-runtime = { workspace = true }
-ng-gateway-sdk = "=0.0.0-boot"
+ng-gateway-plugin-runtime.workspace = true
+ng-gateway-sdk = "=0.2.0"
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154" }

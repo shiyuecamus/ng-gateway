@@ -31,6 +31,7 @@ use crate::{
     },
     publication::RuntimeSubscriber,
 };
+use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_sdk::{
     capability::{Context, Reply},
     error::{NorthwardError, NorthwardResult},
@@ -77,7 +78,9 @@ impl OpcuaServerInspector {
                 reason: "OPC UA Server inspector requires a null request".into(),
             });
         }
-        let snapshot = self.snapshot(DecodeScope::new(context.allocation_budget()))?;
+        let original = native_budget(context.allocation_budget())
+            .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
+        let snapshot = self.snapshot(DecodeScope::new(&original))?;
         context.respond(snapshot.as_ref()).map_err(Into::into)
     }
 
@@ -163,7 +166,7 @@ impl OpcuaServerInspector {
         for binding in bindings.iter() {
             let point_id = binding.point_id;
             let node_id = binding.node_id.as_ref();
-            let Some(_) = self.runtime_api.get_point_meta(point_id) else {
+            let Some(_) = self.runtime_api.get_point_meta(point_id)? else {
                 warn!(
                     point_id,
                     "skipping materialized OPC UA NodeId; PointMeta no longer present in runtime index"
@@ -287,59 +290,63 @@ impl From<CertSummary> for OpcuaServerCertSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::publication::RuntimePublication;
-    use crate::publication::{channel, RuntimePublicationGuard};
+    use crate::publication::{channel, RuntimePublication, RuntimePublicationGuard};
     use async_trait::async_trait;
+    use ng_gateway_models::value::data_type::DataType;
     use ng_gateway_sdk::{
         northward::{
-            model::PointMeta, opcua_server::CAPABILITY_INSPECTOR_BOOT, runtime_api::ScopeChange,
+            model::{PointMeta, PointSnapshot},
+            opcua_server::CAPABILITY_INSPECTOR_BOOT,
+            runtime_api::{PointChanges, PointList, ScopeChanges},
         },
-        southward::{
-            types::{AccessMode, DataPointType, DataType},
-            RuntimeDelta,
-        },
+        southward::types::{AccessMode, DataPointType},
         transform::Transform,
     };
     use opcua_types::NodeId;
     use serde_json::json;
-    use tokio::sync::broadcast;
 
     /// Use the actual admitted byte interface while keeping existing semantic assertions.
     async fn inspect(
         inspector: &OpcuaServerInspector,
         request: serde_json::Value,
     ) -> NorthwardResult<serde_json::Value> {
-        struct Reservation(ng_gateway_runtime::admission::ByteBudget);
+        struct Reservation(ng_gateway_sdk::admission::ByteBudget);
         impl ng_gateway_sdk::capability::ResponseReservation for Reservation {
             fn response_limit(&self) -> usize {
                 4 * 1024 * 1024
             }
-            fn allocation_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+            fn allocation_budget(&self) -> &ng_gateway_sdk::admission::ByteBudget {
                 &self.0
             }
             fn reserve_response(
                 &self,
                 bytes: usize,
-            ) -> Result<ng_gateway_runtime::admission::ByteLease, ng_gateway_sdk::capability::Error>
-            {
-                self.0
-                    .reserve(bytes)
-                    .ok_or(ng_gateway_sdk::capability::Error::ResourceExhausted {
+            ) -> Result<
+                ng_gateway_sdk::admission::ByteLease,
+                ng_gateway_error::capability::CapabilityError,
+            > {
+                self.0.reserve(bytes).ok_or(
+                    ng_gateway_error::capability::CapabilityError::ResourceExhausted {
                         resource: "fixture inspector reply",
-                    })
+                    },
+                )
             }
         }
         let budget = {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
             .expect("test budget admission")
         };
-        let authority = ng_gateway_runtime::cancellation::Authority::new(budget.clone())
-            .map_err(ng_gateway_sdk::capability::Error::from)?;
+        let authority =
+            ng_gateway_sdk::cancellation::Authority::new(budget.clone()).map_err(|_| {
+                ng_gateway_error::capability::CapabilityError::ResourceExhausted {
+                    resource: "capability cancellation storage",
+                }
+            })?;
         let context = Context::new(
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             authority,
@@ -374,8 +381,11 @@ mod tests {
 
     #[async_trait]
     impl NorthwardRuntimeApi for FakeRuntime {
-        fn get_point_meta(&self, point_id: i32) -> Option<Arc<PointMeta>> {
-            self.points.get(&point_id).map(|e| Arc::clone(e.value()))
+        fn get_point_meta(&self, point_id: i32) -> NorthwardResult<Option<PointSnapshot>> {
+            Ok(self
+                .points
+                .get(&point_id)
+                .map(|e| PointSnapshot::Local(Arc::clone(e.value()))))
         }
 
         fn get_point_meta_by_path(
@@ -383,20 +393,25 @@ mod tests {
             _channel_name: &str,
             _device_name: &str,
             _point_key: &str,
-        ) -> Option<Arc<PointMeta>> {
-            None
+        ) -> NorthwardResult<Option<PointSnapshot>> {
+            Ok(None)
         }
 
-        fn subscribe_runtime_delta(&self) -> broadcast::Receiver<RuntimeDelta> {
-            broadcast::channel(1).1
+        fn subscribe_point_changes(&self) -> NorthwardResult<PointChanges> {
+            Err(NorthwardError::NotConnected)
         }
 
-        fn list_point_meta(&self) -> Vec<Arc<PointMeta>> {
-            self.points.iter().map(|e| Arc::clone(e.value())).collect()
+        fn list_point_meta(&self) -> NorthwardResult<PointList> {
+            Ok(PointList::Local(
+                self.points
+                    .iter()
+                    .map(|e| PointSnapshot::Local(Arc::clone(e.value())))
+                    .collect(),
+            ))
         }
 
-        fn subscribe_scope_changes(&self) -> broadcast::Receiver<ScopeChange> {
-            broadcast::channel(1).1
+        fn subscribe_scope_changes(&self) -> NorthwardResult<ScopeChanges> {
+            Err(NorthwardError::NotConnected)
         }
     }
 
@@ -494,6 +509,7 @@ mod tests {
             incarnation,
             runtime
                 .get_point_meta(1)
+                .expect("fixture metadata lookup")
                 .expect("committed fixture metadata")
                 .as_ref(),
             NodeId::new(1, "ch/dev/k1".to_string()),
@@ -539,6 +555,7 @@ mod tests {
             incarnation,
             runtime
                 .get_point_meta(1)
+                .expect("fixture metadata lookup")
                 .expect("committed fixture metadata")
                 .as_ref(),
             NodeId::new(1, "ch/dev/k1"),
@@ -573,6 +590,7 @@ mod tests {
             incarnation,
             runtime
                 .get_point_meta(1)
+                .expect("fixture metadata lookup")
                 .expect("committed fixture metadata")
                 .as_ref(),
             NodeId::new(1, "old-channel/old-device/old-key"),
@@ -590,6 +608,7 @@ mod tests {
             incarnation,
             runtime
                 .get_point_meta(1)
+                .expect("fixture metadata lookup")
                 .expect("replacement metadata")
                 .as_ref(),
             node_id,
@@ -634,6 +653,7 @@ mod tests {
             incarnation,
             runtime
                 .get_point_meta(1)
+                .expect("fixture metadata lookup")
                 .expect("committed fixture metadata")
                 .as_ref(),
             NodeId::new(1, "channel/device/key"),
@@ -680,7 +700,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_skips_orphan_point_ids_silently() {
+    async fn omit_orphan_point_ids() {
         let cfg = config();
         let runtime = FakeRuntime::new().into_runtime();
         let (cache, incarnation) = cache_fixture();
@@ -712,6 +732,7 @@ mod tests {
             incarnation,
             runtime
                 .get_point_meta(1)
+                .expect("fixture metadata lookup")
                 .expect("committed fixture metadata")
                 .as_ref(),
             NodeId::new(1, "b-channel/dev/k".to_string()),
@@ -721,6 +742,7 @@ mod tests {
             incarnation,
             runtime
                 .get_point_meta(3)
+                .expect("fixture metadata lookup")
                 .expect("committed fixture metadata")
                 .as_ref(),
             NodeId::new(1, "a-channel/dev/z".to_string()),
@@ -730,6 +752,7 @@ mod tests {
             incarnation,
             runtime
                 .get_point_meta(2)
+                .expect("fixture metadata lookup")
                 .expect("committed fixture metadata")
                 .as_ref(),
             NodeId::new(1, "a-channel/dev/k".to_string()),
@@ -766,6 +789,7 @@ mod tests {
             incarnation,
             runtime
                 .get_point_meta(1)
+                .expect("fixture metadata lookup")
                 .expect("committed fixture metadata")
                 .as_ref(),
             NodeId::new(1, "通道一/1号温湿度计/湿度".to_string()),
@@ -784,7 +808,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_unknown_op_with_validation_failed() {
+    async fn unknown_operation_validation_error() {
         let cfg = config();
         let runtime = FakeRuntime::new().into_runtime();
         let (cache, incarnation) = cache_fixture();

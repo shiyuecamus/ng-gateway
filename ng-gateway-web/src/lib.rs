@@ -4,13 +4,19 @@ mod ingress;
 pub(crate) mod api;
 mod capability;
 mod extractors;
+mod history_cursor;
 mod middleware;
+#[cfg(feature = "phase01-observation")]
+pub mod observation;
 mod rbac;
+mod response;
+#[cfg(feature = "phase01-observation")]
+pub mod snapshot_observation;
 mod static_ui;
 mod streams;
 mod tls;
-mod validation;
 
+use crate::response::{error::WebError, WebResult};
 use actix_web::{
     dev::{Server, ServerHandle},
     middleware::{Compress, Logger, NormalizePath},
@@ -20,9 +26,8 @@ use actix_web::{
 use async_trait::async_trait;
 use ingress::ApiJsonLimits;
 use middleware::cors::middleware;
-use ng_gateway_core::network::service::NetworkService;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
+    authentication::AuthenticationAuthority,
     domain::resource_quota::{
         web_http_ingress::{HttpIngressQuotaSource, QuotaManagementSource},
         web_template_transport::WebTemplateQuotaSource,
@@ -30,10 +35,48 @@ use ng_gateway_models::{
         web_ui_preparation::WebUiQuotaSource,
         websocket_admission::WebSocketQuotaSource,
     },
+    enums::common::EntityType,
+    error::{storage::StorageError, NGError, NGResult},
+    lifecycle::{
+        ApplicationReadiness, StartupContext, WebAlarm, WebConfiguration, WebControl, WebIdentity,
+        WebInfrastructure, WebManagement, WebNorthward, WebSouthward, WebStartup,
+    },
+    ports::{
+        action::ActionReader,
+        app::{AppQueueReader, AppReferenceReader},
+        app_read::AppReader,
+        app_sub::AppSubReader,
+        branding::{BrandingReader, BrandingWriter},
+        capability::Capabilities,
+        configuration_conflicts::ConfigurationConflicts,
+        control_binding::ControlBindingReader,
+        control_history::ControlHistoryReader,
+        control_operations::ControlOperations,
+        driver_read::DriverReader,
+        driver_registration::DriverRegistrationStore,
+        driver_template::DriverTemplateReader,
+        engineering::Engineering,
+        engineering_publication::EngineeringPublication,
+        logging::{HostLogging, LogOverrideScope, ScopedLogTargets, ScopedLogging},
+        menu::MenuReader,
+        metrics::MetricsSource,
+        monitor::MonitorSnapshots,
+        network::{NetworkManagement, NetworkStart, NetworkStarter},
+        plugin_read::{PluginArtifactReader, PluginReader},
+        plugin_registration::PluginRegistrationStore,
+        quota_alarm::{QuotaAlarmReader, QuotaAlarmWriter},
+        quota_journal::QuotaChanges,
+        role::{RoleCodeConflicts, RoleReader},
+        runtime_quotas::RuntimeQuotas,
+        topology::TopologyReader,
+        user_profile::UserProfileReader,
+    },
     settings::Settings,
-    Gateway, PermChecker, WebServer,
+    ActionRuntimeCmd, AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DeviceRuntimeCmd,
+    DriverRuntimeCmd, NorthwardManager, PermChecker, PluginRuntimeCmd, PointRuntimeCmd,
+    SouthwardManager, WebServer,
 };
-use ng_gateway_runtime::{allocation::Shared, execution::RuntimeContext};
+use ng_gateway_runtime::allocation::Shared;
 use static_ui::{error::UiFailure, preparation::UiPreparation, UiService};
 use std::{
     error::Error,
@@ -43,16 +86,121 @@ use std::{
 };
 use tokio::sync::Mutex;
 use tracing::{info, instrument, Instrument};
-use validation::{manager::ValidationManager, prelude::create_default_manager, EntityValidator};
 
-/// Shared application state
 #[derive(Clone)]
-pub struct AppState {
+struct ScopedLogService {
+    control: Arc<dyn ScopedLogging>,
+    targets: Arc<dyn ScopedLogTargets>,
+    readiness: Shared<dyn ApplicationReadiness>,
+}
+
+impl ScopedLogService {
+    async fn require_target(&self, scope: LogOverrideScope) -> WebResult<()> {
+        if !self.readiness.is_ready() {
+            return Err(StorageError::StorageUnavailable.into());
+        }
+        let (entity, exists) = match scope {
+            LogOverrideScope::App(id) => (EntityType::App, self.targets.app_exists(id).await?),
+            LogOverrideScope::Channel(id) => {
+                (EntityType::Channel, self.targets.channel_exists(id).await?)
+            }
+            LogOverrideScope::Global => return Ok(()),
+        };
+        if !exists {
+            return Err(WebError::NotFound(entity.to_string()));
+        }
+        Ok(())
+    }
+}
+
+struct BrandingReads {
+    repository: Arc<dyn BrandingReader>,
+    readiness: Shared<dyn ApplicationReadiness>,
+}
+
+impl BrandingReads {
+    fn repository(&self) -> Result<&dyn BrandingReader, StorageError> {
+        if self.readiness.is_ready() {
+            Ok(self.repository.as_ref())
+        } else {
+            Err(StorageError::StorageUnavailable)
+        }
+    }
+}
+
+/// Ready HTTP workers read driver projections from the installed catalogue.
+struct DriverReads {
+    reader: Arc<dyn DriverReader>,
+    readiness: Shared<dyn ApplicationReadiness>,
+}
+
+impl DriverReads {
+    fn repository(&self) -> Result<&dyn DriverReader, StorageError> {
+        if self.readiness.is_ready() {
+            Ok(self.reader.as_ref())
+        } else {
+            Err(StorageError::StorageUnavailable)
+        }
+    }
+}
+
+/// The one installed template source made available to ready Web workers.
+struct DriverTemplateReads {
+    reader: Arc<dyn DriverTemplateReader>,
+    readiness: Shared<dyn ApplicationReadiness>,
+}
+
+impl DriverTemplateReads {
+    fn repository(&self) -> Result<&dyn DriverTemplateReader, StorageError> {
+        if self.readiness.is_ready() {
+            Ok(self.reader.as_ref())
+        } else {
+            Err(StorageError::StorageUnavailable)
+        }
+    }
+}
+
+/// Management services shared by every HTTP worker.
+pub struct ManagementServices {
     streams: Arc<streams::Streams>,
     permissions: Arc<dyn PermChecker>,
     router_prefix: String,
-    validator: Arc<ValidationManager>,
-    gateway: Arc<dyn Gateway>,
+    driver_commands: Arc<dyn DriverRuntimeCmd>,
+    southward: Arc<dyn SouthwardManager>,
+    channel_commands: Arc<dyn ChannelRuntimeCmd>,
+    device_commands: Arc<dyn DeviceRuntimeCmd>,
+    point_commands: Arc<dyn PointRuntimeCmd>,
+    action_commands: Arc<dyn ActionRuntimeCmd>,
+    control_operations: Arc<dyn ControlOperations>,
+    app_commands: Arc<dyn AppRuntimeCmd>,
+    plugin_commands: Arc<dyn PluginRuntimeCmd>,
+    northward: Arc<dyn NorthwardManager>,
+    runtime_quotas: Arc<dyn RuntimeQuotas>,
+    authentication: Arc<dyn AuthenticationAuthority>,
+    control_bindings: Arc<dyn ControlBindingReader>,
+    control_history: Arc<dyn ControlHistoryReader>,
+    quota_alarm_reader: Arc<dyn QuotaAlarmReader>,
+    quota_alarm_writer: Arc<dyn QuotaAlarmWriter>,
+    app_reads: api::boot::app::AppReads,
+    plugins: api::boot::plugin::PluginCatalog,
+    driver_registrations: Arc<dyn DriverRegistrationStore>,
+    configuration_conflicts: Arc<dyn ConfigurationConflicts>,
+    topology: api::boot::topology::TopologyReads,
+    app_queue_reader: Arc<dyn AppQueueReader>,
+    quota_changes: QuotaChanges,
+    readiness: Shared<dyn ApplicationReadiness>,
+    user_profiles: api::boot::user::UserProfileReads,
+    capabilities: Arc<dyn Capabilities>,
+    engineering: Arc<dyn Engineering>,
+    engineering_publication: Arc<dyn EngineeringPublication>,
+    metrics: Arc<dyn MetricsSource>,
+    monitor_snapshots: Arc<dyn MonitorSnapshots>,
+    /// The subscription mutation capability used by its HTTP handlers.
+    app_subscriptions: Arc<dyn AppSubRuntimeCmd>,
+    /// Log override leases are owned by the original installed controller.
+    scoped_logging: ScopedLogService,
+    /// Keyed continuation authority for the lifetime of this Web server.
+    history_cursor: history_cursor::HistoryCursorCodec,
     native_uploads: Arc<tokio::sync::Semaphore>,
     native_max_image_bytes: u64,
     /// HTTP upload buffers are admitted before consuming multipart payloads.
@@ -61,12 +209,103 @@ pub struct AppState {
     engineering_upload_timeout_ms: u64,
 }
 
+impl ManagementServices {
+    /// Preserve the original ready-only storage admission before an alarm catalogue read.
+    fn quota_alarm_reader(&self) -> WebResult<&dyn QuotaAlarmReader> {
+        if !self.readiness.is_ready() {
+            return Err(StorageError::StorageUnavailable.into());
+        }
+        Ok(self.quota_alarm_reader.as_ref())
+    }
+
+    fn quota_alarm_writer(&self) -> WebResult<&dyn QuotaAlarmWriter> {
+        if !self.readiness.is_ready() {
+            return Err(StorageError::StorageUnavailable.into());
+        }
+        Ok(self.quota_alarm_writer.as_ref())
+    }
+
+    fn app_queue_reader(&self) -> WebResult<&dyn AppQueueReader> {
+        if !self.readiness.is_ready() {
+            return Err(StorageError::StorageUnavailable.into());
+        }
+        Ok(self.app_queue_reader.as_ref())
+    }
+
+    fn driver_registrations(&self) -> Result<&dyn DriverRegistrationStore, StorageError> {
+        if self.readiness.is_ready() {
+            Ok(self.driver_registrations.as_ref())
+        } else {
+            Err(StorageError::StorageUnavailable)
+        }
+    }
+
+    fn configuration_conflicts(&self) -> Result<&dyn ConfigurationConflicts, StorageError> {
+        if self.readiness.is_ready() {
+            Ok(self.configuration_conflicts.as_ref())
+        } else {
+            Err(StorageError::StorageUnavailable)
+        }
+    }
+
+    fn read_quota_changes(&self) -> WebResult<&QuotaChanges> {
+        if !self.readiness.is_ready() {
+            return Err(StorageError::StorageUnavailable.into());
+        }
+        Ok(&self.quota_changes)
+    }
+}
+
 /// NGWebServer handles the web server initialization and management
 pub struct NGWebServer {
     settings: Settings,
-    startup: ng_gateway_models::lifecycle::StartupContext,
+    startup: StartupContext,
+    readiness: Shared<dyn ApplicationReadiness>,
     permissions: Arc<dyn PermChecker>,
-    gateway: Arc<dyn Gateway>,
+    authentication: Arc<dyn AuthenticationAuthority>,
+    driver_commands: Arc<dyn DriverRuntimeCmd>,
+    southward: Arc<dyn SouthwardManager>,
+    channel_commands: Arc<dyn ChannelRuntimeCmd>,
+    device_commands: Arc<dyn DeviceRuntimeCmd>,
+    point_commands: Arc<dyn PointRuntimeCmd>,
+    action_commands: Arc<dyn ActionRuntimeCmd>,
+    engineering: Arc<dyn Engineering>,
+    engineering_publication: Arc<dyn EngineeringPublication>,
+    control_operations: Arc<dyn ControlOperations>,
+    app_commands: Arc<dyn AppRuntimeCmd>,
+    plugin_commands: Arc<dyn PluginRuntimeCmd>,
+    app_subscriptions: Arc<dyn AppSubRuntimeCmd>,
+    northward: Arc<dyn NorthwardManager>,
+    capabilities: Arc<dyn Capabilities>,
+    metrics: Arc<dyn MetricsSource>,
+    monitor_snapshots: Arc<dyn MonitorSnapshots>,
+    runtime_quotas: Arc<dyn RuntimeQuotas>,
+    branding: Arc<dyn BrandingWriter>,
+    branding_reader: Arc<dyn BrandingReader>,
+    menu_reader: Arc<dyn MenuReader>,
+    app_sub_reader: Arc<dyn AppSubReader>,
+    action_reader: Arc<dyn ActionReader>,
+    configuration_conflicts: Arc<dyn ConfigurationConflicts>,
+    topology_reader: Arc<dyn TopologyReader>,
+    role_reader: Arc<dyn RoleReader>,
+    user_profile_reader: Arc<dyn UserProfileReader>,
+    role_code_conflicts: Arc<dyn RoleCodeConflicts>,
+    control_bindings: Arc<dyn ControlBindingReader>,
+    control_history: Arc<dyn ControlHistoryReader>,
+    quota_alarm_reader: Arc<dyn QuotaAlarmReader>,
+    quota_alarm_writer: Arc<dyn QuotaAlarmWriter>,
+    app_reader: Arc<dyn AppReader>,
+    app_reference_reader: Arc<dyn AppReferenceReader>,
+    plugin_reader: Arc<dyn PluginReader>,
+    plugin_artifacts: Arc<dyn PluginArtifactReader>,
+    plugin_registrations: Arc<dyn PluginRegistrationStore>,
+    driver_template_reader: Arc<dyn DriverTemplateReader>,
+    driver_reader: Arc<dyn DriverReader>,
+    driver_registrations: Arc<dyn DriverRegistrationStore>,
+    app_queue_reader: Arc<dyn AppQueueReader>,
+    quota_changes: QuotaChanges,
+    host_logging: Arc<dyn HostLogging>,
+    scoped_logging: ScopedLogService,
     streams: Arc<streams::Streams>,
     server: Mutex<ServerLifecycle>,
     api: Shared<ingress::owner::Owner>,
@@ -74,10 +313,9 @@ pub struct NGWebServer {
     ui: Option<UiPreparation>,
     tls: Option<tls::TlsOwner>,
     template_import: OnceLock<Data<api::boot::import::transport::Service>>,
+    network_starter: Arc<dyn NetworkStarter>,
     /// Keep the native socket's real close authority after the HTTP factory retires.
-    network: Mutex<Option<Arc<NetworkService>>>,
-    /// Every stop waiter shares the first entry's absolute deadline.
-    stop_deadline: OnceLock<Instant>,
+    network: Mutex<Option<Arc<dyn NetworkManagement>>>,
 }
 
 enum ServerLifecycle {
@@ -178,17 +416,9 @@ impl NGWebServer {
                 )
             })?;
         // Initialize RBAC rules before starting the server
-        api::init_rbac_rules(&settings.web.router_prefix, Arc::clone(&self.permissions))
+        api::init_rbac_rules(&settings.web.router_prefix, self.permissions.as_ref())
             .await
             .map_err(|e| NGError::from(format!("Failed to initialize RBAC rules: {e}")))?;
-
-        // Collect and register additional validators from API modules
-        let mut validation_manager = create_default_manager();
-        let additional_api_validators: Vec<Arc<dyn EntityValidator>> =
-            api::collect_additional_validators();
-        for validator in additional_api_validators {
-            validation_manager.register(validator);
-        }
 
         let addr = format!("{}:{}", settings.web.host, settings.web.port);
         let router_prefix = settings.web.router_prefix.clone();
@@ -197,7 +427,7 @@ impl NGWebServer {
 
         let ui_enabled = ui.is_some();
 
-        let state = AppState {
+        let state = Data::new(ManagementServices {
             streams: Arc::clone(&self.streams),
             permissions: Arc::clone(&self.permissions),
             router_prefix: router_prefix.clone(),
@@ -209,35 +439,80 @@ impl NGWebServer {
                 settings.general.engineering.max_jobs,
             )),
             engineering_upload_timeout_ms: settings.general.engineering.request_timeout_ms,
-            validator: Arc::new(validation_manager),
-            gateway: Arc::clone(&self.gateway),
-        };
+            driver_commands: Arc::clone(&self.driver_commands),
+            southward: Arc::clone(&self.southward),
+            channel_commands: Arc::clone(&self.channel_commands),
+            device_commands: Arc::clone(&self.device_commands),
+            point_commands: Arc::clone(&self.point_commands),
+            action_commands: Arc::clone(&self.action_commands),
+            control_operations: Arc::clone(&self.control_operations),
+            app_commands: Arc::clone(&self.app_commands),
+            plugin_commands: Arc::clone(&self.plugin_commands),
+            northward: Arc::clone(&self.northward),
+            runtime_quotas: Arc::clone(&self.runtime_quotas),
+            authentication: Arc::clone(&self.authentication),
+            control_bindings: Arc::clone(&self.control_bindings),
+            control_history: Arc::clone(&self.control_history),
+            quota_alarm_reader: Arc::clone(&self.quota_alarm_reader),
+            quota_alarm_writer: Arc::clone(&self.quota_alarm_writer),
+            plugins: api::boot::plugin::PluginCatalog::new(
+                Arc::clone(&self.plugin_reader),
+                Arc::clone(&self.plugin_artifacts),
+                Arc::clone(&self.plugin_registrations),
+                self.readiness.clone(),
+            ),
+            driver_registrations: Arc::clone(&self.driver_registrations),
+            configuration_conflicts: Arc::clone(&self.configuration_conflicts),
+            topology: api::boot::topology::TopologyReads::new(
+                Arc::clone(&self.topology_reader),
+                self.readiness.clone(),
+            ),
+            app_reads: api::boot::app::AppReads::new(
+                Arc::clone(&self.app_reader),
+                Arc::clone(&self.app_reference_reader),
+                self.readiness.clone(),
+            ),
+            app_queue_reader: Arc::clone(&self.app_queue_reader),
+            quota_changes: self.quota_changes.clone(),
+            readiness: self.readiness.clone(),
+            user_profiles: api::boot::user::UserProfileReads::new(
+                Arc::clone(&self.user_profile_reader),
+                self.readiness.clone(),
+            ),
+            capabilities: Arc::clone(&self.capabilities),
+            engineering: Arc::clone(&self.engineering),
+            engineering_publication: Arc::clone(&self.engineering_publication),
+            metrics: Arc::clone(&self.metrics),
+            monitor_snapshots: Arc::clone(&self.monitor_snapshots),
+            app_subscriptions: Arc::clone(&self.app_subscriptions),
+            scoped_logging: self.scoped_logging.clone(),
+            history_cursor: history_cursor::HistoryCursorCodec::generate()?,
+        });
 
         // The same Web native registry retains cold-file/provider initialization through real join.
         // Ordinary NetworkService initialization failures still use the existing degraded mode.
-        let original = self.api.allocation_budget().clone();
-        let network_settings = settings.clone();
-        let initialized = ingress::owner::Owner::startup_native(
-            &self.api,
-            startup.clone(),
-            move |witness, runtime| {
+        let network_starter = Arc::clone(&self.network_starter);
+        let probe = settings.general.network_probe.clone();
+        let status = settings.general.network_status;
+        let services = settings.general.network_service.clone();
+        let bus = settings.general.network_bus;
+        let initialized =
+            ingress::owner::Owner::startup_native(&self.api, startup.clone(), move |witness, _| {
                 witness
                     .check()
                     .map_err(|_| std::io::ErrorKind::Interrupted)?;
-                Ok(runtime.block_on(NetworkService::new(
-                    original,
-                    &witness,
-                    &network_settings.general.network_probe,
-                    network_settings.general.network_status,
-                    &network_settings.general.network_service,
-                    network_settings.general.network_bus,
-                )))
-            },
-        )
-        .await;
+                Ok(network_starter.start_network(NetworkStart {
+                    startup: &witness,
+                    probe: &probe,
+                    status,
+                    services: &services,
+                    bus,
+                }))
+            })
+            .await;
         startup.check()?;
         let initialized = initialized.map_err(NGError::from)?;
-        let network_service: Option<Data<Arc<NetworkService>>> = match initialized {
+        let network_service: Option<Data<dyn NetworkManagement>> = match initialized {
             Ok(svc) => {
                 // The cold initializer has really joined. Reuse its registry sequentially,
                 // including when the configured native capacity is exactly one.
@@ -271,9 +546,8 @@ impl NGWebServer {
                     }
                 }
                 startup.check()?;
-                let svc = Arc::new(svc);
                 *self.network.lock().await = Some(Arc::clone(&svc));
-                Some(Data::new(svc))
+                Some(Data::from(svc))
             }
             Err(e) => {
                 tracing::warn!("Network service initialization failed (degraded mode): {e}");
@@ -284,11 +558,65 @@ impl NGWebServer {
         startup.check()?;
         let api = self.api.clone();
         let quota_api = self.quota_api.clone();
+        let readiness = self.readiness.clone();
+        let driver_reads = Data::new(DriverReads {
+            reader: Arc::clone(&self.driver_reader),
+            readiness: readiness.clone(),
+        });
+        let driver_templates = Data::new(DriverTemplateReads {
+            reader: Arc::clone(&self.driver_template_reader),
+            readiness: readiness.clone(),
+        });
+        let settings_read = Data::new(api::boot::system::SettingsRead::new(
+            settings,
+            readiness.clone(),
+        ));
+        let branding = Data::new(api::boot::branding::BrandingWrites::new(
+            Arc::clone(&self.branding),
+            readiness.clone(),
+        ));
+        let branding_reads = Data::new(BrandingReads {
+            repository: Arc::clone(&self.branding_reader),
+            readiness: readiness.clone(),
+        });
+        let menu_reads = Data::new(api::boot::menu::MenuReads::new(
+            Arc::clone(&self.menu_reader),
+            readiness.clone(),
+        ));
+        let action_reads = Data::new(api::boot::action::ActionReads::new(
+            Arc::clone(&self.action_reader),
+            readiness.clone(),
+        ));
+        let app_sub_reads = Data::new(api::boot::app_sub::AppSubReads::new(
+            Arc::clone(&self.app_sub_reader),
+            readiness.clone(),
+        ));
+        let role_reads = Data::new(api::boot::role::RoleReads::new(
+            Arc::clone(&self.role_reader),
+            readiness.clone(),
+        ));
+        let role_codes = Data::new(api::boot::role::RoleCodePreflight::new(
+            Arc::clone(&self.role_code_conflicts),
+            readiness.clone(),
+        ));
+        let logging = Data::new(api::boot::system::LoggingAccess::new(
+            Arc::clone(&self.host_logging),
+            readiness.clone(),
+        ));
         let original = api.allocation_budget().clone();
         let mut server = HttpServer::new(move || {
             let mut app = App::new()
-                .app_data(Data::new(Arc::new(state.clone())))
+                .app_data(state.clone())
                 .app_data(template_import.clone())
+                .app_data(driver_reads.clone())
+                .app_data(driver_templates.clone())
+                .app_data(readiness.clone())
+                .app_data(branding_reads.clone())
+                .app_data(menu_reads.clone())
+                .app_data(action_reads.clone())
+                .app_data(app_sub_reads.clone())
+                .app_data(role_reads.clone())
+                .app_data(role_codes.clone())
                 .app_data(api.clone());
 
             if let Some(ref ns) = network_service {
@@ -299,6 +627,9 @@ impl NGWebServer {
                 app = app.app_data(service.clone());
             }
 
+            let settings_read = settings_read.clone();
+            let branding = branding.clone();
+            let logging = logging.clone();
             let mut app = app
                 .wrap(middleware(&cors_config))
                 .wrap(Logger::default())
@@ -311,6 +642,7 @@ impl NGWebServer {
                     &router_prefix,
                     quota_api.clone(),
                     json_limits.management,
+                    settings_read.clone(),
                 ))
                 .service(
                     web::scope(&router_prefix)
@@ -318,7 +650,15 @@ impl NGWebServer {
                         .wrap(actix_web::middleware::from_fn(ingress::bind_output))
                         .wrap(Compress::default())
                         .wrap(actix_web::middleware::from_fn(ingress::capture_arrival))
-                        .configure(move |cfg| api::boot::configure_routes(cfg, json_limits)),
+                        .configure(move |cfg| {
+                            api::boot::configure_routes(
+                                cfg,
+                                json_limits,
+                                settings_read,
+                                branding,
+                                logging,
+                            )
+                        }),
                 );
 
             if ui_enabled {
@@ -352,15 +692,104 @@ impl NGWebServer {
     }
 }
 
-#[async_trait]
-impl WebServer for NGWebServer {
-    fn new(
+impl NGWebServer {
+    /// Share the original HTTP owner with the application quota observer.
+    pub fn http_ingress_quota_source(&self) -> Option<Shared<dyn HttpIngressQuotaSource>> {
+        Some(Shared::map(self.api.clone(), |owner| {
+            owner as &dyn HttpIngressQuotaSource
+        }))
+    }
+
+    /// Share independently owned quota-management admission.
+    pub fn quota_management_source(&self) -> Option<Shared<dyn QuotaManagementSource>> {
+        Some(Shared::map(self.quota_api.clone(), |owner| {
+            owner as &dyn QuotaManagementSource
+        }))
+    }
+}
+
+impl NGWebServer {
+    /// Prepare HTTP with the original typed application services.
+    pub fn new(
         settings: &Settings,
         perm_checker: Arc<dyn PermChecker>,
-        gateway: Arc<dyn Gateway>,
-        startup: ng_gateway_models::lifecycle::StartupContext,
-        execution: RuntimeContext,
+        branding: Arc<dyn BrandingWriter>,
+        host_logging: Arc<dyn HostLogging>,
+        context: WebStartup,
     ) -> NGResult<Arc<Self>> {
+        let WebStartup {
+            infrastructure:
+                WebInfrastructure {
+                    readiness,
+                    startup,
+                    execution,
+                    network_starter,
+                    quota_changes,
+                },
+            identity:
+                WebIdentity {
+                    authentication,
+                    role_reader,
+                    user_profile_reader,
+                    role_code_conflicts,
+                },
+            southward:
+                WebSouthward {
+                    driver_commands,
+                    southward,
+                    driver_template_reader,
+                    driver_reader,
+                    driver_registrations,
+                },
+            configuration:
+                WebConfiguration {
+                    channel_commands,
+                    device_commands,
+                    point_commands,
+                    action_commands,
+                    engineering,
+                    engineering_publication,
+                    action_reader,
+                    configuration_conflicts,
+                    topology_reader,
+                },
+            control:
+                WebControl {
+                    control_operations,
+                    control_binding_reader,
+                    control_history_reader,
+                },
+            alarm:
+                WebAlarm {
+                    quota_alarm_reader,
+                    quota_alarm_writer,
+                },
+            northward:
+                WebNorthward {
+                    app_commands,
+                    plugin_commands,
+                    app_subscriptions,
+                    northward,
+                    app_sub_reader,
+                    app_reader,
+                    app_reference_reader,
+                    plugin_reader,
+                    plugin_artifacts,
+                    plugin_registrations,
+                    app_queue_reader,
+                },
+            management:
+                WebManagement {
+                    capabilities,
+                    metrics,
+                    monitor_snapshots,
+                    runtime_quotas,
+                    scoped_logging,
+                    scoped_log_targets,
+                    branding_reader,
+                    menu_reader,
+                },
+        } = context;
         startup.check()?;
         settings.web.validate_json_limits()?;
         execution.ensure_current().map_err(|error| {
@@ -395,11 +824,60 @@ impl WebServer for NGWebServer {
         };
         let tls = tls::TlsOwner::new(&settings.web.tls, &startup)
             .map_err(|error| NGError::StdError(Box::new(error)))?;
+        let scoped_logging = ScopedLogService {
+            control: scoped_logging,
+            targets: scoped_log_targets,
+            readiness: readiness.clone(),
+        };
         Ok(Arc::new(Self {
             settings: settings.clone(),
             startup,
+            readiness,
             permissions: perm_checker,
-            gateway,
+            authentication,
+            driver_commands,
+            southward,
+            channel_commands,
+            device_commands,
+            point_commands,
+            action_commands,
+            engineering,
+            engineering_publication,
+            control_operations,
+            app_commands,
+            plugin_commands,
+            app_subscriptions,
+            northward,
+            capabilities,
+            metrics,
+            monitor_snapshots,
+            runtime_quotas,
+            branding,
+            branding_reader,
+            menu_reader,
+            app_sub_reader,
+            action_reader,
+            configuration_conflicts,
+            topology_reader,
+            role_reader,
+            user_profile_reader,
+            role_code_conflicts,
+            control_bindings: control_binding_reader,
+            control_history: control_history_reader,
+            quota_alarm_reader,
+            quota_alarm_writer,
+            app_reader,
+            app_reference_reader,
+            plugin_reader,
+            plugin_artifacts,
+            plugin_registrations,
+            driver_template_reader,
+            driver_reader,
+            driver_registrations,
+            app_queue_reader,
+            quota_changes,
+            host_logging,
+            scoped_logging,
             streams,
             server: Mutex::new(ServerLifecycle::Prepared),
             api,
@@ -407,11 +885,14 @@ impl WebServer for NGWebServer {
             ui,
             tls,
             template_import: OnceLock::new(),
+            network_starter,
             network: Mutex::new(None),
-            stop_deadline: OnceLock::new(),
         }))
     }
+}
 
+#[async_trait]
+impl WebServer for NGWebServer {
     #[instrument(name = "start-web-server", skip_all)]
     async fn start(&self) -> NGResult<()> {
         let mut owner_state = self.server.lock().await;
@@ -455,18 +936,6 @@ impl WebServer for NGWebServer {
         Ok(())
     }
 
-    fn http_ingress_quota_source(&self) -> Option<Shared<dyn HttpIngressQuotaSource>> {
-        Some(Shared::map(self.api.clone(), |owner| {
-            owner as &dyn HttpIngressQuotaSource
-        }))
-    }
-
-    fn quota_management_source(&self) -> Option<Shared<dyn QuotaManagementSource>> {
-        Some(Shared::map(self.quota_api.clone(), |owner| {
-            owner as &dyn QuotaManagementSource
-        }))
-    }
-
     fn websocket_quota_source(&self) -> Option<Arc<dyn WebSocketQuotaSource>> {
         let source = Arc::clone(&self.streams);
         Some(source)
@@ -487,12 +956,8 @@ impl WebServer for NGWebServer {
     }
 
     #[instrument(name = "web-server-stop", skip_all)]
-    async fn stop(&self) -> ng_gateway_models::lifecycle::RetirementReport {
+    async fn stop(&self, deadline: Instant) -> ng_gateway_domain::lifecycle::RetirementReport {
         info!("Stopping web server");
-        let deadline = *self.stop_deadline.get_or_init(|| {
-            Instant::now()
-                + std::time::Duration::from_millis(self.settings.general.shutdown_timeout_ms)
-        });
         self.streams.cancel.cancel();
         self.api.begin_stop();
         self.quota_api.begin_stop();
@@ -544,21 +1009,21 @@ impl WebServer for NGWebServer {
         };
         let database_use = match &*lifecycle {
             _ if !self.api.is_retired() || !self.quota_api.is_retired() => {
-                ng_gateway_models::lifecycle::DatabaseUse::Unconfirmed
+                ng_gateway_domain::lifecycle::DatabaseUse::Unconfirmed
             }
             ServerLifecycle::Stopped { failure: None } => {
-                ng_gateway_models::lifecycle::DatabaseUse::Retired
+                ng_gateway_domain::lifecycle::DatabaseUse::Retired
             }
             ServerLifecycle::Stopped {
                 failure: Some(failure),
             } if failure.listener.is_none() && failure.streams.is_none() => {
-                ng_gateway_models::lifecycle::DatabaseUse::Retired
+                ng_gateway_domain::lifecycle::DatabaseUse::Retired
             }
-            _ => ng_gateway_models::lifecycle::DatabaseUse::Unconfirmed,
+            _ => ng_gateway_domain::lifecycle::DatabaseUse::Unconfirmed,
         };
         // Pure UI preparation has no SQL capability. Preserve its original failure
         // while confirming the real HTTP/request and stream owners independently.
-        ng_gateway_models::lifecycle::RetirementReport {
+        ng_gateway_domain::lifecycle::RetirementReport {
             result,
             database_use,
         }

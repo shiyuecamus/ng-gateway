@@ -1,5 +1,5 @@
-//! Local preflight refusal and recovery only; no database, registration or control launch.
-use super::*;
+//! Local preflight refusal and recovery before reaching the installed control store.
+use super::{tests::closed_control_store, *};
 use ng_gateway_runtime::allocation::Buffer;
 use std::{error::Error, io};
 
@@ -8,7 +8,7 @@ async fn history_preflight_preserves_count_before_bytes_and_receives_fixed_error
 ) -> Result<(), Box<dyn Error>> {
     let original = ByteBudget::try_new(1024 * 1024)?;
     let coordinator = ControlCoordinator::new(
-        DatabaseConnection::default(),
+        closed_control_store().await?,
         ControlSettings::default(),
         original.clone(),
     )?;
@@ -40,7 +40,7 @@ async fn history_preflight_preserves_count_before_bytes_and_receives_fixed_error
     drop(count);
     let settings = ControlSettings::default();
     let coordinator = ControlCoordinator::new(
-        DatabaseConnection::default(),
+        closed_control_store().await?,
         ControlSettings {
             max_preflight_bytes: settings.max_request_bytes as usize,
             ..settings

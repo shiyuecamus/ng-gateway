@@ -4,19 +4,17 @@ use crate::{
     types::{EthernetIpAction, EthernetIpDevice, EthernetIpParameter, EthernetIpPoint},
     value_codec,
 };
+use ng_gateway_models::{
+    control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     control::{ControlBindingRequest, ControlOutcome},
-    control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
-    southward::{
-        types::{AccessMode, DataType},
-        RuntimeDevice, RuntimeParameter, RuntimePoint,
-    },
-    value::NGValue,
+    southward::{types::AccessMode, RuntimeDevice, RuntimeParameter, RuntimePoint},
 };
 use rust_ethernet_ip::{client::selection::TagSelection, PlcValue};
-use rust_ethernet_ip_protocol::cip::CipResponse;
-use rust_ethernet_ip_protocol::values::ValueCodec;
+use rust_ethernet_ip_protocol::{cip::CipResponse, values::ValueCodec};
 use serde_json::{json, Value};
 use std::fmt::{self, Write};
 

@@ -1,0 +1,10 @@
+{
+  "findings": [
+    { "rule_id": "RS002", "severity": "hard", "line": 2, "column": 4, "module": [], "token": "use" },
+    { "rule_id": "RS002", "severity": "hard", "line": 4, "column": 8, "module": [], "token": "use" },
+    { "rule_id": "RS002", "severity": "hard", "line": 12, "column": 8, "module": ["local"], "token": "use" },
+    { "rule_id": "RS002", "severity": "hard", "line": 22, "column": 4, "module": [], "token": "use" },
+    { "rule_id": "RS002", "severity": "hard", "line": 28, "column": 8, "module": [], "token": "use" },
+    { "rule_id": "RS002", "severity": "hard", "line": 37, "column": 8, "module": [], "token": "use" }
+  ]
+}

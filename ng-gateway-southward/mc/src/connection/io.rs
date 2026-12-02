@@ -1,6 +1,9 @@
 //! Sole MC socket owner with exact original framing, deadline and send receipts.
-use super::write_guard::{Guarded, WriteBudget};
-use super::{native_io, ConnectionLifecycle, ConnectionTask, Reply, Request, RequestFailure};
+use super::{
+    native_io,
+    write_guard::{Guarded, WriteBudget},
+    ConnectionLifecycle, ConnectionTask, Reply, Request, RequestFailure,
+};
 use arc_swap::ArcSwapOption;
 use bytes::BytesMut;
 use chrono::Utc;

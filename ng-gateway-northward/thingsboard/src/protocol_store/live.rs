@@ -1,11 +1,13 @@
 //! Native SessionStore adapter. Protocol replay never completes a new SDK ticket.
 
 use super::{LaneRecord, ProtocolJournal, ReplayAuthority};
-use ng_gateway_runtime::{
+use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
+    error::NorthwardError,
+    northward::extension::ExtensionStore,
 };
-use ng_gateway_sdk::{error::NorthwardError, northward::extension::ExtensionStore};
+
 use rumqttc::{PersistedRequest, PersistedSession, SessionStore, SessionStoreKey};
 use std::{
     collections::HashMap,

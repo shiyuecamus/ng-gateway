@@ -1,32 +1,28 @@
 //! Actual supervised data/control paths against an independently encoded manual peer.
 
-use ng_gateway_sdk::collection::plan::CollectionPlan;
+#[path = "support/common.rs"]
 mod common;
-use ng_gateway_test_support::control_context;
-
-use common::{build_init_context, build_test_topology_for_version, init_tracing};
+use common::{build_init_context, build_versioned_topology, init_tracing};
 use ng_driver_dlt645::{
     connector::Dl645Connector,
     types::{Dl645Action, Dl645FunctionCode, Dl645Parameter, Dl645Version},
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity},
+    admission::ByteBudget,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlOutcome},
     ingress::IngressGeneration,
     northward::NorthwardData,
-    southward::{
-        supervised::SupervisedDriver,
-        types::{AccessMode, DataType},
-        Driver,
-    },
+    southward::{supervised::SupervisedDriver, types::AccessMode, Driver},
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
     },
     transform::Transform,
-    value::NGValue,
 };
+
+use ng_gateway_test_support::control_context;
 use serde_json::Value;
 use std::{
     error::Error,
@@ -73,7 +69,7 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
             .ok_or("peer not ready")?;
         let ready: Value = serde_json::from_str(&ready)?;
         let port = u16::try_from(ready["port"].as_u64().ok_or("missing port")?)?;
-        let (channel, device, points) = build_test_topology_for_version(
+        let (channel, device, points) = build_versioned_topology(
             version,
             "127.0.0.1",
             port,
@@ -94,7 +90,7 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
         driver.start().await?;
         let mut state = driver.subscribe_connection_state();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !state.borrow().is_connected() {
+            while !state.borrow().phase.is_connected() {
                 state.changed().await?;
             }
             Ok::<_, Box<dyn Error>>(())
@@ -280,7 +276,7 @@ impl ng_gateway_sdk::ingress::SampleIngress for FixtureGeneration {
             None => self.accept(generation, data).map(|receipt| {
                 ng_gateway_sdk::ingress::TimedIngressReceipt {
                     receipt,
-                    admitted_at: std::time::Instant::now(),
+                    admitted_no_later_than: std::time::Instant::now(),
                 }
             }),
         }
@@ -320,7 +316,7 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
         let ready: Value = serde_json::from_str(&ready)?;
         let port = u16::try_from(ready["port"].as_u64().ok_or("no peer port")?)?;
         let (channel, device, mut points) =
-            build_test_topology_for_version(version, "127.0.0.1", port, "000000000001", &[di, di]);
+            build_versioned_topology(version, "127.0.0.1", port, "000000000001", &[di, di]);
         for point in &mut points {
             point.access_mode = AccessMode::ReadWrite;
         }
@@ -339,7 +335,7 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
         driver.start().await?;
         let mut state = driver.subscribe_connection_state();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !state.borrow().is_connected() {
+            while !state.borrow().phase.is_connected() {
                 state.changed().await?;
             }
             Ok::<_, Box<dyn Error>>(())

@@ -1,7 +1,10 @@
 //! Carry the existing host cancellation and deadline into native physical I/O.
 use futures::future::BoxFuture;
-use ng_gateway_runtime::cancellation::Cancellation;
-use ng_gateway_sdk::error::{DriverError, DriverResult};
+use ng_gateway_sdk::{
+    cancellation::Cancellation,
+    error::{DriverError, DriverResult},
+};
+
 use rust_ethernet_ip::client::operation::{IoAuthority, Operation};
 use std::{alloc::Layout, io, sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;

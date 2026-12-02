@@ -1,6 +1,6 @@
 //! Measurements at the original template transport admission and completion points.
 
-use ng_gateway_models::domain::resource_quota::{QuotaAmount, QuotaUsage};
+use ng_gateway_domain::domain::resource_quota::{QuotaAmount, QuotaUsage};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use uuid::Uuid;
 

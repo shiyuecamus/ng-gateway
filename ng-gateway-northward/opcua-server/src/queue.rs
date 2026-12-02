@@ -1,5 +1,9 @@
 use crate::config::DropPolicy;
-use ng_gateway_sdk::{delivery::DeliveryCompletion, sample::PointSample};
+use ng_gateway_models::sample::PointSample;
+use ng_gateway_sdk::{
+    delivery::{DeliveryCompletion, DeliveryPayload},
+    northward::NorthwardData,
+};
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{Mutex, Notify};
 
@@ -8,9 +12,25 @@ use tokio::sync::{Mutex, Notify};
 /// Per-point source timestamps are carried inside each `PointSample.source_time`.
 #[derive(Debug)]
 pub struct UpdateBatch {
-    pub values: Arc<[PointSample]>,
+    pub payload: DeliveryPayload,
     pub completion: DeliveryCompletion,
     pub deadline: std::time::Instant,
+}
+
+impl UpdateBatch {
+    /// Preserve the original queue order and retain the decoded backing through application.
+    pub fn samples(&self) -> impl Iterator<Item = &PointSample> {
+        let groups: [&[PointSample]; 3] = match self.payload.as_ref() {
+            NorthwardData::Telemetry(telemetry) => [&telemetry.values, &[], &[]],
+            NorthwardData::Attributes(attributes) => [
+                &attributes.client_attributes,
+                &attributes.shared_attributes,
+                &attributes.server_attributes,
+            ],
+            _ => [&[], &[], &[]],
+        };
+        groups.into_iter().flatten()
+    }
 }
 
 #[derive(Clone)]

@@ -1,4 +1,4 @@
-use crate::southward::types::DataType;
+use ng_gateway_models::value::data_type::DataType;
 use serde::{Deserialize, Serialize};
 
 /// Logical-layer value transformation rules.
@@ -42,19 +42,16 @@ impl Transform {
     ///
     /// Note: `datatype` does not affect numeric mapping itself; it affects boxing
     /// into `NGValue` and validation. Therefore `datatype` is ignored here.
-    #[inline]
     pub fn is_identity_numeric(&self) -> bool {
         !self.transform_negate && self.transform_scale.is_none() && self.transform_offset.is_none()
     }
 
     /// Resolve the logical data type given a wire data type.
-    #[inline]
     pub fn resolve_logical_datatype(&self, wire_dt: DataType) -> DataType {
         self.transform_data_type.unwrap_or(wire_dt)
     }
 
     /// Apply the forward numeric transform \(y = x*s + o\), then optional negate.
-    #[inline]
     pub fn apply_f64(&self, x: f64) -> f64 {
         let mut y = x;
         if let Some(s) = self.transform_scale {
@@ -70,7 +67,6 @@ impl Transform {
     }
 
     /// Apply the inverse numeric transform for downlink.
-    #[inline]
     pub fn inverse_f64(&self, y: f64) -> f64 {
         let mut x = y;
         if self.transform_negate {

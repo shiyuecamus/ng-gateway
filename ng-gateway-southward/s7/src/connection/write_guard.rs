@@ -1,7 +1,7 @@
 //! Fence every actual write/flush poll, including already buffered Framed bytes.
 
 use arc_swap::ArcSwapOption;
-use ng_gateway_runtime::cancellation::Cancellation;
+use ng_gateway_sdk::cancellation::Cancellation;
 use std::{
     io,
     pin::Pin,

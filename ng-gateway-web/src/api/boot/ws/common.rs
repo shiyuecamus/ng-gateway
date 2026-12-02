@@ -1,18 +1,20 @@
 //! Shared flow control: one unacknowledged latest-state batch and no detached writers.
+#[cfg(feature = "phase01-observation")]
+use crate::observation::Monitor;
 use crate::{
+    response::error::WebError,
     streams::{
         traffic::{AcknowledgementSlot, StreamTraffic, TrafficPeak, TrafficRefusal},
         Endpoint, StreamAdmission, SUBPROTOCOL,
     },
-    AppState,
+    ManagementServices,
 };
 use actix_web::{http::header, web, Error as ActixError, HttpRequest, HttpResponse};
 use actix_ws::{
     AggregatedMessage, AggregatedMessageStream, CloseCode, CloseReason, ProtocolError, Session,
 };
-use ng_gateway_error::web::WebError;
-use ng_gateway_models::authentication::{AuthenticationAuthority, Permission};
-use ng_gateway_runtime::cancellation::Cancellation;
+use ng_gateway_domain::authentication::{AuthenticationAuthority, Permission};
+use ng_gateway_runtime::{admission::ByteBudget, cancellation::Cancellation};
 use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
@@ -40,9 +42,12 @@ struct AcknowledgementWait {
 
 /// This owner is the only sender for its connection and retains its capacity until exit.
 pub(super) struct Connection {
-    pub state: Arc<AppState>,
+    pub state: web::Data<ManagementServices>,
+    pub(super) snapshot_budget: ByteBudget,
     endpoint: Endpoint,
     inflight: Option<AcknowledgementWait>,
+    #[cfg(feature = "phase01-observation")]
+    observed_monitor: Option<Monitor>,
     admission: StreamAdmission,
     authority: Arc<dyn AuthenticationAuthority>,
     policy: watch::Receiver<i64>,
@@ -65,6 +70,14 @@ enum ControlMessage {
 }
 
 impl Connection {
+    #[cfg(feature = "phase01-observation")]
+    pub(super) fn record_subscription(&mut self, label: &str) {
+        self.observed_monitor = Monitor::subscribed(
+            label,
+            self.admission.session.principal.credential_generation,
+        );
+    }
+
     pub async fn require(&self, permission: &Permission) -> Result<(), WebError> {
         if self.process.is_cancelled() {
             return Err(WebError::ServiceUnavailable);
@@ -119,7 +132,13 @@ impl Connection {
             ));
         }
         let sequence = batch.sequence;
+        #[cfg(feature = "phase01-observation")]
+        let count = batch.count;
         let text = batch.finish()?;
+        #[cfg(feature = "phase01-observation")]
+        if let Some(monitor) = self.observed_monitor {
+            monitor.encoded(sequence, count, text.len(), text.capacity());
+        }
         self.send_text(text).await?;
         self.sequence = sequence;
         self.inflight = Some(AcknowledgementWait {
@@ -239,6 +258,10 @@ impl Connection {
                                     return Err(frame_error());
                                 }
                                 self.inflight = None;
+                                #[cfg(feature = "phase01-observation")]
+                                if let Some(monitor) = self.observed_monitor {
+                                    monitor.acknowledged(parsed);
+                                }
                             }
                             ControlMessage::Ping { ts } => {
                                 self.send(&serde_json::json!({"type":"pong","ts":ts}))
@@ -277,13 +300,23 @@ impl Connection {
         let Some(deadline) = Instant::now().checked_add(self.state.streams.close_timeout) else {
             return;
         };
-        if tokio::time::timeout_at(deadline.into(), self.session.close(Some(reason)))
+        let retired = if tokio::time::timeout_at(deadline.into(), self.session.close(Some(reason)))
             .await
             .is_ok_and(|result| result.is_ok())
         {
-            // Local close enqueue is not native transport retirement.
-            let _ = tokio::time::timeout_at(deadline.into(), self.transport_retired).await;
+            // The transport owner drops its sender after native output retires.
+            tokio::time::timeout_at(deadline.into(), self.transport_retired)
+                .await
+                .is_ok()
+        } else {
+            false
+        };
+        #[cfg(feature = "phase01-observation")]
+        if let Some(monitor) = self.observed_monitor {
+            monitor.closed(failed, retired, self.sequence);
         }
+        #[cfg(not(feature = "phase01-observation"))]
+        let _ = retired;
     }
 }
 
@@ -291,7 +324,7 @@ impl Connection {
 pub(super) async fn upgrade<F, Fut>(
     request: HttpRequest,
     body: web::Payload,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
     endpoint: Endpoint,
     run: F,
 ) -> Result<HttpResponse, ActixError>
@@ -299,7 +332,7 @@ where
     F: FnOnce(Connection) -> Fut + 'static,
     Fut: Future<Output = ()> + 'static,
 {
-    let authority = state.gateway.authentication();
+    let authority = Arc::clone(&state.authentication);
     let admission = state
         .streams
         .consume(&request, endpoint, &authority)
@@ -317,6 +350,7 @@ where
     let transport = crate::ingress::upgrade_output(&request, state.streams.close_timeout)
         .map_err(crate::ingress::input_error)?;
     let (mut response, session, messages) = actix_ws::handle(&request, body)?;
+    let snapshot_budget = transport.output.allocation_budget().clone();
     response.head_mut().output_owner = Some(transport.output);
     response.headers_mut().insert(
         header::SEC_WEBSOCKET_PROTOCOL,
@@ -325,7 +359,8 @@ where
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let connection = Connection {
-        state: Arc::clone(state.get_ref()),
+        state: state.clone(),
+        snapshot_budget,
         endpoint,
         admission,
         policy: authority.policy_events(),
@@ -341,6 +376,8 @@ where
         expires: Instant::now() + Duration::from_secs(remaining),
         sequence: 0,
         inflight: None,
+        #[cfg(feature = "phase01-observation")]
+        observed_monitor: None,
         rate_window: Instant::now(),
         messages_received: 0,
     };

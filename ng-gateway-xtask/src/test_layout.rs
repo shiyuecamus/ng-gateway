@@ -1,14 +1,13 @@
 //! Verify that first-party fixtures and integration targets belong to the test tree.
 
-use crate::protocol_boundary::Metadata;
+use crate::architecture::workspace::Workspace;
 use anyhow::{ensure, Context, Result};
 use std::{fs, path::Path};
 
-/// Enforce explicit Cargo integration targets and dev-only fixture dependencies.
-pub(super) fn check(root: &Path) -> Result<()> {
-    let metadata = Metadata::workspace(root)?;
+/// Check the exact target, dependency, and physical file rules of the first-party test layout.
+pub(crate) fn inspect(metadata: &Workspace) -> Result<usize> {
     let mut integration_targets = 0;
-    for (directory, target) in metadata.owned_test_targets() {
+    for (directory, target) in metadata.test_targets() {
         let target = target
             .canonicalize()
             .with_context(|| format!("Cannot resolve test target {}", target.display()))?;
@@ -26,12 +25,13 @@ pub(super) fn check(root: &Path) -> Result<()> {
         );
         integration_targets += 1;
     }
-    let consumers: Vec<_> = metadata.test_support_runtime_consumers().collect();
+    let consumers: Vec<_> = metadata.test_support_consumers().collect();
     ensure!(
         consumers.is_empty(),
         "Test support must use dev-dependencies: {consumers:?}"
     );
-    for package in metadata.owned_package_roots() {
+    for member in metadata.first_party() {
+        let package = member.root();
         check_names(package, false)?;
         for directory in ["src", "tests", "benches", "examples"] {
             let directory = package.join(directory);
@@ -40,8 +40,7 @@ pub(super) fn check(root: &Path) -> Result<()> {
             }
         }
     }
-    println!("Verified {integration_targets} first-party Cargo integration targets");
-    Ok(())
+    Ok(integration_targets)
 }
 
 /// Check package build entrypoints and Rust modules in the source and test trees.
@@ -61,7 +60,7 @@ fn check_names(directory: &Path, recursive: bool) -> Result<()> {
                 .unwrap_or("");
             ensure!(
                 !redundant_name(stem),
-                "Name {} for its scenario or responsibility. Use mod.rs for a module root.",
+                "Name {} for its scenario or responsibility.",
                 path.display()
             );
         }

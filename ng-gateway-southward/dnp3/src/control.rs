@@ -12,15 +12,17 @@ use dnp3::{
         CommandBuilder, CommandError, TaskError,
     },
 };
-use ng_gateway_sdk::{
-    control::{ControlBindingRequest, ControlContext, ControlOutcome, ControlSendPhase},
-    control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
-    error::{DriverError, DriverResult},
-    southward::{
-        types::{AccessMode, DataType},
-        RuntimePoint,
+use ng_gateway_models::{
+    control::{
+        binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+        phase::ControlSendPhase,
     },
-    value::NGValue,
+    value::{data_type::DataType, NGValue},
+};
+use ng_gateway_sdk::{
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
+    error::{DriverError, DriverResult},
+    southward::{types::AccessMode, RuntimePoint},
 };
 use serde_json::{json, Value};
 use std::{future::Future, pin::Pin, time::Duration};
@@ -302,15 +304,14 @@ mod tests {
         app::Variation,
         master::control::{CommandItemStatus, CommandOutcome},
     };
-    use ng_gateway_runtime::{
+    use ng_gateway_sdk::{
         admission::{ByteBudget, ByteLease, DataLease},
         allocation::Shared,
-    };
-    use ng_gateway_sdk::{
         control::{ControlIdentity, ControlProgress, ControlTarget},
         ingress::IngressGeneration,
         transform::Transform,
     };
+
     use std::{sync::Arc, time::Instant};
     use tokio::sync::Mutex;
     use tokio_util::sync::CancellationToken;

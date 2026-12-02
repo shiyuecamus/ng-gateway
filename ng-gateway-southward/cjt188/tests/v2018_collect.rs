@@ -1,6 +1,7 @@
+#[path = "support/common.rs"]
 mod common;
 
-use common::{build_init_context, build_test_topology_for_profile, init_tracing};
+use common::{build_init_context, build_profile_topology, init_tracing};
 use ng_driver_cjt188::{connector::Cjt188Connector, types::Cjt188Profile};
 use ng_gateway_sdk::{
     southward::{supervised::SupervisedDriver, Driver},
@@ -30,7 +31,7 @@ async fn reconnect_and_collect() {
     // 901F: Accumulated Flow
     let point_dis = ["901F"];
 
-    let (channel, device, points) = build_test_topology_for_profile(
+    let (channel, device, points) = build_profile_topology(
         Cjt188Profile::Standard2018,
         host,
         port,
@@ -60,7 +61,7 @@ async fn reconnect_and_collect() {
     let wait_res = tokio::time::timeout(Duration::from_secs(10), async move {
         loop {
             let state = conn_rx.borrow().clone();
-            if state.is_connected() {
+            if state.phase.is_connected() {
                 break;
             }
             if conn_rx.changed().await.is_err() {
@@ -134,9 +135,9 @@ fn collection_context(
             attempt: 1,
         },
         ng_gateway_sdk::collection::plan::CollectionPlan::from_items(items, {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )

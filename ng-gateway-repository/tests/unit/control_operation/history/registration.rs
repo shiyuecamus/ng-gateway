@@ -4,15 +4,15 @@ use super::{
     typed::BindingReceiving,
 };
 use crate::control_operation::{
-    native::AuditArguments, statement, ControlError, ControlOperationRepository, JsonLimits,
+    native::AuditArguments, statement, ControlError, JsonLimits, SqliteControlOperations,
     StoredOperation,
 };
-use ng_gateway_models::domain::control::ControlCapacity;
+use ng_gateway_domain::domain::control::ControlCapacity;
+use ng_gateway_models::control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
 };
-use ng_gateway_sdk::control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use uuid::Uuid;
 
@@ -48,10 +48,10 @@ async fn all31_native_parameters_match_original_values_without_registration() ->
             "2026-10-30T01:02:03.123456789+00:00",
         )
         .await?;
-    let operation =
-        ControlOperationRepository::read_operation(&fixture.db, Uuid::from_u128(7), &receiving)
-            .await?
-            .ok_or("missing inert operation")?;
+    let operation = SqliteControlOperations::new(fixture.db.clone())
+        .read_operation(Uuid::from_u128(7), &receiving)
+        .await?
+        .ok_or("missing inert operation")?;
     let transaction = fixture.db.begin().await?;
     operation
         .consume(|operation| async {
@@ -247,13 +247,13 @@ fn binding_copy_normalization_keeps_native_first_errors_and_temporary_ownership(
     assert!(matches!(
         BindingReceiving::copy(&binding, 0, 65536, &receiving),
         Err(ControlError::Binding(
-            ng_gateway_sdk::control_binding::ControlBindingError::InvalidLimits
+            ng_gateway_models::control::binding::ControlBindingError::InvalidLimits
         ))
     ));
     assert!(matches!(
         BindingReceiving::copy(&binding, 16, 1, &receiving),
         Err(ControlError::Binding(
-            ng_gateway_sdk::control_binding::ControlBindingError::ByteLimitExceeded
+            ng_gateway_models::control::binding::ControlBindingError::ByteLimitExceeded
         ))
     ));
 

@@ -1,126 +1,32 @@
-//! ThingsBoard MQTT topic constants
-//!
-//! This module contains all the MQTT topic constants used for communication
-//! with ThingsBoard platform, including device and gateway topics.
+//! MQTT topics used by ThingsBoard sessions and provisioning.
 
-/// Base topic components
-#[allow(unused)]
 pub const REQUEST: &str = "/request";
-#[allow(unused)]
 pub const RESPONSE: &str = "/response";
-#[allow(unused)]
 pub const RPC: &str = "/rpc";
-#[allow(unused)]
 pub const CONNECT: &str = "/connect";
-#[allow(unused)]
 pub const DISCONNECT: &str = "/disconnect";
-#[allow(unused)]
 pub const TELEMETRY: &str = "/telemetry";
-#[allow(unused)]
 pub const ATTRIBUTES: &str = "/attributes";
-#[allow(unused)]
-pub const CLAIM: &str = "/claim";
-#[allow(unused)]
 pub const SUB_TOPIC: &str = "+";
-#[allow(unused)]
 pub const PROVISION: &str = "/provision";
-#[allow(unused)]
-pub const FIRMWARE: &str = "/fw";
-#[allow(unused)]
-pub const SOFTWARE: &str = "/sw";
-#[allow(unused)]
-pub const CHUNK: &str = "/chunk/";
-#[allow(unused)]
-pub const ERROR: &str = "/error";
-
-/// Short topic components
-#[allow(unused)]
-pub const TELEMETRY_SHORT: &str = "/t";
-#[allow(unused)]
-pub const ATTRIBUTES_SHORT: &str = "/a";
-#[allow(unused)]
-pub const RPC_SHORT: &str = "/r";
-#[allow(unused)]
-pub const REQUEST_SHORT: &str = "/req";
-#[allow(unused)]
-pub const RESPONSE_SHORT: &str = "/res";
-#[allow(unused)]
-pub const JSON_SHORT: &str = "j";
-#[allow(unused)]
-pub const PROTO_SHORT: &str = "p";
-
-/// Base API topics - modify these to change all related topics
-#[allow(unused)]
 pub const BASE_DEVICE_API_TOPIC: &str = "v1/devices/me";
-#[allow(unused)]
 pub const BASE_GATEWAY_API_TOPIC: &str = "v1/gateway";
-
-/// Composite topic components - manually concatenated for clarity
-#[allow(unused)]
-pub const ATTRIBUTES_RESPONSE: &str = "/attributes/response";
-#[allow(unused)]
-pub const ATTRIBUTES_REQUEST: &str = "/attributes/request";
-#[allow(unused)]
-pub const ATTRIBUTES_RESPONSE_SHORT: &str = "/a/res/";
-#[allow(unused)]
-pub const ATTRIBUTES_REQUEST_SHORT: &str = "/a/req/";
-#[allow(unused)]
 pub const DEVICE_RPC_RESPONSE: &str = "/rpc/response/";
-#[allow(unused)]
 pub const DEVICE_RPC_REQUEST: &str = "/rpc/request/";
-#[allow(unused)]
-pub const DEVICE_RPC_RESPONSE_SHORT: &str = "/r/res/";
-#[allow(unused)]
-pub const DEVICE_RPC_REQUEST_SHORT: &str = "/r/req/";
 
-/// Topic builder for dynamic topic construction
+#[cfg(test)]
+pub const CLAIM: &str = "/claim";
+#[cfg(test)]
+pub const ATTRIBUTES_RESPONSE: &str = "/attributes/response";
+#[cfg(test)]
+pub const ATTRIBUTES_REQUEST: &str = "/attributes/request";
+
+/// Topic construction for active MQTT subscriptions and device provisioning.
 pub struct Topics;
 
-#[allow(unused)]
 impl Topics {
-    // Device API topic builders
-    pub fn device_telemetry() -> String {
-        format!("{}{}", BASE_DEVICE_API_TOPIC, TELEMETRY)
-    }
-
     pub fn device_attributes() -> String {
         format!("{}{}", BASE_DEVICE_API_TOPIC, ATTRIBUTES)
-    }
-
-    pub fn device_claim() -> String {
-        format!("{}{}", BASE_DEVICE_API_TOPIC, CLAIM)
-    }
-
-    pub fn gateway_rpc_response_topic() -> String {
-        format!("{}{}", BASE_GATEWAY_API_TOPIC, RPC)
-    }
-
-    pub fn gateway_rpc_response_sub() -> String {
-        format!(
-            "{}{}{}",
-            BASE_GATEWAY_API_TOPIC, DEVICE_RPC_RESPONSE, SUB_TOPIC
-        )
-    }
-
-    pub fn gateway_rpc_request_topic(request_id: &str) -> String {
-        format!(
-            "{}{}{}",
-            BASE_GATEWAY_API_TOPIC, DEVICE_RPC_REQUEST, request_id
-        )
-    }
-
-    pub fn gateway_rpc_request_sub() -> String {
-        format!(
-            "{}{}{}",
-            BASE_GATEWAY_API_TOPIC, DEVICE_RPC_REQUEST, SUB_TOPIC
-        )
-    }
-
-    pub fn device_rpc_request_topic(request_id: &str) -> String {
-        format!(
-            "{}{}{}",
-            BASE_DEVICE_API_TOPIC, DEVICE_RPC_REQUEST, request_id
-        )
     }
 
     pub fn device_rpc_request_sub() -> String {
@@ -130,18 +36,31 @@ impl Topics {
         )
     }
 
-    // Gateway API topic builders
-
     pub fn gateway_attributes() -> String {
         format!("{}{}", BASE_GATEWAY_API_TOPIC, ATTRIBUTES)
     }
 
-    pub fn gateway_claim() -> String {
-        format!("{}{}", BASE_GATEWAY_API_TOPIC, CLAIM)
-    }
-
     pub fn gateway_rpc() -> String {
         format!("{}{}", BASE_GATEWAY_API_TOPIC, RPC)
+    }
+
+    pub fn device_provision_request() -> String {
+        format!("{}{}", PROVISION, REQUEST)
+    }
+
+    pub fn device_provision_response() -> String {
+        format!("{}{}", PROVISION, RESPONSE)
+    }
+}
+
+#[cfg(test)]
+impl Topics {
+    pub fn device_telemetry() -> String {
+        format!("{}{}", BASE_DEVICE_API_TOPIC, TELEMETRY)
+    }
+
+    pub fn device_claim() -> String {
+        format!("{}{}", BASE_DEVICE_API_TOPIC, CLAIM)
     }
 
     pub fn gateway_attributes_request() -> String {
@@ -152,16 +71,6 @@ impl Topics {
         format!("{}{}", BASE_GATEWAY_API_TOPIC, ATTRIBUTES_RESPONSE)
     }
 
-    // Provision topics
-    pub fn device_provision_request() -> String {
-        format!("{}{}", PROVISION, REQUEST)
-    }
-
-    pub fn device_provision_response() -> String {
-        format!("{}{}", PROVISION, RESPONSE)
-    }
-
-    // Custom base topic builders
     pub fn with_custom_device_base(base: &str, suffix: &str) -> String {
         format!("{}{}", base, suffix)
     }
@@ -192,7 +101,7 @@ mod tests {
 
     #[test]
     fn test_device_topic_builders() -> Result<(), Box<dyn std::error::Error>> {
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4096)?;
+        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4096)?;
         assert_eq!(Topics::device_telemetry(), "v1/devices/me/telemetry");
         assert_eq!(Topics::device_attributes(), "v1/devices/me/attributes");
         assert_eq!(Topics::device_claim(), "v1/devices/me/claim");
@@ -213,7 +122,7 @@ mod tests {
 
     #[test]
     fn test_gateway_topic_builders() -> Result<(), Box<dyn std::error::Error>> {
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4096)?;
+        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4096)?;
         assert_eq!(
             crate::handle::MqttPublish::new(
                 &original,
@@ -279,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn test_base_topic_change_propagation() {
+    fn base_topic_propagates() {
         // This test demonstrates that if you change BASE_DEVICE_API_TOPIC,
         // all related topics will automatically update
         let original_base = BASE_DEVICE_API_TOPIC;

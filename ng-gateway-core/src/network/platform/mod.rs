@@ -8,11 +8,11 @@
 mod autoconnect;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(super) mod bus;
-#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub(super) mod command_batch;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod hostapd;
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(test, target_os = "macos"))]
 mod interface_commands;
 #[cfg(any(test, target_os = "linux"))]
 mod ipv4_input;
@@ -27,26 +27,23 @@ mod restore_input;
 pub(super) mod settings_data;
 #[cfg(any(test, target_os = "linux"))]
 mod settings_reply;
-#[cfg(any(test, target_os = "windows"))]
-mod wifi_profile;
-#[cfg(target_os = "windows")]
-pub mod windows;
 
 use async_trait::async_trait;
-use ng_gateway_error::NGResult;
-use ng_gateway_error::{web::WebError, NGError};
-use ng_gateway_models::domain::network::{
-    ApStatus, ConfigureApRequest, ForgetWifiRequest, IpConfig, NetworkCapabilities,
-    NetworkInterfaceDetail, NetworkInterfaceSummary, SavedWifiConnection, WifiAccessPoint,
-    WifiConnectPreflight, WifiConnectRequest, WifiDisconnectRequest, WifiStaStatus,
+use ng_gateway_domain::{
+    domain::network::{
+        ApStatus, ConfigureApRequest, ForgetWifiRequest, IpConfig, NetworkCapabilities,
+        NetworkInterfaceDetail, NetworkInterfaceSummary, SavedWifiConnection, WifiAccessPoint,
+        WifiConnectPreflight, WifiConnectRequest, WifiDisconnectRequest, WifiStaStatus,
+    },
+    error::{NGError, NGResult},
+    web::input::RequestInput,
 };
-use ng_gateway_models::web::input::RequestInput;
-use ng_gateway_runtime::admission::{blocking::BlockingWork, ByteBudget};
-use ng_gateway_runtime::allocation::Shared;
-use std::io;
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+use ng_gateway_runtime::admission::blocking::BlockingWork;
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 
 /// Native networking keeps its original typed input until the real host join.
-#[cfg(any(test, target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub(super) async fn native_input<T, U, F>(
     request: Shared<RequestInput<T>>,
     make: F,
@@ -56,7 +53,10 @@ where
     U: Send + 'static,
     F: FnOnce(&RequestInput<T>) -> NGResult<U> + Send + 'static,
 {
-    let output = request.origin().output_owner().map_err(input_failure)?;
+    let output = request
+        .origin()
+        .output_owner()
+        .map_err(NGError::network_admission)?;
     let original = request.origin().allocation_budget().clone();
     let (work, result) = BlockingWork::new(&original, move || {
         move || {
@@ -64,25 +64,20 @@ where
             Ok(request.context().map(|()| result))
         }
     })
-    .map_err(input_failure)?;
+    .map_err(NGError::network_admission)?;
     output
         .spawn_blocking(work)
-        .map_err(input_failure)?
+        .map_err(NGError::network_admission)?
         .await
-        .map_err(input_failure)?;
-    match result.await.map_err(input_failure)?.transpose() {
+        .map_err(NGError::network_admission)?;
+    match result
+        .await
+        .map_err(NGError::network_admission)?
+        .transpose()
+    {
         Ok(value) => Ok(value),
         Err(error) => Err(error.into_parts().value),
     }
-}
-
-/// Keep admission outcomes distinct from the existing platform diagnostics.
-pub(super) fn input_failure(error: io::Error) -> NGError {
-    NGError::WebError(match error.kind() {
-        io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock => WebError::TooManyRequests,
-        io::ErrorKind::TimedOut => WebError::RequestTimeout,
-        _ => WebError::ServiceUnavailable,
-    })
 }
 
 /// Platform-abstracted network management interface.
@@ -94,10 +89,6 @@ pub(super) fn input_failure(error: io::Error) -> NGError {
 ///   CLI (`networksetup`) retained only for IP configuration writes.
 ///   Supports interface configuration, Wi-Fi STA connect/disconnect, saved profiles.
 ///   AP management is not supported (macOS has no accessible AP mode).
-/// - **Windows** (`Partial`): implemented via Native Wifi API + GetAdaptersAddresses.
-///   CLI (`netsh`) retained only for IP configuration writes.
-///   Supports interface configuration, Wi-Fi STA connect/disconnect, saved profiles.
-///   AP management is not supported (`hostednetwork` is deprecated since Win10).
 ///
 /// All methods are async to accommodate D-Bus I/O and subprocess execution.
 ///
@@ -144,8 +135,12 @@ pub trait PlatformNetworkManager: Send + Sync {
 
     // ─── Wi-Fi ───
 
-    /// Request a Wi-Fi scan and return visible access points.
-    async fn scan_wifi(&self, interface_name: Option<&str>) -> NGResult<Vec<WifiAccessPoint>>;
+    /// Scan visible access points into the admitted request.
+    async fn scan_wifi(
+        &self,
+        interface_name: Option<&str>,
+        receiving: RequestInput<()>,
+    ) -> NGResult<RequestInput<Vec<WifiAccessPoint>>>;
 
     /// Pre-flight check for a Wi-Fi connect operation.
     ///
@@ -229,11 +224,11 @@ pub trait PlatformNetworkManager: Send + Sync {
 /// This is the single entry point for obtaining a network manager, selected at compile time.
 pub async fn create_platform_manager(
     original: ByteBudget,
-    startup: &ng_gateway_models::lifecycle::StartupContext,
-    probe: &ng_gateway_models::settings::NetworkProbeSettings,
-    status: ng_gateway_models::settings::NetworkStatusSettings,
-    services: &ng_gateway_models::settings::NetworkServiceSettings,
-    bus: ng_gateway_models::settings::NetworkBusSettings,
+    startup: &ng_gateway_domain::lifecycle::StartupContext,
+    probe: &ng_gateway_domain::settings::NetworkProbeSettings,
+    status: ng_gateway_domain::settings::NetworkStatusSettings,
+    services: &ng_gateway_domain::settings::NetworkServiceSettings,
+    bus: ng_gateway_domain::settings::NetworkBusSettings,
 ) -> NGResult<Box<dyn PlatformNetworkManager>> {
     #[cfg(not(target_os = "linux"))]
     drop((original, startup, probe, status, services, bus));
@@ -246,17 +241,12 @@ pub async fn create_platform_manager(
     }
     #[cfg(target_os = "macos")]
     {
-        let manager = macos::MacosNetworkManager::new();
+        let manager = macos::MacosNetworkManager;
         Ok(Box::new(manager))
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let manager = windows::WindowsNetworkManager::new();
-        Ok(Box::new(manager))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        Err(ng_gateway_error::NGError::Error(
+        Err(ng_gateway_domain::error::NGError::Error(
             "Network management is not supported on this platform".to_string(),
         ))
     }
@@ -270,7 +260,7 @@ pub async fn create_platform_manager(
 #[cfg(target_os = "macos")]
 pub(crate) fn rssi_to_quality(rssi: i32) -> u8 {
     if rssi >= 0 {
-        // Already a percentage (e.g., macOS CoreWLAN or some Windows drivers).
+        // CoreWLAN may already provide a percentage.
         rssi.min(100) as u8
     } else {
         match rssi {
@@ -337,11 +327,18 @@ mod rssi_tests {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
+    use crate::network::receiving::NetworkFields;
     use futures::FutureExt;
+    use ng_gateway_domain::error::network::NetworkAdmissionError;
     use ng_gateway_runtime::admission::ByteBudget;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+    #[cfg(target_os = "macos")]
+    use objc2_foundation::{ns_string, NSSet};
+    use std::{
+        io,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
     };
 
     /// Selecting the best wired row preserves every nested field and admits the real copy first.
@@ -365,7 +362,7 @@ mod native_input_tests {
             .reserve(original.limit() - before)
             .ok_or("interface pressure")?;
         assert_eq!(
-            NetworkInterfaceSummary::receive(&receiving, &source)
+            NetworkFields::receive_interface(&receiving, &source)
                 .err()
                 .ok_or("unbounded copy")?
                 .kind(),
@@ -373,7 +370,7 @@ mod native_input_tests {
         );
         drop(pressure);
         assert_eq!(original.used_bytes(), before);
-        let copied = NetworkInterfaceSummary::receive(&receiving, &source)?;
+        let copied = NetworkFields::receive_interface(&receiving, &source)?;
         assert_eq!(
             serde_json::to_value(&*copied)?,
             serde_json::to_value(&source)?
@@ -407,8 +404,7 @@ mod native_input_tests {
         let root = original.used_bytes();
         let request = request(&original)?;
         let before = original.used_bytes();
-        let received =
-            WifiConnectPreflight::receive(&request, true, true, false, &["first", "第二"])?;
+        let received = NetworkFields::preflight(&request, true, true, false, &["first", "第二"])?;
         let bytes = received.ssid.capacity()
             + received.warnings.capacity() * std::mem::size_of::<String>()
             + received
@@ -443,14 +439,14 @@ mod native_input_tests {
         let pressure = original
             .reserve(original.limit() - before)
             .ok_or("quota fixture")?;
-        let error = WifiConnectPreflight::receive(&request, false, false, false, &[])
+        let error = NetworkFields::preflight(&request, false, false, false, &[])
             .err()
             .ok_or("preflight copied its SSID through exhausted quota")?;
         assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
         assert_eq!(original.used_bytes(), original.limit());
         drop(pressure);
         assert_eq!(original.used_bytes(), before);
-        let received = WifiConnectPreflight::receive(&request, false, false, false, &[])?;
+        let received = NetworkFields::preflight(&request, false, false, false, &[])?;
         assert!(received
             .origin()
             .allocation_budget()
@@ -477,7 +473,7 @@ mod native_input_tests {
                 .reserve(original.limit() - before - spare)
                 .ok_or("partial quota fixture")?;
             let pressured = original.used_bytes();
-            let error = WifiConnectPreflight::receive(&request, true, true, false, &["warning"])
+            let error = NetworkFields::preflight(&request, true, true, false, &["warning"])
                 .err()
                 .ok_or("partial warning backing bypassed original quota")?;
             assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
@@ -485,10 +481,31 @@ mod native_input_tests {
             drop(pressure);
             assert_eq!(original.used_bytes(), before);
         }
-        let received = WifiConnectPreflight::receive(&request, true, true, false, &["warning"])?;
+        let received = NetworkFields::preflight(&request, true, true, false, &["warning"])?;
         assert_eq!(received.warnings, ["warning"]);
         drop(received);
         drop(request);
+        assert_eq!(original.used_bytes(), root);
+        Ok(())
+    }
+
+    /// The concrete CoreWLAN scan must refuse an unowned job before scheduling any radio call.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_requires_original_output() -> Result<(), Box<dyn std::error::Error>> {
+        let original = ByteBudget::try_new(64 * 1024)?;
+        let root = original.used_bytes();
+        let request = crate::request_input_fixture::input(&original, || ())?;
+        let outcome = macos::MacosNetworkManager
+            .scan_wifi(Some("fixture"), request)
+            .now_or_never()
+            .ok_or("CoreWLAN scan queued without an original output owner")?;
+        assert!(matches!(
+            outcome,
+            Err(NGError::NetworkAdmission(
+                NetworkAdmissionError::Unavailable(_)
+            ))
+        ));
         assert_eq!(original.used_bytes(), root);
         Ok(())
     }
@@ -517,7 +534,9 @@ mod native_input_tests {
         .ok_or("unowned native callback was queued instead of refusing")?;
         assert!(matches!(
             result,
-            Err(NGError::WebError(WebError::ServiceUnavailable))
+            Err(NGError::NetworkAdmission(
+                NetworkAdmissionError::Unavailable(_)
+            ))
         ));
         assert!(!invoked.load(Ordering::Acquire));
         assert_eq!(original.used_bytes(), baseline);
@@ -544,7 +563,9 @@ mod native_input_tests {
         .ok_or("disconnect work started without its original native owner")?;
         assert!(matches!(
             result,
-            Err(NGError::WebError(WebError::ServiceUnavailable))
+            Err(NGError::NetworkAdmission(
+                NetworkAdmissionError::Unavailable(_)
+            ))
         ));
         assert!(!invoked.load(Ordering::Acquire));
         assert_eq!(original.used_bytes(), baseline);
@@ -611,7 +632,6 @@ mod native_input_tests {
     #[test]
     fn native_set_record_receiving_preserves_official_iteration_and_same_domain_recovery(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use objc2_foundation::{ns_string, NSSet};
         let original = ByteBudget::try_new(64 * 1024)?;
         let before = original.used_bytes();
         let source =

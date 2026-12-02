@@ -1,0 +1,268 @@
+//! Coalesced metrics snapshots share the authenticated stream owner and ACK budget.
+mod projection;
+
+use self::projection::DeviceRows;
+use super::common::{self, Batch, Connection, Event};
+use crate::{
+    response::error::WebError,
+    streams::{
+        traffic::{TrafficPeak, TrafficRefusal},
+        Endpoint,
+    },
+    ManagementServices,
+};
+use actix_web::{web, Error as ActixError, HttpRequest, HttpResponse};
+use ng_gateway_contracts::management::metrics::{
+    DecimalI64, MetricsPayload, MetricsRequest, MetricsResponse, MetricsScope,
+};
+use ng_gateway_domain::{
+    authentication::Permission,
+    enums::common::{EntityType, Operation},
+    rbac::SYSTEM_ADMIN_ROLE_CODE,
+};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+struct Subscription {
+    request_id: String,
+    interval: Duration,
+    due: Instant,
+}
+
+pub async fn metrics_ws(
+    req: HttpRequest,
+    body: web::Payload,
+    state: web::Data<ManagementServices>,
+) -> Result<HttpResponse, ActixError> {
+    common::upgrade(
+        req,
+        body,
+        state,
+        Endpoint::Metrics,
+        |mut connection| async move {
+            let result = run(&mut connection).await;
+            common::conclude(connection, result).await;
+        },
+    )
+    .await
+}
+fn permission(scope: MetricsScope, id: Option<i32>) -> Permission {
+    let resource = match scope {
+        MetricsScope::Global => None,
+        MetricsScope::App => Some((EntityType::App, "app:read", "app")),
+        _ => Some((EntityType::Channel, "channel:read", "channel")),
+    };
+    match (resource, id) {
+        (Some((resource, scope, prefix)), Some(id)) => Permission::Any(vec![
+            Permission::operation(resource, Operation::Read, scope),
+            Permission::Resource {
+                resource: format!("{resource}:{id}"),
+                operation: "READ".into(),
+            },
+            Permission::Scope(format!("{prefix}:{id}:read")),
+        ]),
+        _ => Permission::Any(vec![
+            Permission::AnyRole(vec![SYSTEM_ADMIN_ROLE_CODE.into()]),
+            Permission::Scope("metrics:global".into()),
+        ]),
+    }
+}
+async fn validate(
+    connection: &Connection,
+    scope: MetricsScope,
+    id: Option<i32>,
+) -> Result<(), WebError> {
+    if matches!(scope, MetricsScope::Global) != id.is_none() || id.is_some_and(|value| value <= 0) {
+        return Err(WebError::BadRequest(
+            "Metrics scope and resource identity differ".into(),
+        ));
+    }
+    connection.require_endpoint().await?;
+    connection.require(&permission(scope, id)).await?;
+    let metrics = connection.state.metrics.as_ref();
+    match (scope, id) {
+        (MetricsScope::App, Some(id)) if !metrics.has_app(id) => {
+            Err(WebError::NotFound("Application".into()))
+        }
+        (MetricsScope::Channel | MetricsScope::Device, Some(id)) if !metrics.has_channel(id) => {
+            Err(WebError::NotFound("Channel".into()))
+        }
+        _ => Ok(()),
+    }
+}
+async fn run(connection: &mut Connection) -> Result<(), WebError> {
+    let mut subscriptions: BTreeMap<(MetricsScope, Option<i32>), Subscription> = BTreeMap::new();
+    loop {
+        match connection.event().await? {
+            Event::Closed => return Ok(()),
+            Event::PolicyChanged => {
+                connection.require_endpoint().await?;
+                for (scope, id) in subscriptions.keys() {
+                    validate(connection, *scope, *id).await?;
+                }
+            }
+            Event::Text(text) => {
+                connection.require_endpoint().await?;
+                let command: MetricsRequest = serde_json::from_str(&text)
+                    .map_err(|_| WebError::BadRequest("Invalid metrics request".into()))?;
+                let (request_id, scope, id) = match command {
+                    MetricsRequest::Subscribe {
+                        request_id,
+                        scope,
+                        id,
+                        interval_ms,
+                    } => {
+                        if request_id.is_empty() || request_id.len() > 128 {
+                            return Err(WebError::BadRequest(
+                                "Invalid subscription identity".into(),
+                            ));
+                        }
+                        if !subscriptions.contains_key(&(scope, id))
+                            && subscriptions.len()
+                                >= connection.state.streams.limits.max_ws_subscriptions
+                        {
+                            connection
+                                .state
+                                .streams
+                                .traffic
+                                .refuse(TrafficRefusal::Subscriptions);
+                            return Err(WebError::TooManyRequests);
+                        }
+                        validate(connection, scope, id).await?;
+                        subscriptions.insert(
+                            (scope, id),
+                            Subscription {
+                                request_id: request_id.clone(),
+                                interval: Duration::from_millis(
+                                    interval_ms.map_or(1000, |value| value.0).clamp(200, 5000),
+                                ),
+                                due: Instant::now(),
+                            },
+                        );
+                        connection
+                            .state
+                            .streams
+                            .traffic
+                            .observe(TrafficPeak::Subscriptions, subscriptions.len());
+                        (request_id, Some(scope), id)
+                    }
+                    MetricsRequest::Unsubscribe {
+                        request_id,
+                        scope,
+                        id,
+                    } => {
+                        if request_id.len() > 128 {
+                            return Err(WebError::BadRequest(
+                                "Invalid subscription identity".into(),
+                            ));
+                        }
+                        if let Some(scope) = scope {
+                            subscriptions.remove(&(scope, id));
+                        } else {
+                            subscriptions.clear();
+                        }
+                        (request_id, scope, id)
+                    }
+                };
+                connection
+                    .send(&MetricsResponse::<()>::Subscribed {
+                        request_id: &request_id,
+                        scope,
+                        id,
+                    })
+                    .await?;
+            }
+            Event::Tick => {
+                if subscriptions.is_empty() || !connection.can_send_batch() {
+                    continue;
+                }
+                let mut batch = connection.batch()?;
+                for ((scope, id), subscription) in &mut subscriptions {
+                    if subscription.due > Instant::now() {
+                        continue;
+                    }
+                    validate(connection, *scope, *id).await?;
+                    append_snapshot(
+                        connection,
+                        &mut batch,
+                        *scope,
+                        *id,
+                        &subscription.request_id,
+                    )
+                    .await?;
+                    subscription.due = Instant::now() + subscription.interval;
+                }
+                if !batch.is_empty() {
+                    connection.send_batch(batch).await?;
+                }
+            }
+        }
+    }
+}
+async fn append_snapshot(
+    connection: &Connection,
+    batch: &mut Batch,
+    scope: MetricsScope,
+    id: Option<i32>,
+    request_id: &str,
+) -> Result<(), WebError> {
+    let ts = DecimalI64(chrono::Utc::now().timestamp_millis());
+    let metrics = connection.state.metrics.as_ref();
+    let payload: MetricsPayload<DeviceRows<'_>> = match (scope, id) {
+        (MetricsScope::Global, None) => MetricsPayload::Global {
+            data: projection::gateway(metrics.gateway_snapshot().await),
+        },
+        (MetricsScope::Channel, Some(channel)) => {
+            let data = metrics
+                .channel_snapshot(channel)
+                .ok_or_else(|| WebError::NotFound("Channel".into()))?;
+            MetricsPayload::Channel {
+                id: channel,
+                data: projection::channel(data),
+            }
+        }
+        (MetricsScope::App, Some(app)) => {
+            let data = metrics
+                .app_snapshot(app)
+                .ok_or_else(|| WebError::NotFound("Application".into()))?;
+            MetricsPayload::App {
+                id: app,
+                data: projection::app(data),
+            }
+        }
+        (MetricsScope::Device, Some(channel)) => {
+            let limit = connection.state.streams.limits.max_ws_snapshot_entries;
+            let Some(rows) = metrics.device_snapshots(channel, limit) else {
+                connection
+                    .state
+                    .streams
+                    .traffic
+                    .refuse(TrafficRefusal::SnapshotEntries);
+                return Err(WebError::BadRequest(
+                    "Metrics snapshot has too many device rows".into(),
+                ));
+            };
+            connection
+                .state
+                .streams
+                .traffic
+                .observe(TrafficPeak::SnapshotEntries, rows.len());
+            return batch.push(&MetricsResponse::Snapshot {
+                request_id,
+                ts,
+                payload: &MetricsPayload::Device {
+                    id: channel,
+                    data: DeviceRows { rows: &rows },
+                },
+            });
+        }
+        _ => return Err(WebError::BadRequest("Invalid metrics scope".into())),
+    };
+    batch.push(&MetricsResponse::Snapshot {
+        request_id,
+        ts,
+        payload: &payload,
+    })
+}

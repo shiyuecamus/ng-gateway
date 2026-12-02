@@ -1,11 +1,9 @@
-use crate::capability;
 pub mod codec;
 pub mod concurrency;
 pub mod log;
 pub mod model;
 pub mod opcua_client;
 pub mod preparation;
-pub mod probe;
 pub mod supervised;
 
 pub mod transport;
@@ -14,23 +12,27 @@ pub mod validation;
 pub mod wire;
 
 use crate::{
+    allocation::Shared,
+    capability,
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
-    control_binding::{ControlBinding, PhysicalAuthorityId},
     error::DriverResult,
     supervision::state::ConnectionState,
     transform::Transform,
-    value::NGValue,
 };
+
 use async_trait::async_trait;
 use concurrency::CollectorConcurrencyProfile;
 use downcast_rs::{impl_downcast, DowncastSync};
 use model::{
     ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, PointModel, SouthwardInitContext,
 };
-use ng_gateway_runtime::allocation::Shared;
+use ng_gateway_models::{
+    control::binding::{ControlBinding, PhysicalAuthorityId},
+    value::{data_type::DataType, NGValue},
+};
 use std::{fmt, fmt::Debug, sync::Arc};
 use tokio::sync::watch;
-use types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status};
+use types::{AccessMode, CollectionType, DataPointType, ReportType, Status};
 
 /// Define and export a driver factory and metadata (UiSchema) for dynamic loading.
 ///
@@ -88,8 +90,8 @@ macro_rules! ng_driver_factory {
             async fn create_driver(
                 &self,
                 ctx: $crate::southward::model::SouthwardInitContext,
-            ) -> $crate::error::DriverResult<::ng_gateway_runtime::allocation::Shared<dyn $crate::southward::Driver>> {
-                let output = ::ng_gateway_runtime::allocation::PreparedShared::<$crate::southward::supervised::SupervisedDriver<$component>>::try_new(&ctx.allocation_budget)
+            ) -> $crate::error::DriverResult<$crate::allocation::Shared<dyn $crate::southward::Driver>> {
+                let output = $crate::allocation::PreparedShared::<$crate::southward::supervised::SupervisedDriver<$component>>::try_new(&ctx.allocation_budget)
                     .map_err(|error| $crate::error::DriverError::ExecutionError(format!("driver output admission refused: {error}")))?;
                 // Compile-time contract checks (clear error messages for implementers).
                 fn __assert_handle_is_southward_handle<H: $crate::southward::supervised::SouthwardHandle>() {}
@@ -232,8 +234,8 @@ macro_rules! ng_driver_factory {
             async fn create_driver(
                 &self,
                 ctx: $crate::southward::model::SouthwardInitContext,
-            ) -> $crate::error::DriverResult<::ng_gateway_runtime::allocation::Shared<dyn $crate::southward::Driver>> {
-                let output = ::ng_gateway_runtime::allocation::PreparedShared::<$crate::southward::supervised::SupervisedDriver<$component>>::try_new(&ctx.allocation_budget)
+            ) -> $crate::error::DriverResult<$crate::allocation::Shared<dyn $crate::southward::Driver>> {
+                let output = $crate::allocation::PreparedShared::<$crate::southward::supervised::SupervisedDriver<$component>>::try_new(&ctx.allocation_budget)
                     .map_err(|error| $crate::error::DriverError::ExecutionError(format!("driver output admission refused: {error}")))?;
                 fn __assert_handle_is_southward_handle<H: $crate::southward::supervised::SouthwardHandle>() {}
                 __assert_handle_is_southward_handle::<<$component as $crate::supervision::protocol::Connector>::Handle>();
@@ -340,51 +342,8 @@ macro_rules! ng_driver_factory {
 
     // Private core to eliminate duplication. Accepts Option description.
     (@core name = $name:expr, description = $desc_opt:expr, driver_type = $driver_type:expr, factory_ty = $factory:ty, metadata_fn = $metadata_fn:path, channel_capacity = $cap:expr) => {
-        #[no_mangle]
-        pub extern "C" fn ng_driver_boot_contract() -> *const ::std::os::raw::c_char {
-            $crate::sdk::SDK_BOOT_CONTRACT_CSTR.as_ptr().cast()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_driver_sdk_version() -> *const ::std::os::raw::c_char {
-            $crate::sdk::SDK_VERSION_CSTR.as_ptr().cast()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_driver_build_id() -> *const ::std::os::raw::c_char {
-            $crate::sdk::SDK_BUILD_ID_CSTR.as_ptr().cast()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_driver_version() -> *const ::std::os::raw::c_char {
-            static VER: ::std::sync::LazyLock<::std::ffi::CString> =
-                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized(env!("CARGO_PKG_VERSION")));
-            VER.as_ptr()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_driver_type() -> *const ::std::os::raw::c_char {
-            static TYPE_STR: ::std::sync::LazyLock<::std::ffi::CString> =
-                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized($driver_type));
-            TYPE_STR.as_ptr()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_driver_name() -> *const ::std::os::raw::c_char {
-            static NAME_STR: ::std::sync::LazyLock<::std::ffi::CString> =
-                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized($name));
-            NAME_STR.as_ptr()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_driver_description() -> *const ::std::os::raw::c_char {
-            static DESC_STR: ::std::sync::LazyLock<Option<::std::ffi::CString>> =
-                ::std::sync::LazyLock::new(|| $desc_opt.map($crate::ffi::util::cstring_sanitized));
-            match DESC_STR.as_ref() {
-                Some(c) => c.as_ptr(),
-                None => ::std::ptr::null(),
-            }
-        }
+        #[doc(hidden)]
+        pub const NG_DRIVER_TYPE: &str = $driver_type;
 
         // Lazily materialize metadata JSON bytes inside the plugin to avoid
         // allocations across the FFI boundary. Host copies immediately.
@@ -396,79 +355,66 @@ macro_rules! ng_driver_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        /// Expose pointer and length to metadata JSON bytes. Ownership stays in plugin.
-        #[no_mangle]
-        pub unsafe extern "C" fn ng_driver_metadata_json_ptr(
-            out_ptr: *mut *const u8,
-            out_len: *mut usize,
-        ) {
-            // Safe because we only write to provided pointers and the source slice is static.
-            $crate::ffi::util::write_slice_ptr_len(out_ptr, out_len, &NG_DRIVER_METADATA_JSON);
-        }
+        $crate::ng_native_artifact_entry_v1!(
+            $crate::ffi::abi::NG_PLUGIN_SOUTHWARD,
+            NG_DRIVER_TYPE,
+            $name,
+            $desc_opt,
+            NG_DRIVER_METADATA_JSON,
+            $crate::southward::log::set_log_sink,
+            $crate::southward::log::set_max_level,
+            ng_gateway_create_factory_v1,
+            $crate::ffi::factory::release::<
+                $crate::allocation::Shared<dyn $crate::southward::DriverFactory>,
+            >,
+            ::core::option::Option::None,
+            ::core::option::Option::None,
+            ::core::option::Option::None,
+            $crate::ffi::factory::visit_driver_capabilities,
+            ::core::option::Option::Some($crate::ffi::southward_instance::create),
+            ::core::option::Option::Some($crate::ffi::southward_instance::run),
+            ::core::option::Option::Some($crate::ffi::southward_instance::schedule),
+            ::core::option::Option::Some($crate::ffi::southward_instance::collection::prepare),
+            ::core::option::Option::Some($crate::ffi::southward_instance::collection::start),
+            ::core::option::Option::Some($crate::ffi::southward_instance::collection::visit),
+            ::core::option::Option::Some($crate::ffi::southward_instance::control::resolve),
+            ::core::option::Option::Some($crate::ffi::southward_instance::control::start)
+        );
 
-        /// Register the host log sink (FFI callback) for this driver library.
-        ///
-        /// # Notes
-        /// The host MUST call this before `ng_driver_initialize_factory` so the driver can start
-        /// flushing bridged logs immediately after initialization.
-        #[no_mangle]
-        pub extern "C" fn ng_driver_set_log_sink(sink: $crate::log::LogSink) {
-            $crate::southward::log::set_log_sink(sink)
-        }
-
-        /// Set the driver's runtime max log level (dynamic).
-        ///
-        /// Level mapping:
-        /// - 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE
-        #[no_mangle]
-        pub extern "C" fn ng_driver_set_max_level(level: u8) -> u32 {
-            $crate::southward::log::set_max_level(level)
-        }
-
-        /// Get the driver's current runtime max log level (dynamic).
-        #[no_mangle]
-        pub extern "C" fn ng_driver_get_max_level() -> u8 {
-            $crate::southward::log::get_max_level()
-        }
         /// One process-resident runtime is bound before any concrete factory storage.
         #[doc(hidden)]
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        /// Initialize the runtime and concrete factory in the host's original domain.
-        ///
-        /// # Safety
-        /// After exact SDK/build/export validation, `original` must point to a live
-        /// Bootstrap and `out` to an initialized empty Option<io::Result<Shared<dyn DriverFactory>>>.
-        /// Both peers must use this exact source/toolchain cohort. The result moves
-        /// into the caller's slot; no raw Box or replacement Arc control is created.
-        #[no_mangle]
-        pub unsafe extern "C" fn ng_driver_initialize_factory(
-            original: *const ::core::ffi::c_void,
-            debug: bool,
-            out: *mut ::core::ffi::c_void,
-        ) {
-            // SAFETY: The verified host supplies this exact initialized stack slot.
-            let Some(output) = (unsafe {
-                (out as *mut Option<::std::io::Result<::ng_gateway_runtime::allocation::Shared<dyn $crate::southward::DriverFactory>>>).as_mut()
-            }) else { return; };
-            if output.is_some() { return; }
-            let result = (|| {
-                // SAFETY: The host retains its Bootstrap through this synchronous call.
-                let original = unsafe {
-                    (original as *const $crate::ffi::runtime::Bootstrap).as_ref()
-                }.ok_or(::std::io::ErrorKind::InvalidInput)?;
-                let binding = LIBRARY_RUNTIME.initialize(original, concat!($driver_type, "-driver"))?;
-                let handle = binding.handle().clone();
-                let factory = $crate::ffi::runtime_aware::RuntimeAwareDriverFactory::try_new::<$factory>(
-                    binding, $cap, <$factory as ::core::default::Default>::default,
-                )?;
-                // Logging begins only after runtime and concrete factory admission succeed.
-                $crate::southward::log::init_driver_tracing(handle, debug);
-                Ok(factory)
-            })();
-            *output = Some(result);
+        unsafe extern "C" fn ng_gateway_create_factory_v1(
+            bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
+            output: *mut $crate::ffi::abi::NgFactoryResult,
+        ) -> u32 {
+            // SAFETY: The installed host supplies an exclusively borrowed C result and budget table.
+            unsafe {
+                $crate::ffi::factory::create(
+                    &LIBRARY_RUNTIME,
+                    bootstrap,
+                    output,
+                    concat!($driver_type, "-driver"),
+                    make_native_factory,
+                )
+            }
         }
+
+        fn make_native_factory(
+            binding: $crate::ffi::runtime::LibraryBinding,
+            debug: bool,
+        ) -> ::std::io::Result<$crate::allocation::Shared<dyn $crate::southward::DriverFactory>> {
+            let handle = binding.handle().clone();
+            let factory = $crate::ffi::runtime_aware::RuntimeAwareDriverFactory::try_new::<$factory>(
+                binding, $cap, <$factory as ::core::default::Default>::default,
+            )?;
+            // Logging begins only after runtime and concrete factory admission succeed.
+            $crate::southward::log::init_driver_tracing(handle, debug);
+            Ok(factory)
+        }
+
 
     };
 }
@@ -518,7 +464,7 @@ pub enum RuntimeDelta {
 /// # Async runtime semantics
 ///
 /// `create_driver` is asynchronous. When the host loads a `cdylib` driver,
-/// the macro-generated entrypoint (`ng_driver_initialize_factory`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v1`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwareDriverFactory`], which:
 ///
 /// - spawns the inner construction future onto the driver's own
@@ -634,7 +580,6 @@ pub trait Driver: DowncastSync + Send + Sync {
     ///
     /// # Performance note
     /// This method must be **fast** and should avoid allocations.
-    #[inline]
     fn collection_group_key(&self, _device: &dyn RuntimeDevice) -> Option<CollectionGroupKey> {
         None
     }
@@ -661,7 +606,6 @@ pub trait Driver: DowncastSync + Send + Sync {
     ///
     /// # Performance
     /// This method must be **fast** and must not allocate.
-    #[inline]
     fn collector_concurrency_profile(&self) -> CollectorConcurrencyProfile {
         CollectorConcurrencyProfile::serial()
     }
@@ -716,7 +660,6 @@ pub trait RuntimeChannel: DowncastSync + Send + Sync + Debug {
     /// Get the channel's configuration
     fn config(&self) -> &dyn DriverConfig;
     /// Check if the channel is collectable
-    #[inline]
     fn collectable(&self) -> bool {
         matches!(self.collection_type(), CollectionType::Collection)
     }
@@ -776,11 +719,19 @@ pub trait RuntimePoint: DowncastSync + Send + Sync + Debug {
     /// This is always present. Identity semantics are defined by `Transform`.
     fn transform(&self) -> &Transform;
 
+    /// Bound the point's exclusively owned backing after conversion, in bytes.
+    ///
+    /// Include the allocated capacity of every owned buffer that lives with the
+    /// point. The SDK accounts for the point value and its `Arc` control block.
+    /// Return `None` to retain the converter's conservative admission charge.
+    fn retained_backing_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Get the wire data type (protocol-level, memory-layout semantics).
     ///
     /// This is a convenience alias for `data_type()` to improve readability
     /// in hot-path driver code.
-    #[inline]
     fn wire_data_type(&self) -> DataType {
         self.data_type()
     }
@@ -789,19 +740,16 @@ pub trait RuntimePoint: DowncastSync + Send + Sync + Debug {
     ///
     /// This is derived from `transform().transform_data_type` and falls back to the
     /// wire data type when not configured.
-    #[inline]
     fn logical_data_type(&self) -> DataType {
         self.transform().resolve_logical_datatype(self.data_type())
     }
 
     /// Check if the point is readable (Read/ReadWrite)
-    #[inline]
     fn readable(&self) -> bool {
         matches!(self.access_mode(), AccessMode::Read | AccessMode::ReadWrite)
     }
 
     /// Check if the point is writable (Write/ReadWrite)
-    #[inline]
     fn writable(&self) -> bool {
         matches!(
             self.access_mode(),
@@ -836,13 +784,11 @@ pub trait RuntimeParameter: DowncastSync + Send + Sync + Debug {
     fn transform(&self) -> &Transform;
 
     /// Get the wire data type (protocol-level, memory-layout semantics).
-    #[inline]
     fn wire_data_type(&self) -> DataType {
         self.data_type()
     }
 
     /// Get the logical data type (gateway-facing semantics).
-    #[inline]
     fn logical_data_type(&self) -> DataType {
         self.transform().resolve_logical_datatype(self.data_type())
     }
@@ -884,7 +830,6 @@ impl CollectionGroupKey {
     /// Build a key from a `kind` namespace and a `u64` value.
     ///
     /// Layout: `[kind:4][0:4][v:8]` (big-endian).
-    #[inline]
     pub fn from_u64(kind: u32, v: u64) -> Self {
         let mut out = [0u8; 16];
         out[0..4].copy_from_slice(&kind.to_be_bytes());
@@ -898,9 +843,7 @@ impl CollectionGroupKey {
     ///
     /// Note: this intentionally truncates both inputs to 48 bits to fit 12 bytes payload.
     /// For full-width identity, prefer `from_bytes` or `from_hash128`.
-    #[inline]
     pub fn from_pair_u64(kind: u32, a: u64, b: u64) -> Self {
-        #[inline]
         fn write_u48_be(dst: &mut [u8], v: u64) {
             let x = v & 0x0000_FFFF_FFFF_FFFF;
             dst[0] = ((x >> 40) & 0xFF) as u8;
@@ -919,7 +862,6 @@ impl CollectionGroupKey {
     }
 
     /// Build a key from a `kind` namespace and an arbitrary 12-byte payload.
-    #[inline]
     pub fn from_bytes(kind: u32, payload: [u8; 12]) -> Self {
         let mut out = [0u8; 16];
         out[0..4].copy_from_slice(&kind.to_be_bytes());
@@ -931,7 +873,6 @@ impl CollectionGroupKey {
     ///
     /// The payload stores the first 12 bytes of the hash; callers should choose a
     /// stable hash function and seed to keep grouping keys consistent across restarts.
-    #[inline]
     pub fn from_hash128(kind: u32, hash: [u8; 16]) -> Self {
         let mut payload = [0u8; 12];
         payload.copy_from_slice(&hash[0..12]);
@@ -939,7 +880,6 @@ impl CollectionGroupKey {
     }
 
     /// Return the `kind` namespace embedded in this key.
-    #[inline]
     pub fn kind(&self) -> u32 {
         u32::from_be_bytes([self.0[0], self.0[1], self.0[2], self.0[3]])
     }

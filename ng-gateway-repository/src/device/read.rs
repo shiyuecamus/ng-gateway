@@ -1,13 +1,19 @@
 //! DeviceInfo snapshots; native rows and owned SQL parameters stay in Repository.
+use crate::persistence::integer_enum::Status as StoredStatus;
 use futures_util::StreamExt;
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{
         common::{SortOrder, SortParams},
-        device::DevicePageParams,
+        device::DevicePageQuery,
     },
     enums::common::Status,
+    error::storage::StorageError,
+    ports::topology::{
+        DeviceFields, DeviceRows, TopologyJsonDecoder, TopologyJsonError, TopologyPageBounds,
+        TopologyReadError,
+    },
 };
+use ng_gateway_models::query::PageWindowError;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
@@ -26,20 +32,20 @@ const COLUMNS: &str = "id,channel_id,device_name,device_type,status,driver_confi
 
 /// Preserve storage errors separately from receiving admission and invalid pagination.
 #[derive(Debug, thiserror::Error)]
-pub enum ReadError {
+pub(crate) enum ReadError {
     /// Original database or storage error.
     #[error(transparent)]
     Storage(#[from] StorageError),
     /// Original receiving domain refused actual backing.
     #[error("device receiving capacity exhausted")]
     Capacity,
-    /// Named repair for zero/missing paging and SQLite offset overflow.
-    #[error("page and pageSize must be positive and their offset must fit SQLite")]
-    InvalidPage,
+    /// The observed count cannot be represented by the page metadata.
+    #[error(transparent)]
+    PageCount(#[from] PageWindowError),
 }
 impl From<DbErr> for ReadError {
     fn from(error: DbErr) -> Self {
-        Self::Storage(error.into())
+        Self::Storage(StorageError::database(error))
     }
 }
 fn database(error: sqlx::Error) -> ReadError {
@@ -82,7 +88,7 @@ fn deferred<T: TryGetable>(row: &QueryResult, column: &str) -> Result<Option<T>,
 }
 
 /// Required NULL remains deferred until optional JSON has also decoded.
-pub struct DevicePrefix<'a> {
+struct DevicePrefix<'a> {
     /// Original optional attempt at required device id.
     pub id: Option<i32>,
     /// Original optional attempt at required channel id.
@@ -94,24 +100,9 @@ pub struct DevicePrefix<'a> {
     /// Original ActiveEnum status decoder result.
     pub status: Option<Status>,
 }
-/// Fully resolved fields; Web copies only the two borrowed strings.
-pub struct DeviceFields<'a> {
-    /// Persisted device id.
-    pub id: i32,
-    /// Persisted channel id.
-    pub channel_id: i32,
-    /// Borrowed device name.
-    pub device_name: &'a str,
-    /// Borrowed device type.
-    pub device_type: &'a str,
-    /// Persisted status.
-    pub status: Status,
-    /// SQL NULL is None; JSON literal null remains Some(Value::Null).
-    pub driver_config: Option<serde_json::Value>,
-}
 impl<'a> DevicePrefix<'a> {
     /// Resolve original required-field NULL errors in declaration order after JSON.
-    pub fn finish(
+    fn finish(
         self,
         driver_config: Option<serde_json::Value>,
     ) -> Result<DeviceFields<'a>, ReadError> {
@@ -129,20 +120,20 @@ impl<'a> DevicePrefix<'a> {
     }
 }
 /// Borrowed selected row; no SQLx or QueryResult type crosses the repository API.
-pub struct DeviceRow<'a>(&'a QueryResult);
-impl DeviceRow<'_> {
+struct DeviceRow<'a>(&'a QueryResult);
+impl<'a> DeviceRow<'a> {
     /// Decode fixed/text fields in the original macro's order, deferring required NULL.
-    pub fn prefix(&self) -> Result<DevicePrefix<'_>, ReadError> {
+    fn prefix(&self) -> Result<DevicePrefix<'a>, ReadError> {
         Ok(DevicePrefix {
             id: deferred(self.0, "id")?,
             channel_id: deferred(self.0, "channel_id")?,
             device_name: text(self.0, "device_name")?,
             device_type: text(self.0, "device_type")?,
-            status: deferred(self.0, "status")?,
+            status: deferred::<StoredStatus>(self.0, "status")?.map(Into::into),
         })
     }
     /// Borrow original optional JSON bytes after the native SQL type check.
-    pub fn driver_json(&self) -> Result<Option<&[u8]>, ReadError> {
+    fn driver_json(&self) -> Result<Option<&[u8]>, ReadError> {
         let row = native(self.0)?;
         let raw = row.try_get_raw("driver_config").map_err(database)?;
         if raw.is_null() {
@@ -161,8 +152,8 @@ impl DeviceRow<'_> {
             .map_err(database)
     }
     /// Retain native full-slice serde diagnostics at the original SQL column.
-    pub fn json_error(error: serde_json::Error) -> StorageError {
-        StorageError::DBError(DbErr::Query(RuntimeErr::SqlxError(
+    fn json_error(error: serde_json::Error) -> StorageError {
+        StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
             sqlx::Error::ColumnDecode {
                 index: format!("{:?}", "driver_config"),
                 source: Box::new(error),
@@ -171,42 +162,20 @@ impl DeviceRow<'_> {
         )))
     }
 }
-/// Original page wire metadata for valid paging.
-#[derive(Clone, Copy)]
-pub struct PageBounds {
-    /// Count observed before the nontransactional row query.
-    pub total: u64,
-    /// Original floating-point ceiling page count.
-    pub pages: u32,
-    /// Positive one-based page.
-    pub page: u32,
-    /// Positive page size, never used as receiving preallocation.
-    pub page_size: u32,
-}
 /// Selected rows retain actual SQLite data and independently admitted reference storage.
-pub struct DeviceSnapshot {
+pub(crate) struct DeviceSnapshot {
     rows: Buffer<QueryResult>,
-    pagination: Option<PageBounds>,
+    pagination: Option<TopologyPageBounds>,
 }
 impl DeviceSnapshot {
-    /// Count then fetch a page, preserving original filter, order and ignored timeRange semantics.
-    pub async fn page(
+    /// Count then fetch a page, preserving the four filters and original ordering.
+    pub(crate) async fn page(
         db: DatabaseConnection,
-        params: DevicePageParams,
+        params: DevicePageQuery,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
-        let page = params
-            .page
-            .page
-            .filter(|v| *v != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let page_size = params
-            .page
-            .page_size
-            .filter(|v| *v != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let offset = i64::try_from(u64::from(page - 1) * u64::from(page_size))
-            .map_err(|_| ReadError::InvalidPage)?;
+        let window = params.window;
+        let page_size = window.page_size();
         Self::sqlite(&db)?;
         let mut filter = String::new();
         for (present, clause) in [
@@ -248,7 +217,7 @@ impl DeviceSnapshot {
         };
         let total =
             u64::try_from(total).map_err(|_| DbErr::Type("negative device count".into()))?;
-        let order = Self::order(&params.sort, false);
+        let order = Self::order(&params.sort, "device_name", "id ASC");
         let mut arguments = Self::arguments(
             params.device_name.as_deref(),
             params.device_type.as_deref(),
@@ -261,7 +230,7 @@ impl DeviceSnapshot {
             .map_err(sqlx::Error::Encode)
             .map_err(database)?;
         arguments
-            .add(offset)
+            .add(window.offset())
             .map_err(sqlx::Error::Encode)
             .map_err(database)?;
         let mut rows = Buffer::default();
@@ -275,16 +244,16 @@ impl DeviceSnapshot {
         .await?;
         Ok(Self {
             rows,
-            pagination: Some(PageBounds {
+            pagination: Some(TopologyPageBounds {
                 total,
-                pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-                page,
+                pages: window.page_count(total)?,
+                page: window.page(),
                 page_size,
             }),
         })
     }
     /// Read the complete channel set in the original name/id default order.
-    pub async fn by_channel(
+    pub(crate) async fn by_channel(
         db: DatabaseConnection,
         channel_id: i32,
         sort: SortParams,
@@ -294,7 +263,7 @@ impl DeviceSnapshot {
         let mut rows = Buffer::default();
         let sql = format!(
             "SELECT {COLUMNS} FROM device WHERE channel_id = ? ORDER BY {}",
-            Self::order(&sort, true)
+            Self::order(&sort, "deviceName", "device_name ASC, id ASC")
         );
         Self::read_rows(
             &db,
@@ -310,7 +279,7 @@ impl DeviceSnapshot {
         })
     }
     /// Capture one row; an absent id remains distinct from persisted decode errors.
-    pub async fn detail(
+    pub(crate) async fn detail(
         db: DatabaseConnection,
         id: i32,
         receiving: &Shared<DataLease>,
@@ -331,14 +300,6 @@ impl DeviceSnapshot {
             pagination: None,
         }))
     }
-    /// Borrow each row until the native snapshot retires.
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = DeviceRow<'_>> {
-        self.rows.iter().map(DeviceRow)
-    }
-    /// Page metadata is present only on page snapshots.
-    pub fn pagination(&self) -> Option<PageBounds> {
-        self.pagination
-    }
     fn sqlite(db: &DatabaseConnection) -> Result<(), ReadError> {
         if matches!(
             &db.inner,
@@ -353,17 +314,16 @@ impl DeviceSnapshot {
             .into())
         }
     }
-    fn order(sort: &SortParams, by_channel: bool) -> &'static str {
+    fn order(sort: &SortParams, name_field: &str, default: &'static str) -> &'static str {
         match (
             sort.sort_by.as_deref(),
             sort.sort_order == Some(SortOrder::Desc),
         ) {
-            (Some("deviceName"), false) => "device_name ASC, id ASC",
-            (Some("deviceName"), true) => "device_name DESC, id ASC",
+            (Some(field), false) if field == name_field => "device_name ASC, id ASC",
+            (Some(field), true) if field == name_field => "device_name DESC, id ASC",
             (Some("id"), false) => "id ASC",
             (Some("id"), true) => "id DESC",
-            _ if by_channel => "device_name ASC, id ASC",
-            _ => "id ASC",
+            _ => default,
         }
     }
     fn arguments(
@@ -470,5 +430,41 @@ impl DeviceSnapshot {
             )));
         }
         Ok(())
+    }
+}
+
+impl DeviceRows for DeviceSnapshot {
+    fn pagination(&self) -> Option<TopologyPageBounds> {
+        self.pagination
+    }
+
+    fn fields_at(
+        &self,
+        index: usize,
+        decode: &mut TopologyJsonDecoder<'_>,
+    ) -> Option<Result<DeviceFields<'_>, TopologyReadError>> {
+        let row = DeviceRow(self.rows.get(index)?);
+        Some((|| {
+            let prefix = row.prefix()?;
+            let config =
+                row.driver_json()?
+                    .map(decode)
+                    .transpose()
+                    .map_err(|error| match error {
+                        TopologyJsonError::Capacity => TopologyReadError::Capacity,
+                        TopologyJsonError::Decode(error) => DeviceRow::json_error(error).into(),
+                    })?;
+            Ok(prefix.finish(config)?)
+        })())
+    }
+}
+
+impl From<ReadError> for TopologyReadError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Storage(error) => Self::Storage(error),
+            ReadError::Capacity => Self::Capacity,
+            ReadError::PageCount(error) => Self::PageCount(error),
+        }
     }
 }

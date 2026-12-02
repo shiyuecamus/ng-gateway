@@ -2,7 +2,7 @@
 
 use super::{canonical_json, ControlError};
 use crate::control_authority::JsonLimits;
-use ng_gateway_models::json_copy;
+use ng_gateway_domain::json_copy;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,

@@ -1,5 +1,5 @@
 //! Explicit native libmodbus TCP/RTU peer qualification through the real SDK supervisor.
-use ng_gateway_sdk::collection::plan::CollectionPlan;
+#[path = "support/common.rs"]
 mod common;
 use common::{build_init_context, build_modbus_tcp_topology, init_tracing};
 use ng_driver_modbus::{
@@ -9,9 +9,13 @@ use ng_driver_modbus::{
         ModbusPoint, Parity, StopBits,
     },
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_models::{
+    sample::QualityValidity,
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity},
+    admission::ByteBudget,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlOutcome},
     error::DriverResult,
     ingress::{
@@ -19,10 +23,9 @@ use ng_gateway_sdk::{
         TimedIngressReceipt,
     },
     northward::NorthwardData,
-    sample::QualityValidity,
     southward::{
         supervised::SupervisedDriver,
-        types::{AccessMode, DataPointType, DataType},
+        types::{AccessMode, DataPointType},
         CollectItem, Driver, RuntimeAction, RuntimeParameter,
     },
     supervision::{
@@ -30,8 +33,8 @@ use ng_gateway_sdk::{
         r#loop::{SupervisorLoop, SupervisorParams},
     },
     transform::Transform,
-    value::NGValue,
 };
+
 use ng_gateway_test_support::control_context;
 use serde_json::Value;
 use std::{
@@ -100,7 +103,7 @@ impl SampleIngress for Generation {
             None => self.accept(generation, data).map(|receipt| {
                 ng_gateway_sdk::ingress::TimedIngressReceipt {
                     receipt,
-                    admitted_at: std::time::Instant::now(),
+                    admitted_no_later_than: std::time::Instant::now(),
                 }
             }),
         }
@@ -345,7 +348,7 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
         driver.start().await?;
         let mut state = driver.subscribe_connection_state();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !state.borrow().is_connected() {
+            while !state.borrow().phase.is_connected() {
                 state.changed().await?;
             }
             Ok::<_, Box<dyn Error>>(())
@@ -519,7 +522,11 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
             );
         }
         driver.stop().await?;
-        assert!(!driver.subscribe_connection_state().borrow().is_connected());
+        assert!(!driver
+            .subscribe_connection_state()
+            .borrow()
+            .phase
+            .is_connected());
         let mut requests = Vec::new();
         let report = tokio::time::timeout(Duration::from_secs(5), async {
             loop {

@@ -7,41 +7,58 @@
 
 use std::io;
 
-// These are the complete query field groups in the closed surface, including shared
-// PageParams, TimeRangeParams and SortParams used by flatten. Unknown fields
-// are retained by native flatten where applicable; they are charged by input length.
+const APP_DELETE_FIELDS: &[&str] = &["expected_revision"];
+
+// Complete query field groups for the closed surface. The strict numbered roots
+// also supply their full field lists when charging unknown-field diagnostics.
 const FIELD_GROUPS: &[&[&str]] = &[
-    &["name", "status"],                                  // ChannelPageParams
-    &["deviceName", "deviceType", "channelId", "status"], // DevicePageParams
-    &["name", "key", "deviceId", "type", "dataType", "accessMode"], // PointPageParams
-    &["name", "command", "deviceId"],                     // ActionPageParams
-    &["name", "pluginId", "status"],                      // AppPageParams
-    &["appId"],                                           // AppSubPageParams
-    &["username", "email", "status"],                     // UserPageParams
-    &["name", "code", "status"],                          // RolePageParams
+    &["name", "status", "sort_by", "sort_order"], // ChannelPageRequest
+    &[
+        "device_name",
+        "device_type",
+        "channel_id",
+        "status",
+        "sort_by",
+        "sort_order",
+    ], // DevicePageRequest
     &[
         "name",
-        "driverType",
-        "source",
-        "version",
-        "sdkVersion",
-        "osType",
-        "osArch",
-    ], // DriverPageParams
+        "key",
+        "device_id",
+        "type",
+        "data_type",
+        "access_mode",
+        "sort_by",
+        "sort_order",
+    ], // PointPageRequest
+    &["name", "command", "device_id", "sort_by", "sort_order"], // ActionPageRequest
+    &["name", "plugin_id", "status"],             // AppPageRequest
+    &["app_id"],                                  // AppSubPageRequest
+    &["username", "email", "status"],             // User filter names
+    &["name", "code", "status"],                  // Role filter names
     &[
         "name",
-        "pluginType",
+        "driver_type",
         "source",
         "version",
-        "sdkVersion",
-        "osType",
-        "osArch",
-    ], // PluginPageParams: the same native text/enum classes as DriverPageParams
-    &["sortBy", "sortOrder"],                             // SortParams
-    &["locale"],                                          // TemplateQuery
-    &["expectedRevision"],                                // DeleteAppRequest
-    &["page", "pageSize"],                                // PageParams
-    &["startTime", "endTime"],                            // TimeRangeParams
+        "sdk_version",
+        "os_type",
+        "os_arch",
+    ], // DriverPageRequest
+    &[
+        "name",
+        "plugin_type",
+        "source",
+        "version",
+        "sdk_version",
+        "os_type",
+        "os_arch",
+    ], // PluginPageRequest: the same native text/enum classes as DriverPageRequest
+    &["sortBy", "sortOrder"],                     // SortParams
+    &["locale"],                                  // TemplateQuery
+    APP_DELETE_FIELDS,                            // AppDeleteRequest
+    &["page", "page_size"],                       // Numbered pages
+    &["start_time", "end_time"],                  // Role, user and app creation ranges
 ];
 
 // Rust 1.99.1 core::num::ParseIntError Display. NonZero/power-of-two outcomes are
@@ -151,9 +168,9 @@ fn native_error_length(decoded_bytes: usize) -> io::Result<usize> {
         ", expected a borrowed string".len(),
     )?;
 
-    // The only ordinary named query enum is SortOrder. Driver enum filters are
-    // repr(i16), handled separately below. DeleteAppRequest is the only one of
-    // these thirteen DTOs with deny_unknown_fields.
+    // Sort directions share the native named-enum diagnostic. Artifact enum
+    // filters are repr(i16), handled separately below. Strict page roots charge
+    // their own complete field lists on top of this common calculation.
     largest = largest.max(unknown_name_length(
         "unknown variant `",
         decoded_bytes,
@@ -162,7 +179,7 @@ fn native_error_length(decoded_bytes: usize) -> io::Result<usize> {
     largest = largest.max(unknown_name_length(
         "unknown field `",
         decoded_bytes,
-        &["expectedRevision"],
+        APP_DELETE_FIELDS,
     )?);
 
     for fields in FIELD_GROUPS {
@@ -182,32 +199,16 @@ fn native_error_length(decoded_bytes: usize) -> io::Result<usize> {
 }
 
 fn validation_text_peak() -> io::Result<usize> {
-    // These DTOs have only nested required PageParams checks and the
-    // DeleteAppRequest expected_revision length check. TimeRange/Sort have no
-    // validation attributes. At most one outer field reaches validation_failure:
-    // nested page errors become one "page:invalid_nested_object" entry, whereas
-    // DeleteAppRequest independently yields "expected_revision:length".
-    let mut largest = 0;
-    for (field, code) in [
-        ("page", "invalid_nested_object"),
-        ("expected_revision", "length"),
-    ] {
-        let entry = add(add(field.len(), ":".len())?, code.len())?;
-        // One entry means join(", ") adds no separator but makes another String.
-        let joined = entry;
-        let message = add("Request validation failed: ".len(), joined)?;
-        // Sum the three independently proven format/copy peaks. This deliberately
-        // overbounds their simultaneous field String, joined String and final
-        // ErrorBadRequest String without estimating Vec/HashMap/Box control bytes.
-        largest = largest.max(add(
-            add(formatted_peak(entry)?, formatted_peak(joined)?)?,
-            formatted_peak(message)?,
-        )?);
-    }
-    Ok(largest)
+    // The revision length check contributes one entry and one joined copy.
+    let entry = "expected_revision:length".len();
+    let message = add("Request validation failed: ".len(), entry)?;
+    add(
+        multiply(formatted_peak(entry)?, 2)?,
+        formatted_peak(message)?,
+    )
 }
 
-/// Reserve native query text work for the twelve current DTOs before deserialization.
+/// Reserve native query text work for the closed DTO surface before deserialization.
 ///
 /// P = R + 3Q + max(H(E(Q)), V), with checked arithmetic and no parsing/allocation.
 /// R = 12Q + 16K, where Q is the original UTF-8 query length and K is zero for an
@@ -215,7 +216,7 @@ fn validation_text_peak() -> io::Result<usize> {
 /// one byte and separators consume one byte, so there are at most K name/value
 /// components, including empty values. This needs no replacement URL parser.
 ///
-/// On success, shrink the local ByteLease to the twelve DTOs' actual String
+/// On success, shrink the local ByteLease to the DTO's actual String
 /// capacities only after validation has retired its temporaries, then publish
 /// RequestInput's DataLease. On error, retain the full peak with the native error;
 /// the admitted OutputBuffer owns the separately rendered response bytes.
@@ -261,14 +262,14 @@ fn control_operation_error_length(decoded_bytes: usize) -> io::Result<usize> {
     let mut largest = native_error_length(decoded_bytes)?;
     let fields = &[
         "audience",
-        "unresolvedOnly",
+        "unresolved_only",
         "state",
-        "channelId",
-        "deviceId",
-        "authorityId",
+        "channel_id",
+        "device_id",
+        "authority_id",
         "from",
         "until",
-        "beforeSequence",
+        "cursor",
         "limit",
     ];
     for variants in [
@@ -339,14 +340,47 @@ fn control_operation_error_length(decoded_bytes: usize) -> io::Result<usize> {
 }
 
 /// Extend only the native diagnostic maximum for the one operation-list DTO.
-/// URL work, retained beforeSequence text and H's boxed-error overlap are the
+/// URL work, retained token text and H's boxed-error overlap are the
 /// existing proven classes. Native DateTime/UUID parsing retains no input String.
 /// Its no-op Validate implementation introduces no new validation allocation.
 pub(crate) fn control_operation_text_peak(query_len: usize) -> io::Result<usize> {
+    extended_text_peak(query_len, control_operation_error_length)
+}
+
+/// Preserve the shared formula and account for the native strict-field diagnostic.
+pub(super) fn strict_fields_text_peak(query_len: usize, fields: &[&str]) -> io::Result<usize> {
+    extended_text_peak(query_len, |decoded| {
+        let unknown = unknown_name_length("unknown field `", decoded, fields)?;
+        Ok(native_error_length(decoded)?.max(unknown))
+    })
+}
+
+/// Bound the strict artifact query shared by driver and plugin routes.
+pub(super) fn artifact_page_text_peak(query_len: usize, type_field: &str) -> io::Result<usize> {
+    strict_fields_text_peak(
+        query_len,
+        &[
+            "name",
+            type_field,
+            "source",
+            "version",
+            "sdk_version",
+            "os_type",
+            "os_arch",
+            "page",
+            "page_size",
+        ],
+    )
+}
+
+fn extended_text_peak(
+    query_len: usize,
+    native_error: impl FnOnce(usize) -> io::Result<usize>,
+) -> io::Result<usize> {
     let original = text_peak(query_len)?;
     let decoded = multiply(query_len, 3)?;
     let validation = validation_text_peak()?;
     let old_diagnostic = formatted_peak(native_error_length(decoded)?)?.max(validation);
-    let diagnostic = formatted_peak(control_operation_error_length(decoded)?)?.max(validation);
+    let diagnostic = formatted_peak(native_error(decoded)?)?.max(validation);
     add(original, diagnostic - old_diagnostic)
 }

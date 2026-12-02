@@ -1,0 +1,10 @@
+[package]
+name = "lint-local"
+version = "0.0.0"
+edition = "2024"
+
+[lints.rust]
+dead_code = { level = "allow", priority = 2 }
+
+[lints.clippy]
+needless_borrow = "allow"

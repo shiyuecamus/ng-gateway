@@ -4,13 +4,13 @@ use super::*;
 use crate::{
     configuration::publication::PreparedPublication, engineering::service::EngineeringService,
 };
-use ng_gateway_models::{
+use ng_gateway_domain::{
     authentication::{
         AuthenticatedPrincipal, AuthenticationAuthority, AuthorizationDecision, Permission,
     },
     domain::{
         engineering::{
-            Engineering, FieldTarget, MappingPurpose, MappingRequest, NodeComponent, PointMapping,
+            FieldTarget, MappingPurpose, MappingRequest, NodeComponent, PointMapping,
             ReportMapping, ReportPointMapping, ReportReservation,
         },
         engineering_publication::{
@@ -18,18 +18,54 @@ use ng_gateway_models::{
         },
     },
     enums::common::DataPointType,
+    error::storage::StorageError,
+    ports::engineering::Engineering,
     settings::EngineeringSettings,
 };
-use ng_gateway_repository::engineering_publication::EngineeringPublicationRepository;
-use ng_gateway_sdk::engineering::declarations::{
-    DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
+use ng_gateway_sdk::engineering::{
+    declarations::{
+        DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
+    },
+    AssetDigest, NsdRole,
 };
-use ng_gateway_sdk::engineering::{AssetDigest, NsdRole};
+use ng_gateway_test_support::{sqlite::database_cause, sqlite_rows::ActionRow};
+use sea_orm::{DbErr, RuntimeErr};
 
 const SOURCE: &str =
     include_str!("../../../ng-gateway-protocols/iec61850/tests/fixtures/scl/engineering.scd");
 
-/// Publication preparation must not consume the sole original-owner slot while recursively compiling material.
+type ObservedDevice = (DeviceRow, Vec<PointRow>, Vec<ActionRow>);
+
+struct ObservedTopology {
+    channel: ChannelRow,
+    devices: Vec<ObservedDevice>,
+}
+
+/// Observe persisted topology independently of the publication transaction.
+async fn topology_fixture(
+    db: &DatabaseConnection,
+    id: i32,
+) -> ng_gateway_domain::error::NGResult<ObservedTopology> {
+    let channel = ChannelRow::read(db, id)
+        .await
+        .map_err(StorageError::database)?
+        .ok_or_else(|| NGError::Error("publication fixture channel is missing".into()))?;
+    let rows = DeviceRow::for_channel(db, id)
+        .await
+        .map_err(StorageError::database)?;
+    let mut devices = Vec::with_capacity(rows.len());
+    for device in rows {
+        let points = PointRow::for_device(db, device.id)
+            .await
+            .map_err(StorageError::database)?;
+        let actions = ActionRow::for_device(db, device.id)
+            .await
+            .map_err(StorageError::database)?;
+        devices.push((device, points, actions));
+    }
+    Ok(ObservedTopology { channel, devices })
+}
+
 #[tokio::test]
 async fn publication_material_original_reads_complete_with_one_host_job(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -82,7 +118,7 @@ async fn publication_material_original_reads_complete_with_one_host_job(
 async fn publication_rejects_missing_or_unknown_protocol_without_mutating_desired_topology(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PublicationFixture::new(16).await?;
-    let before = ChannelConfigurationRepository::get(&fixture.topology.coordinator.db, 1).await?;
+    let before = ConfigurationRow::read(&fixture.topology.db, 1).await?;
     for protocol in [None, Some(""), Some("MMS"), Some("goose")] {
         let mut request = fixture.request("1")?;
         let configuration = request
@@ -99,8 +135,7 @@ async fn publication_rejects_missing_or_unknown_protocol_without_mutating_desire
             }
         }
         assert!(fixture.admitted(request).await.is_err());
-        let current =
-            ChannelConfigurationRepository::get(&fixture.topology.coordinator.db, 1).await?;
+        let current = ConfigurationRow::read(&fixture.topology.db, 1).await?;
         assert_eq!(current, before);
         for table in ["engineering_publication", "device", "point"] {
             assert_eq!(fixture.count(table).await?, 0, "{table}");
@@ -113,7 +148,7 @@ async fn publication_rejects_missing_or_unknown_protocol_without_mutating_desire
 async fn report_publication_uses_allocated_ids_and_preserves_duplicate_member_slots(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PublicationFixture::new(16).await?;
-    let db = &fixture.topology.coordinator.db;
+    let db = &fixture.topology.db;
     db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"INSERT INTO device(id,channel_id,device_name,device_type,status,driver_config) VALUES(99,1,'obsolete','obsolete',1,NULL)")).await?;
     db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"INSERT INTO point(id,device_id,name,key,type,data_type,access_mode,driver_config) VALUES(313,99,'obsolete','obsolete',1,0,0,'{}')")).await?;
     let mut request = fixture.request("1")?;
@@ -145,7 +180,7 @@ async fn report_publication_uses_allocated_ids_and_preserves_duplicate_member_sl
         .coordinator
         .publish_fixture(proposal)
         .await?;
-    let topology = EngineeringPublicationRepository::snapshot(db, 1, 100, 1 << 20).await?;
+    let topology = topology_fixture(db, 1).await?;
     let sources = &topology.channel.driver_config["reportSources"][0];
     let points = &topology.devices[0].1;
     assert!(points[0].id > 313);
@@ -166,7 +201,7 @@ async fn publication_insert_failure_rolls_back_new_channel_topology_revision_and
 ) -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PublicationFixture::new(16).await?;
     let proposal = fixture.admitted(fixture.request("create")?).await?;
-    fixture.topology.coordinator.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TRIGGER injected_publication_failure BEFORE INSERT ON engineering_publication BEGIN SELECT RAISE(ABORT,'injected storage failure'); END")).await?;
+    fixture.topology.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TRIGGER injected_publication_failure BEFORE INSERT ON engineering_publication BEGIN SELECT RAISE(ABORT,'injected storage failure'); END")).await?;
     assert!(fixture
         .topology
         .coordinator
@@ -184,7 +219,6 @@ async fn publication_insert_failure_rolls_back_new_channel_topology_revision_and
     }
     let capacity = fixture
         .topology
-        .coordinator
         .db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -233,32 +267,35 @@ impl PublicationFixture {
         };
         let service = EngineeringService::new(
             settings,
-            auth.db.clone(),
+            auth.asset_reader(),
+            auth.capture_store(),
             tokio::runtime::Handle::current(),
             Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
             auth.original_runtime.clone(),
         )
         .await?;
-        let topology = Fixture::with_database(
+        let topology = Fixture::with_repository(
             Southward::default(),
+            &auth.repository(),
             auth.db.clone(),
             publication_limits,
             Some(Arc::clone(&service)),
         )
         .await?;
         topology.controls.engineering.store(true, Ordering::Release);
-        let db = &topology.coordinator.db;
+        let db = &topology.db;
         db.execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
             "UPDATE driver SET driver_type='iec61850' WHERE id=1",
         ))
         .await?;
-        let definition = ng_gateway_models::entities::driver::Entity::find_by_id(1)
-            .one(db)
+        let installed = auth
+            .repository()
+            .driver_artifacts()
+            .driver_installation(1, &topology.receiving)
             .await?
             .ok_or("missing fixture driver")?;
-        let identity =
-            ng_gateway_models::domain::driver::DriverArtifactIdentity::try_from(&definition)?;
+        let identity = (*installed.identity).clone();
         topology.coordinator.runtime.southward_registry.insert(
             1,
             crate::southward::loader::SouthwardRegistration::fixture(
@@ -269,7 +306,7 @@ impl PublicationFixture {
                     },
                 )
                 .map_err(|error| {
-                    ng_gateway_error::NGError::Error(format!(
+                    ng_gateway_domain::error::NGError::Error(format!(
                         "fixture factory admission refused: {error}"
                     ))
                 })?
@@ -282,7 +319,7 @@ impl PublicationFixture {
             .authorize(
                 principal.user_id,
                 principal.credential_generation,
-                &Permission::AnyRole(vec![ng_gateway_models::rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
+                &Permission::AnyRole(vec![ng_gateway_domain::rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
             )
             .await?;
         let asset = service
@@ -395,7 +432,6 @@ impl PublicationFixture {
     async fn count(&self, table: &str) -> Result<i64, Box<dyn std::error::Error>> {
         let row = self
             .topology
-            .coordinator
             .db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
@@ -415,7 +451,7 @@ impl PublicationFixture {
             .shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
             .await?;
         self.auth.service.stop().await?;
-        self.topology.coordinator.db.clone().close().await?;
+        self.topology.db.clone().close().await?;
         drop(self.directory);
         Ok(())
     }
@@ -450,13 +486,7 @@ async fn complete_publication_preserves_ids_provenance_and_exact_attribute_role(
     assert_eq!(receipt.configuration.applied_revision.as_deref(), Some("2"));
     assert_eq!(receipt.configuration.state, ConfigurationState::Disabled);
     assert_eq!(receipt.publication.source_digest, fixture.digest);
-    let before = EngineeringPublicationRepository::snapshot(
-        &fixture.topology.coordinator.db,
-        1,
-        100,
-        1 << 20,
-    )
-    .await?;
+    let before = topology_fixture(&fixture.topology.db, 1).await?;
     assert_eq!(before.devices.len(), 1);
     assert_eq!(before.devices[0].1.len(), 2);
     assert_eq!(
@@ -478,25 +508,141 @@ async fn complete_publication_preserves_ids_provenance_and_exact_attribute_role(
         .publish_fixture(proposal)
         .await?;
     assert_eq!(receipt.configuration.desired_revision, "3");
-    let after = EngineeringPublicationRepository::snapshot(
-        &fixture.topology.coordinator.db,
-        1,
-        100,
-        1 << 20,
-    )
-    .await?;
+    let after = topology_fixture(&fixture.topology.db, 1).await?;
     assert_eq!(before.devices[0].0.id, after.devices[0].0.id);
     assert_eq!(before.devices[0].1[0].id, after.devices[0].1[0].id);
     assert_eq!(before.devices[0].1[1].id, after.devices[0].1[1].id);
     assert_eq!(after.devices[0].1[0].name, "reviewed name");
     assert_eq!(fixture.count("engineering_publication").await?, 2);
     assert_eq!(
-        EngineeringPublicationRepository::current(&fixture.topology.coordinator.db, 1)
+        fixture
+            .topology
+            .coordinator
+            .publication_store
+            .current(1)
             .await?
             .ok_or("missing provenance")?
             .desired_revision,
         "3"
     );
+    fixture.close().await
+}
+
+/// A reviewed Action on a kept device is deleted before durable publication evidence is inserted.
+#[tokio::test]
+async fn reviewed_action_deletion_rolls_back() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PublicationFixture::new(16).await?;
+    let coordinator = &fixture.topology.coordinator;
+    let db = &fixture.topology.db;
+    let store = &coordinator.publication_store;
+    let initial = fixture.admitted(fixture.request("1")?).await?;
+    coordinator.publish_fixture(initial).await?;
+    let device_id = topology_fixture(db, 1).await?.devices[0].0.id;
+
+    // Seed a historical Action. The IEC runtime rejects new Actions during activation.
+    let setup = db.begin().await?;
+    setup
+        .execute_raw(statement(
+            "INSERT INTO action(device_id,name,command,inputs) VALUES(?,?,?,?)",
+            [
+                device_id.into(),
+                "prior action".into(),
+                "prior command".into(),
+                serde_json::json!([]).into(),
+            ],
+        ))
+        .await?;
+    setup.commit().await?;
+    let before = topology_fixture(db, 1).await?;
+    let [action] = before.devices[0].2.as_slice() else {
+        return Err("expected one persisted Action on the retained device".into());
+    };
+    let prior_cfg = ConfigurationRow::read(db, 1).await?;
+    let prior_receipt = store.current(1).await?.ok_or("missing prior receipt")?;
+    let prior_usage = store.usage().await?;
+    assert_eq!(prior_usage.0, 1);
+    assert!(prior_usage.1 > 0);
+
+    let request = fixture.request("2")?;
+    let preview = fixture
+        .service
+        .prepare_publication_fixture(fixture.digest, request.clone(), Arc::clone(coordinator))
+        .await?
+        .preview();
+    let [removed] = preview.page.removed.as_slice() else {
+        return Err("expected exactly one reviewed removal".into());
+    };
+    assert_eq!(removed.kind, "action");
+    assert_eq!(removed.id, action.id);
+    assert_eq!(removed.name, action.name);
+    assert_eq!(preview.page.device_ids, [Some(device_id)]);
+    let reviewed_digest = preview.page.preview_digest;
+    drop(preview);
+
+    // Returning the second cause proves the explicit deletion ran inside this
+    // writer before the late evidence INSERT. The device is retained by review.
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "CREATE TRIGGER refuse_reviewed_action_publication BEFORE INSERT ON engineering_publication
+             WHEN NEW.channel_id = 1 AND NEW.desired_revision = 3 BEGIN
+               SELECT CASE WHEN EXISTS (SELECT 1 FROM action WHERE id = {})
+                 THEN RAISE(ABORT, 'reviewed Action remains in the writer') END;
+               SELECT RAISE(ABORT, 'publication stopped after reviewed Action deletion');
+             END",
+            action.id
+        ),
+    ))
+    .await?;
+    let mut attempt = fixture
+        .service
+        .prepare_publication_fixture(fixture.digest, request.clone(), Arc::clone(coordinator))
+        .await?;
+    attempt.authorize(reviewed_digest, fixture.principal.clone(), fixture.decision)?;
+    let failed = coordinator.publish_fixture(attempt).await;
+    assert!(matches!(
+        failed,
+        Err(NGError::StorageError(error))
+            if matches!(database_cause(&error), Some(DbErr::Exec(RuntimeErr::SqlxError(error)))
+            if error.as_database_error().is_some_and(|cause|
+                cause.code().as_deref() == Some("1811")
+                    && cause.message() == "publication stopped after reviewed Action deletion"))
+    ));
+    let restored = topology_fixture(db, 1).await?;
+    assert_eq!(restored.channel, before.channel);
+    assert_eq!(restored.devices, before.devices);
+    assert_eq!(ConfigurationRow::read(db, 1).await?, prior_cfg);
+    assert_eq!(store.current(1).await?, Some(prior_receipt));
+    assert_eq!(store.usage().await?, prior_usage);
+    assert_eq!(fixture.count("engineering_publication").await?, 1);
+
+    db.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "DROP TRIGGER refuse_reviewed_action_publication",
+    ))
+    .await?;
+    let mut retry = fixture
+        .service
+        .prepare_publication_fixture(fixture.digest, request, Arc::clone(coordinator))
+        .await?;
+    retry.authorize(reviewed_digest, fixture.principal.clone(), fixture.decision)?;
+    let receipt = coordinator.publish_fixture(retry).await?;
+    assert_eq!(receipt.configuration.desired_revision, "3");
+    assert_eq!(receipt.configuration.applied_revision.as_deref(), Some("3"));
+    assert_eq!(receipt.configuration.state, ConfigurationState::Disabled);
+    assert_eq!(receipt.publication.base_revision.as_deref(), Some("2"));
+    assert_eq!(receipt.publication.preview_digest, reviewed_digest);
+    assert_eq!(receipt.publication.source_digest, fixture.digest);
+    assert_eq!(store.current(1).await?, Some(receipt.publication));
+    let after = topology_fixture(db, 1).await?;
+    assert_eq!(after.devices.len(), 1);
+    assert_eq!(after.devices[0].0.id, device_id);
+    assert_eq!(after.devices[0].1, before.devices[0].1);
+    assert!(after.devices[0].2.is_empty());
+    assert_eq!(fixture.count("engineering_publication").await?, 2);
+    let usage = store.usage().await?;
+    assert_eq!(usage.0, 2);
+    assert!(usage.1 > prior_usage.1);
     fixture.close().await
 }
 
@@ -528,7 +674,7 @@ async fn stale_revision_policy_or_logout_cannot_commit_a_prepared_publication(
     for scenario in ["revision", "policy", "logout"] {
         let fixture = PublicationFixture::new(16).await?;
         let proposal = fixture.admitted(fixture.request("1")?).await?;
-        let db = &fixture.topology.coordinator.db;
+        let db = &fixture.topology.db;
         let sql = match scenario {
             "revision" => "UPDATE channel_configuration SET desired_revision=2 WHERE channel_id=1",
             "policy" => "UPDATE auth_policy_state SET revision=revision+1 WHERE id=1",
@@ -543,7 +689,7 @@ async fn stale_revision_policy_or_logout_cannot_commit_a_prepared_publication(
             assert!(matches!(
                 result,
                 Err(NGError::Authentication(
-                    ng_gateway_error::auth::AuthError::Forbidden
+                    ng_gateway_domain::error::auth::AuthError::Forbidden
                 ))
             ));
         }
@@ -591,7 +737,6 @@ async fn durable_quota_rejects_the_entire_next_revision_and_cascade_releases_it(
         .value?;
     let usage = fixture
         .topology
-        .coordinator
         .db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -796,7 +941,7 @@ async fn exact_reactivation_verifies_published_source_and_supporting_originals(
         assert!(matches!(
             fixture.topology.coordinator.reactivate(1, 2).await,
             Err(NGError::Engineering(
-                ng_gateway_error::engineering::EngineeringError::Integrity(
+                ng_gateway_domain::error::engineering::EngineeringError::Integrity(
                     "source SHA-256 differs from catalog"
                 )
             ))
@@ -863,7 +1008,11 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
         .await?;
     assert_eq!(receipt.contract, request.acquisition.contract().cloned());
     assert!(matches!(
-        EngineeringPublicationRepository::current_contract(&fixture.topology.coordinator.db, 1, 32)
+        fixture
+            .topology
+            .coordinator
+            .publication_store
+            .current_contract(1, 32)
             .await,
         Err(NGError::ResourceExhausted(_))
     ));
@@ -884,7 +1033,6 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
     assert_eq!(fixture.count("engineering_publication_document").await?, 1);
     assert!(fixture
         .topology
-        .coordinator
         .db
         .execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -892,13 +1040,7 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
         ))
         .await
         .is_err());
-    let topology = EngineeringPublicationRepository::snapshot(
-        &fixture.topology.coordinator.db,
-        1,
-        100,
-        1 << 20,
-    )
-    .await?;
+    let topology = topology_fixture(&fixture.topology.db, 1).await?;
     assert!(topology.channel.driver_config.get("contract").is_none());
     assert!(topology.channel.driver_config.get("mode").is_none());
     assert!(topology
@@ -914,7 +1056,6 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
         .digest;
     assert!(fixture
         .topology
-        .coordinator
         .db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -945,7 +1086,6 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
     // Historical references remain protected after an ordinary desired edit.
     assert!(fixture
         .topology
-        .coordinator
         .db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -956,7 +1096,6 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
         .is_err());
     fixture
         .topology
-        .coordinator
         .db
         .execute_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -966,7 +1105,6 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
     assert_eq!(fixture.count("engineering_publication_document").await?, 0);
     let quota = fixture
         .topology
-        .coordinator
         .db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -1041,7 +1179,6 @@ async fn missing_corrupt_wrong_role_or_unbound_ied_evidence_cannot_prepare_publi
             "missing" => {
                 fixture
                     .topology
-                    .coordinator
                     .db
                     .execute_raw(Statement::from_sql_and_values(
                         DatabaseBackend::Sqlite,
@@ -1113,7 +1250,7 @@ async fn namespace_standard_references_publish_atomically_without_acquiring_pics
     });
     contract.parts[0].sources = vec![namespace.digest];
     contract.parts[0].edition.amendment = 0;
-    let before = ChannelConfigurationRepository::get(&fixture.topology.coordinator.db, 1).await?;
+    let before = ConfigurationRow::read(&fixture.topology.db, 1).await?;
     for roles in [
         vec![DocumentRole::Pics],
         vec![DocumentRole::Pixit],
@@ -1129,7 +1266,7 @@ async fn namespace_standard_references_publish_atomically_without_acquiring_pics
             Err(error) if matches!(error.downcast_ref::<NGError>(), Some(NGError::ConfigurationError(_)))
         ));
         assert_eq!(
-            ChannelConfigurationRepository::get(&fixture.topology.coordinator.db, 1).await?,
+            ConfigurationRow::read(&fixture.topology.db, 1).await?,
             before
         );
         for table in [
@@ -1157,7 +1294,6 @@ async fn namespace_standard_references_publish_atomically_without_acquiring_pics
     assert!(
         fixture
             .topology
-            .coordinator
             .db
             .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
@@ -1185,7 +1321,6 @@ async fn source_disappearing_after_review_rolls_back_contract_and_topology_in_wr
     let proposal = fixture.admitted(request).await?;
     fixture
         .topology
-        .coordinator
         .db
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -1210,7 +1345,7 @@ async fn failed_contract_reference_insert_rolls_back_whole_publication_and_quota
     let proposal = fixture
         .admitted(declared_request(&fixture, "create").await?)
         .await?;
-    fixture.topology.coordinator.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TRIGGER injected_document_failure BEFORE INSERT ON engineering_publication_document BEGIN SELECT RAISE(ABORT,'injected reference fault'); END")).await?;
+    fixture.topology.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TRIGGER injected_document_failure BEFORE INSERT ON engineering_publication_document BEGIN SELECT RAISE(ABORT,'injected reference fault'); END")).await?;
     assert!(fixture
         .topology
         .coordinator
@@ -1228,7 +1363,6 @@ async fn failed_contract_reference_insert_rolls_back_whole_publication_and_quota
     }
     let quota = fixture
         .topology
-        .coordinator
         .db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
@@ -1258,7 +1392,7 @@ async fn publication_material_rejection_never_writes_review_or_desired_reference
     let before = fixture.topology.state(1).await?;
     assert!(
         matches!(fixture.service.prepare_publication_fixture(fixture.digest, fixture.request("1")?, Arc::clone(&fixture.topology.coordinator)).await,
-        Err(NGError::Material(ng_gateway_error::material::MaterialError::Invalid(message))) if message.contains("material rejected"))
+        Err(NGError::Material(ng_gateway_domain::error::material::MaterialError::Invalid(message))) if message.contains("material rejected"))
     );
     assert_eq!(fixture.topology.state(1).await?, before);
     for table in ["engineering_publication", "device", "point"] {
@@ -1286,7 +1420,7 @@ async fn publication_writer_rechecks_originals_before_advancing_desired_revision
         .store(true, Ordering::Release);
     assert!(
         matches!(fixture.topology.coordinator.publish_fixture(proposal).await,
-        Err(NGError::Material(ng_gateway_error::material::MaterialError::Invalid(message))) if message.contains("writer verification"))
+        Err(NGError::Material(ng_gateway_domain::error::material::MaterialError::Invalid(message))) if message.contains("writer verification"))
     );
     assert_eq!(fixture.topology.state(1).await?, before);
     assert_eq!(

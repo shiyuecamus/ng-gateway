@@ -1,0 +1,9 @@
+{
+  "findings": [
+    { "rule_id": "AR005", "severity": "hard", "line": 5, "column": 0, "module": [], "token": "pub" },
+    { "rule_id": "AR005", "severity": "hard", "line": 8, "column": 4, "module": ["parent"], "token": "pub" },
+    { "rule_id": "AR005", "severity": "hard", "line": 12, "column": 8, "module": ["parent", "nested"], "token": "pub" },
+    { "rule_id": "AR005", "severity": "hard", "line": 13, "column": 8, "module": ["parent", "nested"], "token": "pub" },
+    { "rule_id": "AR005", "severity": "hard", "line": 14, "column": 8, "module": ["parent", "nested"], "token": "pub" }
+  ]
+}

@@ -7,7 +7,7 @@
 //! native completion owner. The request and worker budgets are deliberately
 //! distinct real domains so worker bookkeeping cannot mask released input credit.
 
-use ng_gateway_models::web::input::{RequestInput, RequestOrigin};
+use ng_gateway_domain::web::input::{RequestInput, RequestOrigin};
 use ng_gateway_runtime::{
     admission::{native::NativeJoinScope, output::Output, task::TaskSet, ByteBudget},
     allocation::Shared,

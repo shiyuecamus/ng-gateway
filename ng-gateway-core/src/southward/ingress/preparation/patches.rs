@@ -1,8 +1,8 @@
 //! Direct, admitted partial-report projection into the canonical snapshot owner.
 
 use super::*;
+use ng_gateway_models::sample::time::SourceTimeStatus;
 use ng_gateway_sdk::ingress::{PointPatch, SourceTimeUpdate};
-use ng_gateway_sdk::sample::time::SourceTimeStatus;
 
 /// Validation failures and lost established observations have different freshness authority.
 pub(in crate::southward::ingress) struct PatchFailure {
@@ -40,7 +40,7 @@ impl PreparedBatches<'static> {
         generation: IngressGeneration,
         patches: &[PointPatch],
     ) -> Result<Self, PatchFailure> {
-        let limit = runtime.pending_ingress_budget.limit();
+        let limit = runtime.pending_ingress.host().limit();
         let exhausted = || IngressError::BudgetExceeded {
             scope: "pending ingress bytes",
             limit,
@@ -54,7 +54,8 @@ impl PreparedBatches<'static> {
         let route_bytes =
             array_bytes::<Target<'_>>(patches.len(), limit).map_err(PatchFailure::projection)?;
         let lease = runtime
-            .pending_ingress_budget
+            .pending_ingress
+            .host()
             .reserve(route_bytes)
             .ok_or_else(|| PatchFailure::projection(exhausted()))?;
         let mut owner = Self {
@@ -88,7 +89,7 @@ impl PreparedBatches<'static> {
                 })?;
             if meta.channel_id != ingress.channel_id
                 || meta.device_id != patch.device_id
-                || meta.point_key != patch.point_key
+                || meta.point_key.as_ref() != patch.point_key.as_ref()
             {
                 return Err(PatchFailure::preflight(IngressError::InvalidSample {
                     point_id: patch.point_id,
@@ -202,7 +203,7 @@ impl PreparedBatches<'static> {
                     .reserve_clones(value, Some(current))
                     .map_err(PatchFailure::projection)?;
                 let mut sample = merge(&current.sample, patch);
-                sample.point_key = Arc::clone(&target.meta.point_key);
+                sample.point_key = target.meta.point_key.clone().into();
                 validate_sample(
                     &sample,
                     &target.meta,

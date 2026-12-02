@@ -1,14 +1,12 @@
 //! Control progress fixtures for unit and explicitly invoked protocol tests only.
-use ng_gateway_runtime::{
-    admission::{ByteBudget, ByteLease, DataLease},
-    allocation::Shared,
+use ng_gateway_models::control::{
+    binding::{ControlBinding, PhysicalAuthorityId},
+    phase::ControlSendPhase,
 };
 use ng_gateway_sdk::{
-    control::{
-        ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlSendPhase,
-        ControlTarget,
-    },
-    control_binding::{ControlBinding, PhysicalAuthorityId},
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
+    control::{ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlTarget},
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
     southward::RuntimeDevice,

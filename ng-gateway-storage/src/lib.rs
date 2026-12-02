@@ -1,49 +1,46 @@
-pub mod boot;
 mod cache;
 mod sql;
 
 use crate::cache::moka::MokaCache;
 use async_trait::async_trait;
-use ng_gateway_error::{
-    init::InitContextError,
-    lifecycle::{ShutdownComponent, ShutdownStageFailure, StartupFailure, StartupStage},
-    storage::{CacheError, StorageError},
-    NGError, NGResult,
-};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     cache::NGBaseCache,
-    settings::{CacheType, Settings},
-    CacheProvider, DbManager,
+    error::{
+        init::InitContextError,
+        lifecycle::{ShutdownComponent, ShutdownStageFailure, StartupFailure, StartupStage},
+        storage::{CacheError, StorageError},
+        NGError, NGResult,
+    },
+    settings::{CacheType, Settings, Sqlite},
+    CacheProvider,
 };
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
 use sea_orm::DatabaseConnection;
 use sql::sqlite;
-use std::{any::Any, collections::HashMap, sync::Arc, time::Duration};
+use std::{any::Any, collections::HashMap, ops::AsyncFnOnce, sync::Arc, time::Duration};
 use tokio::runtime::Handle;
 use tracing::{info, instrument};
 
-/// Global database manager struct
-pub struct NGDbManager {
-    db_conn: Option<DatabaseConnection>,
+/// The physical SQLite pool and the native work required to retire it.
+pub struct SqliteStorage {
+    db_conn: DatabaseConnection,
     /// Original process registry drained after every native SQLite client retires.
     native: NativeJoinScope,
     /// Original DB row-data domain retained across all pool connections and results.
     row_data: ByteBudget,
 }
 
-#[async_trait]
-impl DbManager for NGDbManager {
-    #[inline]
-    #[instrument(name = "init-db-manager", skip_all)]
-    async fn init(
-        settings: &Settings,
+impl SqliteStorage {
+    /// Open the physical pool under the original runtime and row budgets.
+    pub async fn connect(
+        config: &Sqlite,
         original_runtime: ByteBudget,
-    ) -> NGResult<Arc<Self>, InitContextError> {
+    ) -> NGResult<Self, InitContextError> {
         let runtime = Handle::try_current().map_err(|cause| InitContextError::Component {
             stage: "database runtime",
             cause: Box::new(cause),
         })?;
-        let capacity = usize::try_from(settings.db.sqlite.max_connections).map_err(|cause| {
+        let capacity = usize::try_from(config.max_connections).map_err(|cause| {
             InitContextError::Component {
                 stage: "database native capacity",
                 cause: Box::new(cause),
@@ -56,83 +53,92 @@ impl DbManager for NGDbManager {
                     cause: Box::new(cause),
                 }
             })?;
-        let row_data =
-            ByteBudget::try_new(settings.db.sqlite.result_storage_bytes).map_err(|cause| {
-                InitContextError::Component {
-                    stage: "database row data capacity",
-                    cause: Box::new(cause),
-                }
-            })?;
-        let initialized = async {
-            let db = sqlite::init_db(&settings.db.sqlite, &native, &row_data)
-                .await
-                .map_err(|cause| InitContextError::Component {
-                    stage: "SQLite pool",
-                    cause: Box::new(cause),
-                })?;
-            if let Err(primary) = boot::initialize(&db).await {
-                // The initializer remains the real owner until pool retirement finishes.
-                let cleanup = db.close().await.err().map(NGError::from);
-                return Err(InitContextError::Component {
-                    stage: "database boot",
-                    cause: Box::new(NGError::ApplicationStartup(Arc::new(StartupFailure {
-                        stage: StartupStage::Database,
-                        primary: NGError::from(primary),
-                        retirement: None,
-                        cleanup,
-                    }))),
-                });
+        let row_data = ByteBudget::try_new(config.result_storage_bytes).map_err(|cause| {
+            InitContextError::Component {
+                stage: "database row data capacity",
+                cause: Box::new(cause),
             }
-
-            Ok(db)
-        }
-        .await;
-        let db_conn = match initialized {
+        })?;
+        let db_conn = match sqlite::init_db(config, &native, &row_data).await {
             Ok(db) => db,
             Err(primary) => {
-                // Successful retirement preserves the original stage and typed cause.
-                let cleanup = match native.shutdown().await {
-                    Ok(()) => return Err(primary),
-                    Err(error) => Some(NGError::from(error)),
+                let primary = InitContextError::Component {
+                    stage: "SQLite pool",
+                    cause: Box::new(primary),
                 };
-                return Err(InitContextError::Component {
-                    stage: "database initialization and native retirement",
-                    cause: Box::new(NGError::ApplicationStartup(Arc::new(StartupFailure {
-                        stage: StartupStage::Database,
-                        primary: NGError::from(primary),
-                        retirement: None,
-                        cleanup,
-                    }))),
-                });
+                return Err(Self::retire_startup(&native, primary).await);
             }
         };
-
-        let db_manager = Arc::new(NGDbManager {
-            db_conn: Some(db_conn),
+        Ok(Self {
+            db_conn,
             native,
             row_data,
-        });
-
-        info!("Database manager initialized successfully");
-        Ok(db_manager)
+        })
     }
 
-    #[inline]
-    fn get_connection(&self) -> NGResult<DatabaseConnection, StorageError> {
-        self.db_conn
-            .as_ref()
-            .ok_or(StorageError::StorageUnavailable)
-            .cloned()
+    /// Complete the catalog installation before its repository ports are published.
+    pub async fn initialize(
+        self,
+        install: impl AsyncFnOnce(&DatabaseConnection) -> NGResult<()>,
+    ) -> NGResult<Self, InitContextError> {
+        if let Err(primary) = install(&self.db_conn).await {
+            // Keep ownership until both the pool and the native registry have retired.
+            let cleanup = self
+                .db_conn
+                .close()
+                .await
+                .err()
+                .map(StorageError::database)
+                .map(NGError::from);
+            let primary = InitContextError::Component {
+                stage: "database boot",
+                cause: Box::new(NGError::ApplicationStartup(Arc::new(StartupFailure {
+                    stage: StartupStage::Database,
+                    primary,
+                    retirement: None,
+                    cleanup,
+                }))),
+            };
+            return Err(Self::retire_startup(&self.native, primary).await);
+        }
+        info!("SQLite storage initialized successfully");
+        Ok(self)
     }
 
-    #[inline]
+    async fn retire_startup(
+        native: &NativeJoinScope,
+        primary: InitContextError,
+    ) -> InitContextError {
+        match native.shutdown().await {
+            Ok(()) => primary,
+            Err(error) => InitContextError::Component {
+                stage: "database initialization and native retirement",
+                cause: Box::new(NGError::ApplicationStartup(Arc::new(StartupFailure {
+                    stage: StartupStage::Database,
+                    primary: NGError::from(primary),
+                    retirement: None,
+                    cleanup: Some(NGError::from(error)),
+                }))),
+            },
+        }
+    }
+
+    /// Borrow the exact pool for the repository owning its installation and transactions.
+    pub fn connection(&self) -> &DatabaseConnection {
+        &self.db_conn
+    }
+
+    /// Retire the pool and its native work, independently retaining any cleanup failure.
     #[instrument(name = "db_close", skip_all)]
-    async fn close(&self) -> NGResult<()> {
+    pub async fn close(&self) -> NGResult<()> {
         info!("🛑 Closing database connections...");
-        let closed = match &self.db_conn {
-            Some(db) => db.clone().close().await.map_err(NGError::from),
-            None => Ok(()),
-        };
+        let closed = self
+            .db_conn
+            .clone()
+            .close()
+            .await
+            .map_err(StorageError::database)
+            .map_err(NGError::from);
         let joined = self.native.shutdown().await.map_err(NGError::from);
         match (closed, joined) {
             (Err(primary), Err(retirement)) => {
@@ -179,7 +185,6 @@ impl NGCacheProvider {
 
 #[async_trait]
 impl CacheProvider for NGCacheProvider {
-    #[inline]
     #[instrument(name = "init-cache-provider", skip(settings))]
     async fn init(settings: &Settings) -> NGResult<Arc<Self>, InitContextError> {
         let provider = Self::new(
@@ -190,7 +195,6 @@ impl CacheProvider for NGCacheProvider {
         Ok(Arc::new(provider))
     }
 
-    #[inline]
     #[instrument(name = "create-cache", skip(self))]
     fn create_cache<V: Clone + Send + Sync + 'static>(
         &mut self,
@@ -217,7 +221,6 @@ impl CacheProvider for NGCacheProvider {
         Ok(())
     }
 
-    #[inline]
     fn get_cache<V>(
         &self,
         cache_name: &str,

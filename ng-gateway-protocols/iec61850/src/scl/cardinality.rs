@@ -4,8 +4,10 @@ use super::{
     compile::{optional_u32, valid_identifier, value_kind, Budget},
     error::{Error, SclNode},
 };
-use crate::engineering::{ArrayDimension, CountReference, CountResolution, ValueKind};
-use crate::xml::{Document, Node};
+use crate::{
+    engineering::{ArrayDimension, CountReference, CountResolution, ValueKind},
+    xml::{Document, Node},
+};
 use std::collections::BTreeMap;
 
 /// SCL zero denotes a scalar only for a literal declaration, never a referenced value.

@@ -1,18 +1,20 @@
 //! Prepared generation artifacts; preparing never opens a product output path.
 
-use std::fs::File;
-use std::io;
-use std::io::Write;
-use std::path::Component;
-use std::path::Path;
+use std::{
+    fs::File,
+    io,
+    io::Write,
+    path::{Component, Path},
+};
 
 use serde::Serialize;
-use sha2::Digest;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use opcua_codegen::error::CodeGenError;
-use opcua_codegen::input::snapshot::{GenerationInputs, InputManifest};
+use opcua_codegen::{
+    error::CodeGenError,
+    input::snapshot::{GenerationInputs, InputManifest},
+};
 
 /// Logical output bounds. These do not claim parser or renderer peak-memory admission.
 #[derive(Clone, Copy, Debug)]
@@ -457,8 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn artifact_limit_failure_cannot_publish_partial_batch(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn artifact_limits_prevent_publication() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let mut bounded = limits();
         bounded.artifact_bytes = 16;

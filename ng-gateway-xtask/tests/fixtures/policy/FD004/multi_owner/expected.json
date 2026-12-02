@@ -1,0 +1,10 @@
+[
+  { "function": "apply", "association": "free", "mutation": [[1, "Journal", 1, 0, 0]], "constructed": null },
+  { "function": "delegated", "association": "free", "mutation": [[1, "Journal", 0, 1, 0]], "constructed": null },
+  { "function": "handed_off", "association": "free", "mutation": [[1, "Journal", 0, 0, 1]], "constructed": null },
+  { "function": "read_state", "association": "free", "mutation": [], "constructed": null },
+  { "function": "scratch", "association": "free", "mutation": [], "constructed": null },
+  { "function": "window", "association": "free", "mutation": [], "constructed": "Window" },
+  { "function": "sum", "association": "free", "mutation": [], "constructed": null },
+  { "function": "commit", "association": "inherent", "mutation": [[0, "Journal", 1, 0, 0]], "constructed": null }
+]

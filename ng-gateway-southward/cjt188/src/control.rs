@@ -1,8 +1,8 @@
 //! CJ/T188 currently has no implemented downlink service or verified control scope.
 
+use ng_gateway_models::control::binding::{ControlBinding, PhysicalAuthorityId};
 use ng_gateway_sdk::{
     control::ControlBindingRequest,
-    control_binding::{ControlBinding, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
 };
 
@@ -19,10 +19,10 @@ pub(crate) fn resolve(
 mod tests {
     use super::*;
     use crate::types::{Cjt188Device, Cjt188Point};
+    use ng_gateway_models::value::{data_type::DataType, NGValue};
     use ng_gateway_sdk::{
-        southward::types::{AccessMode, DataPointType, DataType, Status},
+        southward::types::{AccessMode, DataPointType, Status},
         transform::Transform,
-        value::NGValue,
     };
     use ng_proto_cjt188::identity::MeterType;
 
@@ -53,7 +53,7 @@ mod tests {
             field_key: "current_flow".into(),
         };
         let authority = "00000000-0000-4000-8000-000000000001".parse().map_err(
-            |error: ng_gateway_sdk::control_binding::ControlBindingError| {
+            |error: ng_gateway_models::control::binding::ControlBindingError| {
                 DriverError::ValidationError(error.to_string())
             },
         )?;

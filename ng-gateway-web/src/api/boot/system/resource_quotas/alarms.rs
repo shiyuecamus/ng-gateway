@@ -4,22 +4,19 @@ use super::{app_queue, audit_permission, changes::current_grant};
 use crate::{
     ingress::{RequestArrival, RequestJson},
     middleware::RequestContext,
-    AppState,
+    response::{error::WebError, WebResponse, WebResult},
+    ManagementServices,
 };
 use actix_web::web;
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
     domain::resource_alarm::{
         ArchivedAppAlarmPage, QuotaAlarm, QuotaAlarmAction, QuotaAlarmEvent, QuotaAlarmResource,
         QuotaAlarmRule, QuotaAlarmRuleEdit, QuotaAlarmScope, QuotaAlarmView,
     },
-    domain::resource_quota::QuotaPublicationGrant,
+    ports::runtime_quotas::QuotaPublicationGrant,
     rbac::SYSTEM_ADMIN_ROLE_CODE,
-    web::{input::RequestInput, WebResponse},
-};
-use ng_gateway_repository::{
-    app::AppRepository, get_db_connection, resource_alarm::QuotaAlarmStore,
+    web::input::RequestInput,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -93,22 +90,16 @@ pub(in crate::api::boot::system) fn manage_permission() -> Permission {
 pub(in crate::api::boot::system) async fn archived_apps(
     query: web::Query<ArchivedAppQuery>,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<WebResponse<ArchivedAppAlarmPage>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let before = query.into_inner().before_app_id;
     if before.is_some_and(|id| id <= 0) {
         return Err(WebError::BadRequest("Invalid archived app cursor".into()));
     }
-    let authority = state.gateway.authentication();
-    let grant = current_grant(
-        authority.as_ref(),
-        &principal,
-        &app_queue::read_receipt_permission(),
-    )
-    .await?;
-    let db = get_db_connection().await?;
-    let page = QuotaAlarmStore::archived_apps(&db, before).await?;
+    let authority = state.authentication.as_ref();
+    let grant = current_grant(authority, &principal, &app_queue::read_receipt_permission()).await?;
+    let page = state.quota_alarm_reader()?.archived_apps(before).await?;
     grant.check()?;
     Ok(WebResponse::ok(page))
 }
@@ -118,7 +109,7 @@ pub(in crate::api::boot::system) async fn acknowledge(
     path: web::Path<Uuid>,
     selection: web::Query<AlarmSelection>,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
     arrival: RequestArrival,
     json: RequestJson<QuotaAlarmAction>,
 ) -> RequestInput<WebResult<WebResponse<QuotaAlarm>>> {
@@ -126,7 +117,7 @@ pub(in crate::api::boot::system) async fn acknowledge(
     let Some(principal) = context.principal else {
         return input.map(|_| Err(WebError::Unauthorized));
     };
-    let authority = state.gateway.authentication();
+    let authority = Arc::clone(&state.authentication);
     let id = path.into_inner();
     let scope = match selection.into_inner().scope() {
         Ok(scope) => scope,
@@ -134,17 +125,15 @@ pub(in crate::api::boot::system) async fn acknowledge(
     };
     arrival
         .run_input(input, move |action, _| async move {
-            let db = get_db_connection().await?;
+            let alarms = state.quota_alarm_writer()?;
             let grant = current_grant(
                 authority.as_ref(),
                 &principal,
                 &scoped_permission(scope, manage_permission()),
             )
             .await?;
-            let alarm =
-                QuotaAlarmStore::administer(&db, scope, id, action, principal.user_id, || {
-                    grant.check()
-                })
+            let alarm = alarms
+                .administer(scope, id, action, principal.user_id, &grant)
                 .await?;
             grant.check()?;
             Ok(WebResponse::ok(alarm))
@@ -156,32 +145,34 @@ pub(in crate::api::boot::system) async fn acknowledge(
 pub(in crate::api::boot::system) async fn latest(
     context: RequestContext,
     selection: web::Query<AlarmSelection>,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<WebResponse<QuotaAlarmView>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let authority = state.gateway.authentication();
+    let authority = state.authentication.as_ref();
     let scope = selection.into_inner().scope()?;
-    let read = app_read_grant(scope, authority.as_ref(), &principal).await?;
+    let read = app_read_grant(scope, authority, &principal).await?;
     let manage = scoped_permission(scope, manage_permission());
     let audit = scoped_permission(scope, audit_permission());
     let (can_manage, can_audit) = tokio::try_join!(
         authority.authorize(principal.user_id, principal.credential_generation, &manage),
         authority.authorize(principal.user_id, principal.credential_generation, &audit),
     )?;
-    let db = get_db_connection().await?;
-    let alarms = QuotaAlarmStore::latest(&db, scope).await?;
-    let manager = state.gateway.northward_manager();
+    let reader = state.quota_alarm_reader()?;
+    let alarms = reader.latest(scope).await?;
+    let manager = &state.northward;
     let health = if let Some(app_id) = scope.app_id() {
         let live = state
-            .gateway
+            .runtime_quotas
             .northward_app_queue_quota(app_id)
             .map(|sample| (sample.owner_id, sample.configuration_revision));
-        QuotaAlarmStore::app_health(&db, app_id, manager.app_quota_alarm_clock(), live).await?
+        reader
+            .app_health(app_id, manager.app_quota_alarm_clock(), live)
+            .await?
     } else {
         manager.quota_alarm_health(scope.resource())
     };
     let installed = match scope.app_id() {
-        Some(app_id) => AppRepository::exists_by_id(app_id).await?,
+        Some(app_id) => state.quota_alarm_reader()?.app_installed(app_id).await?,
         None => true,
     };
     if let Some(read) = read {
@@ -199,14 +190,13 @@ pub(in crate::api::boot::system) async fn latest(
 pub(in crate::api::boot::system) async fn rules(
     context: RequestContext,
     selection: web::Query<AlarmSelection>,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<WebResponse<Vec<QuotaAlarmRule>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let scope = selection.into_inner().scope()?;
-    let authority = state.gateway.authentication();
-    let read = app_read_grant(scope, authority.as_ref(), &principal).await?;
-    let db = get_db_connection().await?;
-    let rules = QuotaAlarmStore::rules(&db, scope).await?;
+    let authority = state.authentication.as_ref();
+    let read = app_read_grant(scope, authority, &principal).await?;
+    let rules = state.quota_alarm_reader()?.rules(scope).await?;
     if let Some(read) = read {
         read.check()?;
     }
@@ -217,7 +207,7 @@ pub(in crate::api::boot::system) async fn rules(
 pub(in crate::api::boot::system) async fn edit_rule(
     context: RequestContext,
     selection: web::Query<AlarmSelection>,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
     arrival: RequestArrival,
     json: RequestJson<QuotaAlarmRuleEdit>,
 ) -> RequestInput<WebResult<WebResponse<QuotaAlarmRule>>> {
@@ -225,23 +215,23 @@ pub(in crate::api::boot::system) async fn edit_rule(
     let Some(principal) = context.principal else {
         return input.map(|_| Err(WebError::Unauthorized));
     };
-    let authority = state.gateway.authentication();
+    let authority = Arc::clone(&state.authentication);
     let scope = match selection.into_inner().scope() {
         Ok(scope) => scope,
         Err(error) => return input.map(|_| Err(error)),
     };
     arrival
         .run_input(input, move |edit, _| async move {
-            let db = get_db_connection().await?;
+            let alarms = state.quota_alarm_writer()?;
             let grant = current_grant(
                 authority.as_ref(),
                 &principal,
                 &scoped_permission(scope, manage_permission()),
             )
             .await?;
-            let rule =
-                QuotaAlarmStore::edit_rule(&db, scope, edit, principal.user_id, || grant.check())
-                    .await?;
+            let rule = alarms
+                .edit_rule(scope, edit, principal.user_id, &grant)
+                .await?;
             grant.check()?;
             Ok(WebResponse::ok(rule))
         })
@@ -253,19 +243,21 @@ pub(in crate::api::boot::system) async fn events(
     path: web::Path<Uuid>,
     context: RequestContext,
     selection: web::Query<AlarmSelection>,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<WebResponse<Vec<QuotaAlarmEvent>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let scope = selection.into_inner().scope()?;
-    let authority = state.gateway.authentication();
+    let authority = state.authentication.as_ref();
     let grant = current_grant(
-        authority.as_ref(),
+        authority,
         &principal,
         &scoped_permission(scope, audit_permission()),
     )
     .await?;
-    let db = get_db_connection().await?;
-    let events = QuotaAlarmStore::events(&db, scope, path.into_inner()).await?;
+    let events = state
+        .quota_alarm_reader()?
+        .events(scope, path.into_inner())
+        .await?;
     grant.check()?;
     Ok(WebResponse::ok(events))
 }
@@ -275,19 +267,21 @@ pub(in crate::api::boot::system) async fn rule_events(
     path: web::Path<i32>,
     context: RequestContext,
     selection: web::Query<AlarmSelection>,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<WebResponse<Vec<QuotaAlarmEvent>>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let scope = selection.into_inner().scope()?;
-    let authority = state.gateway.authentication();
+    let authority = state.authentication.as_ref();
     let grant = current_grant(
-        authority.as_ref(),
+        authority,
         &principal,
         &scoped_permission(scope, audit_permission()),
     )
     .await?;
-    let db = get_db_connection().await?;
-    let events = QuotaAlarmStore::rule_events(&db, scope, path.into_inner()).await?;
+    let events = state
+        .quota_alarm_reader()?
+        .rule_events(scope, path.into_inner())
+        .await?;
     grant.check()?;
     Ok(WebResponse::ok(events))
 }

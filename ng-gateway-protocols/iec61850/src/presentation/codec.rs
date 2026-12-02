@@ -145,13 +145,6 @@ fn bounded_oid<'a>(
     )?;
     oid(el, budget)
 }
-fn octets<'a>(
-    el: &Element<'a>,
-    max: usize,
-    budget: &mut DecodeBudget,
-) -> Result<Cow<'a, [u8]>, ProtocolError> {
-    string_octets(el, max, budget)
-}
 fn version(
     el: &Element<'_>,
     offer: bool,
@@ -321,8 +314,8 @@ fn connect<'a>(
         ordered(&mut previous, el.tag.number)?;
         match el.tag.number {
             0 => version_one = version(&el, offer, limits, budget)?,
-            1 => calling_selector = Some(octets(&el, limits.max_selector_bytes, budget)?),
-            2 | 3 => other_selector = Some(octets(&el, limits.max_selector_bytes, budget)?),
+            1 => calling_selector = Some(string_octets(&el, limits.max_selector_bytes, budget)?),
+            2 | 3 => other_selector = Some(string_octets(&el, limits.max_selector_bytes, budget)?),
             4 => contexts = context_list(el, limits, budget)?,
             5 => results = result_list(el, limits, budget)?,
             6 => return Err(unsupported("default presentation context")),
@@ -460,7 +453,7 @@ fn user_data<'a>(
     budget: &mut DecodeBudget,
 ) -> Result<UserData<'a>, ProtocolError> {
     if el.tag.class == Class::Application && el.tag.number == 0 {
-        return Ok(UserData::Simple(octets(
+        return Ok(UserData::Simple(string_octets(
             &el,
             limits.max_user_bytes,
             budget,
@@ -502,7 +495,7 @@ fn user_data<'a>(
                 EmbeddedValue::SingleAsn1(explicit(encoded)?)
             }
             tag if tag.class == Class::Context && tag.number == 1 => {
-                EmbeddedValue::Octets(octets(&encoded, limits.max_user_bytes, budget)?)
+                EmbeddedValue::Octets(string_octets(&encoded, limits.max_user_bytes, budget)?)
             }
             tag if tag.class == Class::Context && tag.number == 2 => {
                 EmbeddedValue::Bits(bit_string(&encoded, limits.max_user_bytes, budget)?)
@@ -542,7 +535,7 @@ fn reject<'a>(
         ordered(&mut previous, el.tag.number)?;
         match el.tag.number {
             0 => version_one = version(&el, false, limits, budget)?,
-            3 => responding_selector = Some(octets(&el, limits.max_selector_bytes, budget)?),
+            3 => responding_selector = Some(string_octets(&el, limits.max_selector_bytes, budget)?),
             5 => results = result_list(el, limits, budget)?,
             7 => return Err(unsupported("default presentation context result")),
             10 if !el.tag.constructed => {

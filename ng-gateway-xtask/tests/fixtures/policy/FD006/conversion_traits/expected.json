@@ -1,0 +1,10 @@
+[
+  { "function": "wrap_index", "association": "free", "callee": "convert::From::from", "builtin": true, "positional": true, "adjusted_return": false, "severity": "hard" },
+  { "function": "wrap_into", "association": "free", "callee": "convert::Into::into", "builtin": true, "positional": true, "adjusted_return": false, "severity": "hard" },
+  { "function": "wrap_register", "association": "free", "callee": "convert::TryFrom::try_from", "builtin": true, "positional": true, "adjusted_return": false, "severity": "hard" },
+  { "function": "wrap_parse", "association": "free", "callee": "str::traits::FromStr::from_str", "builtin": true, "positional": true, "adjusted_return": false, "severity": "hard" },
+  { "function": "project", "association": "trait", "required_trait_member": true, "callee": "convert::Into::into", "builtin": true, "positional": true, "adjusted_return": false, "severity": null },
+  { "function": "wrap_domain", "association": "free", "callee": "DomainConversion::from", "builtin": false, "positional": true, "adjusted_return": false, "severity": null },
+  { "function": "apply_offset", "association": "free", "callee": "convert::From::from", "builtin": true, "positional": false, "adjusted_return": false, "severity": null },
+  { "function": "erased_reading", "association": "free", "callee": "convert::From::from", "builtin": true, "positional": true, "adjusted_return": true, "severity": "review" }
+]

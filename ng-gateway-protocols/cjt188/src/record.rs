@@ -64,6 +64,28 @@ pub enum FixedUnit {
     CubicMetre,
 }
 impl Field {
+    const fn quantity(
+        key: &'static str,
+        bytes: u8,
+        decimals: u8,
+        dimension: Option<Dimension>,
+    ) -> Self {
+        Self {
+            key,
+            format: Format::Decimal {
+                bytes,
+                decimals,
+                dimension,
+            },
+        }
+    }
+    const fn money(key: &'static str, bytes: u8) -> Self {
+        Self {
+            key,
+            format: Format::Money { bytes, decimals: 2 },
+        }
+    }
+
     /// Fixed physical meaning established by the original field table.
     pub fn fixed_unit(self) -> Option<FixedUnit> {
         match self.key {
@@ -299,27 +321,6 @@ fn wire_decimal(profile: Profile, input: &[u8], decimals: u8) -> Result<Decimal,
     }
     Decimal::decode(input, decimals)
 }
-const fn quantity(
-    key: &'static str,
-    bytes: u8,
-    decimals: u8,
-    dimension: Option<Dimension>,
-) -> Field {
-    Field {
-        key,
-        format: Format::Decimal {
-            bytes,
-            decimals,
-            dimension,
-        },
-    }
-}
-const fn money(key: &'static str, bytes: u8) -> Field {
-    Field {
-        key,
-        format: Format::Money { bytes, decimals: 2 },
-    }
-}
 const CALENDAR: Field = Field {
     key: "datetime",
     format: Format::Calendar,
@@ -333,81 +334,91 @@ const STATUS: Field = Field {
     format: Format::Status,
 };
 const WATER_901F: &[Field] = &[
-    quantity("current_flow", 4, 2, Some(Dimension::Volume)),
-    quantity("settlement_flow", 4, 2, Some(Dimension::Volume)),
+    Field::quantity("current_flow", 4, 2, Some(Dimension::Volume)),
+    Field::quantity("settlement_flow", 4, 2, Some(Dimension::Volume)),
     CALENDAR,
     STATUS,
 ];
 const WATER_911F: &[Field] = &[
-    quantity("current_flow", 4, 2, Some(Dimension::Volume)),
-    quantity("settlement_flow", 4, 2, Some(Dimension::Volume)),
-    quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
-    quantity("temperature", 3, 2, None),
-    quantity("pressure", 3, 2, None),
-    quantity("working_hours", 3, 0, None),
+    Field::quantity("current_flow", 4, 2, Some(Dimension::Volume)),
+    Field::quantity("settlement_flow", 4, 2, Some(Dimension::Volume)),
+    Field::quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
+    Field::quantity("temperature", 3, 2, None),
+    Field::quantity("pressure", 3, 2, None),
+    Field::quantity("working_hours", 3, 0, None),
     CALENDAR,
     STATUS,
 ];
 const HEAT_901F: &[Field] = &[
-    quantity("settlement_heat", 4, 2, Some(Dimension::Energy)),
-    quantity("current_heat", 4, 2, Some(Dimension::Energy)),
-    quantity("heat_power", 4, 2, Some(Dimension::Power)),
-    quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
-    quantity("cumulative_flow", 4, 2, Some(Dimension::Volume)),
-    quantity("supply_temp", 3, 2, None),
-    quantity("return_temp", 3, 2, None),
-    quantity("working_hours", 3, 0, None),
+    Field::quantity("settlement_heat", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("current_heat", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("heat_power", 4, 2, Some(Dimension::Power)),
+    Field::quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
+    Field::quantity("cumulative_flow", 4, 2, Some(Dimension::Volume)),
+    Field::quantity("supply_temp", 3, 2, None),
+    Field::quantity("return_temp", 3, 2, None),
+    Field::quantity("working_hours", 3, 0, None),
     CALENDAR,
     STATUS,
 ];
 const HEAT_911F: &[Field] = &[
-    quantity("settlement_heat", 4, 2, Some(Dimension::Energy)),
-    quantity("settlement_cooling", 4, 2, Some(Dimension::Energy)),
-    quantity("current_heat", 4, 2, Some(Dimension::Energy)),
-    quantity("current_cooling", 4, 2, Some(Dimension::Energy)),
-    quantity("heat_power", 4, 2, Some(Dimension::Power)),
-    quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
-    quantity("cumulative_flow", 4, 2, Some(Dimension::Volume)),
-    quantity("supply_temp", 3, 2, None),
-    quantity("return_temp", 3, 2, None),
-    quantity("supply_pressure", 3, 2, None),
-    quantity("return_pressure", 3, 2, None),
-    quantity("working_hours", 3, 0, None),
+    Field::quantity("settlement_heat", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("settlement_cooling", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("current_heat", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("current_cooling", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("heat_power", 4, 2, Some(Dimension::Power)),
+    Field::quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
+    Field::quantity("cumulative_flow", 4, 2, Some(Dimension::Volume)),
+    Field::quantity("supply_temp", 3, 2, None),
+    Field::quantity("return_temp", 3, 2, None),
+    Field::quantity("supply_pressure", 3, 2, None),
+    Field::quantity("return_pressure", 3, 2, None),
+    Field::quantity("working_hours", 3, 0, None),
     CALENDAR,
     STATUS,
 ];
-const WATER_HISTORY: &[Field] = &[quantity("settlement_flow", 4, 2, Some(Dimension::Volume))];
-const HEAT_HISTORY_1: &[Field] = &[quantity("settlement_heat", 4, 2, Some(Dimension::Energy))];
+const WATER_HISTORY: &[Field] = &[Field::quantity(
+    "settlement_flow",
+    4,
+    2,
+    Some(Dimension::Volume),
+)];
+const HEAT_HISTORY_1: &[Field] = &[Field::quantity(
+    "settlement_heat",
+    4,
+    2,
+    Some(Dimension::Energy),
+)];
 const HEAT_HISTORY_2: &[Field] = &[
-    quantity("settlement_heat", 4, 2, Some(Dimension::Energy)),
-    quantity("settlement_cooling", 4, 2, Some(Dimension::Energy)),
-    quantity("settlement_flow", 4, 2, Some(Dimension::Volume)),
+    Field::quantity("settlement_heat", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("settlement_cooling", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("settlement_flow", 4, 2, Some(Dimension::Volume)),
 ];
 const WATER_FREEZE: &[Field] = &[
     FREEZE_CALENDAR,
-    quantity("cumulative_flow", 4, 2, Some(Dimension::Volume)),
-    quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
-    quantity("temperature", 3, 2, None),
-    quantity("pressure", 3, 2, None),
+    Field::quantity("cumulative_flow", 4, 2, Some(Dimension::Volume)),
+    Field::quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
+    Field::quantity("temperature", 3, 2, None),
+    Field::quantity("pressure", 3, 2, None),
 ];
 const HEAT_FREEZE: &[Field] = &[
     FREEZE_CALENDAR,
-    quantity("frozen_heat", 4, 2, Some(Dimension::Energy)),
-    quantity("frozen_cooling", 4, 2, Some(Dimension::Energy)),
-    quantity("heat_power", 4, 2, Some(Dimension::Power)),
-    quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
-    quantity("cumulative_flow", 4, 2, Some(Dimension::Volume)),
-    quantity("supply_temp", 3, 2, None),
-    quantity("return_temp", 3, 2, None),
-    quantity("supply_pressure", 3, 2, None),
-    quantity("return_pressure", 3, 2, None),
+    Field::quantity("frozen_heat", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("frozen_cooling", 4, 2, Some(Dimension::Energy)),
+    Field::quantity("heat_power", 4, 2, Some(Dimension::Power)),
+    Field::quantity("flow_rate", 4, 4, Some(Dimension::Flow)),
+    Field::quantity("cumulative_flow", 4, 2, Some(Dimension::Volume)),
+    Field::quantity("supply_temp", 3, 2, None),
+    Field::quantity("return_temp", 3, 2, None),
+    Field::quantity("supply_pressure", 3, 2, None),
+    Field::quantity("return_pressure", 3, 2, None),
 ];
 const PRICE: &[Field] = &[
-    money("price_1", 3),
-    quantity("volume_1", 3, 0, None),
-    money("price_2", 3),
-    quantity("volume_2", 3, 0, None),
-    money("price_3", 3),
+    Field::money("price_1", 3),
+    Field::quantity("volume_1", 3, 0, None),
+    Field::money("price_2", 3),
+    Field::quantity("volume_2", 3, 0, None),
+    Field::money("price_3", 3),
 ];
 const SETTLEMENT_DAY: &[Field] = &[Field {
     key: "settlement_day",
@@ -422,8 +433,8 @@ const PURCHASE: &[Field] = &[
         key: "purchase_seq",
         format: Format::Octet,
     },
-    money("this_purchase", 4),
-    money("total_purchase", 4),
-    money("remaining_amount", 4),
+    Field::money("this_purchase", 4),
+    Field::money("total_purchase", 4),
+    Field::money("remaining_amount", 4),
     STATUS,
 ];

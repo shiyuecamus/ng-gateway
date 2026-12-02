@@ -403,7 +403,7 @@ impl SampleIngress for GenerationIngress {
                 self.accept(generation, data)
                     .map(|receipt| crate::ingress::TimedIngressReceipt {
                         receipt,
-                        admitted_at: std::time::Instant::now(),
+                        admitted_no_later_than: std::time::Instant::now(),
                     })
             }
         }

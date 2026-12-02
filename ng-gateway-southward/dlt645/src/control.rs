@@ -8,9 +8,9 @@ use crate::{
         Dl645Action, Dl645Device, Dl645FunctionCode, Dl645Parameter, Dl645Point, Dl645Version,
     },
 };
+use ng_gateway_models::control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
 use ng_gateway_sdk::{
     control::ControlBindingRequest,
-    control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
     southward::{types::AccessMode, RuntimePoint},
 };
@@ -192,7 +192,8 @@ impl WriteProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_sdk::{southward::types::DataType, transform::Transform};
+    use ng_gateway_models::value::data_type::DataType;
+    use ng_gateway_sdk::transform::Transform;
 
     fn parameter(function_code: Dl645FunctionCode, di: Option<u32>) -> Dl645Parameter {
         Dl645Parameter {

@@ -37,9 +37,8 @@ fn delivery_and_shutdown_use_plugin_timers_when_the_host_has_none(
     let (plugin, _, release) = {
         let native_guard = native.enter();
         let result = fixture(false, None, {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
+            crate::admission::ByteBudget::try_new(
                 root.checked_add(1024 * 1024).expect("test quota total"),
             )
             .expect("test budget admission")
@@ -56,7 +55,8 @@ fn delivery_and_shutdown_use_plugin_timers_when_the_host_has_none(
                     device_id: 1,
                     device_name: "fixture".into(),
                     device_type: "fixture".into(),
-                })),
+                }))
+                .into(),
                 deadline: Instant::now() + Duration::from_secs(1),
                 max_payload_bytes: 1024,
             })
@@ -99,14 +99,14 @@ impl Plugin for StopProbe {
 fn fixture(
     failure: bool,
     start_gate: Option<(Arc<Notify>, Arc<Notify>)>,
-    original: ng_gateway_runtime::admission::ByteBudget,
+    original: crate::admission::ByteBudget,
 ) -> NorthwardResult<(Arc<RuntimeAwarePlugin>, Arc<Notify>, Arc<Notify>)> {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (_, state) = watch::channel(ConnectionState::arc_now(Phase::Disconnected, 0));
     let (tx, rx) = mpsc::channel(1);
     let plugin = RuntimeAwarePlugin {
-        inner: ng_gateway_runtime::allocation::Shared::try_new(&original, || StopProbe {
+        inner: crate::allocation::Shared::try_new(&original, || StopProbe {
             start_gate,
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
@@ -131,9 +131,8 @@ fn fixture(
 #[tokio::test]
 async fn cancelled_stop_keeps_native_actor_owned_until_real_completion() -> NorthwardResult<()> {
     let (plugin, entered, release) = fixture(false, None, {
-        let root =
-            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
-        ng_gateway_runtime::admission::ByteBudget::try_new(
+        let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
+        crate::admission::ByteBudget::try_new(
             root.checked_add(1024 * 1024).expect("test quota total"),
         )
         .expect("test budget admission")
@@ -142,8 +141,7 @@ async fn cancelled_stop_keeps_native_actor_owned_until_real_completion() -> Nort
     plugin.start().await?;
     let original = plugin.original.clone();
     assert!(
-        original.used_bytes()
-            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        original.used_bytes() > crate::admission::ByteBudget::control_bytes().expect("root layout")
     );
     let stop = tokio::spawn({
         let plugin = Arc::clone(&plugin);
@@ -151,9 +149,7 @@ async fn cancelled_stop_keeps_native_actor_owned_until_real_completion() -> Nort
     });
     entered.notified().await;
     let retained = original.used_bytes();
-    assert!(
-        retained > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
-    );
+    assert!(retained > crate::admission::ByteBudget::control_bytes().expect("root layout"));
     stop.abort();
     assert!(stop.await.is_err());
     assert_eq!(original.used_bytes(), retained);
@@ -168,7 +164,7 @@ async fn cancelled_stop_keeps_native_actor_owned_until_real_completion() -> Nort
     drop(plugin);
     assert_eq!(
         original.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        crate::admission::ByteBudget::control_bytes().expect("root layout")
     );
     Ok(())
 }
@@ -176,9 +172,8 @@ async fn cancelled_stop_keeps_native_actor_owned_until_real_completion() -> Nort
 #[tokio::test]
 async fn native_close_failure_is_latched_instead_of_becoming_success() -> NorthwardResult<()> {
     let (plugin, entered, release) = fixture(true, None, {
-        let root =
-            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
-        ng_gateway_runtime::admission::ByteBudget::try_new(
+        let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
+        crate::admission::ByteBudget::try_new(
             root.checked_add(1024 * 1024).expect("test quota total"),
         )
         .expect("test budget admission")
@@ -206,9 +201,8 @@ async fn native_close_failure_is_latched_instead_of_becoming_success() -> Northw
 async fn stop_before_start_still_joins_connector_cleanup_after_caller_cancellation(
 ) -> NorthwardResult<()> {
     let (plugin, entered, release) = fixture(false, None, {
-        let root =
-            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
-        ng_gateway_runtime::admission::ByteBudget::try_new(
+        let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
+        crate::admission::ByteBudget::try_new(
             root.checked_add(1024 * 1024).expect("test quota total"),
         )
         .expect("test budget admission")
@@ -238,9 +232,8 @@ async fn cancelled_start_caller_keeps_the_native_startup_owned_for_stop() -> Nor
         false,
         Some((Arc::clone(&start_entered), Arc::clone(&start_release))),
         {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root = crate::admission::ByteBudget::control_bytes().expect("test root layout");
+            crate::admission::ByteBudget::try_new(
                 root.checked_add(1024 * 1024).expect("test quota total"),
             )
             .expect("test budget admission")
@@ -266,30 +259,30 @@ async fn cancelled_start_caller_keeps_the_native_startup_owned_for_stop() -> Nor
 
 /// Physical original-domain contenders, independent of actor callbacks and waiters.
 struct Pressure {
-    _large: Vec<ng_gateway_runtime::allocation::Shared<[u8; 4096]>>,
-    _small: Vec<ng_gateway_runtime::allocation::Shared<u64>>,
-    _tail: ng_gateway_runtime::allocation::Buffer<u8>,
+    _large: Vec<crate::allocation::Shared<[u8; 4096]>>,
+    _small: Vec<crate::allocation::Shared<u64>>,
+    _tail: crate::allocation::Buffer<u8>,
 }
 impl Pressure {
     /// Keep actual fixed/control allocations until the explicit pressure owner drops.
-    fn fill(original: &ng_gateway_runtime::admission::ByteBudget) -> std::io::Result<Self> {
+    fn fill(original: &crate::admission::ByteBudget) -> std::io::Result<Self> {
         let mut large = Vec::new();
         let mut small = Vec::new();
         loop {
-            match ng_gateway_runtime::allocation::Shared::try_new(original, || [7_u8; 4096]) {
+            match crate::allocation::Shared::try_new(original, || [7_u8; 4096]) {
                 Ok(value) => large.push(value),
                 Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
                 Err(error) => return Err(error),
             }
         }
         loop {
-            match ng_gateway_runtime::allocation::Shared::try_new(original, || 7_u64) {
+            match crate::allocation::Shared::try_new(original, || 7_u64) {
                 Ok(value) => small.push(value),
                 Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => break,
                 Err(error) => return Err(error),
             }
         }
-        let tail = ng_gateway_runtime::allocation::Buffer::try_new(
+        let tail = crate::allocation::Buffer::try_new(
             original,
             original.limit() - original.used_bytes(),
             |_| 7_u8,
@@ -307,9 +300,8 @@ impl Pressure {
 #[test]
 fn actor_start_refuses_exhausted_original_before_native_start(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root45 =
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
-    let original = ng_gateway_runtime::admission::ByteBudget::try_new(
+    let root45 = crate::admission::ByteBudget::control_bytes().expect("test root layout");
+    let original = crate::admission::ByteBudget::try_new(
         root45.checked_add(1024 * 1024).expect("test quota total"),
     )
     .expect("test budget admission");
@@ -355,9 +347,8 @@ fn actor_start_refuses_exhausted_original_before_native_start(
 #[test]
 fn stop_task_quota_refusal_keeps_real_cleanup_retryable() -> Result<(), Box<dyn std::error::Error>>
 {
-    let root46 =
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
-    let original = ng_gateway_runtime::admission::ByteBudget::try_new(
+    let root46 = crate::admission::ByteBudget::control_bytes().expect("test root layout");
+    let original = crate::admission::ByteBudget::try_new(
         root46.checked_add(1024 * 1024).expect("test quota total"),
     )
     .expect("test budget admission");

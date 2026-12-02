@@ -5,17 +5,18 @@ use crate::{
     connection::{Connection, ConnectionConfig},
     types::{McAddress, McChannelConfig},
 };
-use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::collection::plan::CollectionPlan;
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
-    collection::CollectionIdentity,
+    admission::ByteBudget,
+    collection::{plan::CollectionPlan, CollectionIdentity},
     ingress::IngressGeneration,
     southward::{
         model::ConnectionPolicy,
-        types::{CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{CollectionType, DataPointType, ReportType, Status},
     },
     transform::Transform,
 };
+
 use std::{
     error::Error,
     str::FromStr,

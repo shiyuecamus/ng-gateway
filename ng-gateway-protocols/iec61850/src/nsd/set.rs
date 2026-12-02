@@ -1,9 +1,9 @@
 //! Exact namespace import and definition-reference closure over explicitly pinned components.
 //! Resolution never infers dependencies, chooses a newer release, or grants runtime authority.
 
-use super::namespace::{Binding as NamespaceBinding, Name as NamespaceName};
-use super::presence::{Condition, GroupConstraint, Rule, RuleSet, Scope, Usage};
 use super::{
+    namespace::{Binding as NamespaceBinding, Name as NamespaceName},
+    presence::{Condition, GroupConstraint, Rule, RuleSet, Scope, Usage},
     ComponentIdentity, Definition, Dependency, Document, Error, Identity, Kind, NamespaceIdentity,
     Node, Reference,
 };

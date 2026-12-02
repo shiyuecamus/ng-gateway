@@ -1,7 +1,7 @@
 [package]
 name = "ng-gateway-sdk"
 publish = true
-version = "0.0.0-boot"
+version = "0.2.0"
 build = "build.rs"
 edition = "2021"
 authors = ["shiyuecamus <shiyuecamus@gmail.com>"]
@@ -20,15 +20,19 @@ include = [
   "Cargo.toml",
   "README.md",
   "build.rs",
-  "build_identity.rs",
+  "build_identity/mod.rs",
   "build_environment.rs",
   "boot-contract",
+  "abi/ng_gateway_plugin_v1.h",
   "src/**",
 ]
 
 [package.metadata.ng-plugin-build]
-inputs = ["build_identity.rs"]
+inputs = ["build_identity/mod.rs", "abi/ng_gateway_plugin_v1.h"]
 env = []
+
+[features]
+phase01-observation = []
 
 [build-dependencies]
 hex = { workspace = true }
@@ -36,7 +40,9 @@ sha2 = "0.11.1"
 serde_json = "1.0.154"
 
 [dependencies]
-ng-gateway-runtime = { workspace = true }
+ng-gateway-models.workspace = true
+ng-gateway-plugin-wire.workspace = true
+fallible_collections = { version = "=0.5.2", default-features = false }
 maitake-sync = { workspace = true }
 # Serialization
 serde = { version = "1.0.229", features = ["derive", "rc"] }
@@ -87,12 +93,9 @@ tracing-log = { version = "0.2.0" }
 dashmap = { version = "6.2.1" }
 
 # Libloading
-libloading = { version = "0.9.0" }
-tempfile = { version = "3.27.0" }
 libc = { version = "0.2.191" }
 
 # Binary parsing
-goblin = { version = "0.10.7" }
 sha2 = { version = "0.11.1" }
 hex = { version = "0.4.3" }
 
@@ -103,13 +106,18 @@ zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
 quick-xml = { workspace = true, features = ["encoding"] }
 regex = { version = "1.13.1" }
 
-# Mapping engine (JMESPath) for declarative JSON transformations.
-# NOTE: Enable `sync` so compiled expressions are Send+Sync in async runtimes.
-jmespath = { version = "0.5.0", features = ["sync"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
+safer_owning_ref = "=0.5.1"
+triomphe = { version = "=0.1.17", default-features = false, features = ["std", "stable_deref_trait"] }
 
 # Lock-free pointer swap for hot-path handles (supervision).
 arc-swap = { version = "1.9.2" }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [dev-dependencies.ng-gateway-test-support]
 path = "../tests/support"
+
+[dependencies.ng-gateway-error]
+workspace = true

@@ -19,7 +19,8 @@ modbus = ["dep:ng-driver-modbus"]
 opcua = ["dep:ng-driver-opcua"]
 
 [dependencies]
-ng-gateway-runtime = { workspace = true }
+ng-gateway-models.workspace = true
+ng-gateway-northward-codec.workspace = true
 tokio-util.workspace = true
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
@@ -32,7 +33,7 @@ tracing-subscriber = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 uuid = { workspace = true }
 
-ng-gateway-sdk = "=0.0.0-boot"
+ng-gateway-sdk = "=0.2.0"
 rust_xlsxwriter = "0.100.0"
 
 # Southward drivers under test (workspace members)

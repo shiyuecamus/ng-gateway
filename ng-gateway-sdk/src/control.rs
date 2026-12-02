@@ -1,18 +1,20 @@
 //! Protocol control dispatch phases shared by driver progress and durable host audit.
 
 use crate::{
-    control_binding::ControlBinding,
+    admission::DataLease,
+    allocation::Shared,
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
     southward::{RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint},
+};
+
+use ng_gateway_models::{
+    control::{binding::ControlBinding, phase::ControlSendPhase},
     value::NGValue,
 };
-use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fmt,
-    str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -139,17 +141,17 @@ pub trait ControlProgress: Send + Sync + 'static {
 
 /// One absolute host deadline and one durable progress owner for the whole operation.
 #[derive(Clone)]
-pub struct ControlContext {
+pub struct ControlContext<Receiving = Shared<DataLease>> {
     identity: ControlIdentity,
     target: ControlTarget,
     deadline: Instant,
     cancel: CancellationToken,
     progress: Arc<dyn ControlProgress>,
     /// The exact host data receipt follows protocol work and its derived data.
-    receiving: Shared<DataLease>,
+    receiving: Receiving,
 }
 
-impl ControlContext {
+impl<Receiving> ControlContext<Receiving> {
     /// Evidence that cannot fit the registered audit must be rejected before a phase grant.
     pub async fn validate_completion_evidence(&self, evidence: Value) -> DriverResult<()> {
         self.remaining()?;
@@ -174,7 +176,7 @@ impl ControlContext {
     }
 
     /// Borrow the original host data capability before creating derived protocol data.
-    pub fn receiving(&self) -> &Shared<DataLease> {
+    pub fn receiving(&self) -> &Receiving {
         &self.receiving
     }
 
@@ -184,7 +186,7 @@ impl ControlContext {
         deadline: Instant,
         cancel: CancellationToken,
         progress: Arc<dyn ControlProgress>,
-        receiving: Shared<DataLease>,
+        receiving: Receiving,
     ) -> Self {
         Self {
             identity,
@@ -194,6 +196,21 @@ impl ControlContext {
             progress,
             receiving,
         }
+    }
+
+    /// Move the receiving backing while preserving the same authority, progress and deadline.
+    pub fn try_map_receiving<Output, Error>(
+        self,
+        map: impl FnOnce(Receiving) -> Result<Output, Error>,
+    ) -> Result<ControlContext<Output>, Error> {
+        Ok(ControlContext::new(
+            self.identity,
+            self.target,
+            self.deadline,
+            self.cancel,
+            self.progress,
+            map(self.receiving)?,
+        ))
     }
 
     /// Compute remaining time without allocating a fresh per-layer timeout budget.
@@ -252,53 +269,5 @@ impl ControlContext {
 
     pub async fn selection_cancelled(&self, evidence: Value) -> DriverResult<()> {
         self.progress.record_selection_cancelled(evidence).await
-    }
-}
-
-/// Every control phase requires a durable grant before any of its declared side effects.
-/// An Action grant covers one fully validated batch; it never authorizes automatic replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ControlSendPhase {
-    ParameterWrite,
-    Action,
-    Select,
-    SelectWithValue,
-    Operate,
-    Cancel,
-}
-
-impl fmt::Display for ControlSendPhase {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::ParameterWrite => "parameterWrite",
-            Self::Action => "action",
-            Self::Select => "select",
-            Self::SelectWithValue => "selectWithValue",
-            Self::Operate => "operate",
-            Self::Cancel => "cancel",
-        })
-    }
-}
-
-impl FromStr for ControlSendPhase {
-    type Err = serde::de::value::Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(serde::de::value::StrDeserializer::<Self::Err>::new(value))
-    }
-}
-
-impl ControlSendPhase {
-    /// Immutable historical bit: an already granted phase is never granted again.
-    pub fn bit(self) -> u8 {
-        match self {
-            Self::ParameterWrite => 1,
-            Self::Action => 2,
-            Self::Select => 4,
-            Self::SelectWithValue => 8,
-            Self::Operate => 16,
-            Self::Cancel => 32,
-        }
     }
 }

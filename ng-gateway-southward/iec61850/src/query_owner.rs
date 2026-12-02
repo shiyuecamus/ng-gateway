@@ -4,12 +4,13 @@ use crate::{
     association::{error, Link, PendingWrite, RequestDeadlines},
     query::Query,
 };
-use ng_gateway_runtime::cancellation::Cancellation;
 use ng_gateway_sdk::{
+    cancellation::Cancellation,
     capability::{Context, Reply},
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
 };
+
 use ng_proto_iec61850::mms::{
     codec as mms,
     owner::{Retirement, Ticket},

@@ -199,5 +199,5 @@ impl Encoded {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/mod.rs"]
+#[path = "../tests/support/unit.rs"]
 mod tests;

@@ -1,6 +1,6 @@
 //! Actual NetworkManager IPv4 argument backing in the original request domain.
 
-use ng_gateway_models::{domain::network::IpConfig, web::input::RequestInput};
+use ng_gateway_domain::{domain::network::IpConfig, web::input::RequestInput};
 use ng_gateway_runtime::admission::ByteLease;
 use std::{alloc::Layout, fmt, io, net::IpAddr};
 
@@ -139,7 +139,7 @@ impl Ipv4Input {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
-    use ng_gateway_models::domain::network::StaticIpConfig;
+    use ng_gateway_domain::domain::network::StaticIpConfig;
     use ng_gateway_runtime::admission::ByteBudget;
 
     fn context(original: &ByteBudget) -> io::Result<RequestInput<()>> {

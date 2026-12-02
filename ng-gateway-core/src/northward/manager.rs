@@ -4,50 +4,60 @@
 //! - Plugin registry and factory management
 //! - App actor lifecycle management
 //! - Data routing (device -> apps via SubscriptionRouter)
-//! - Topology initialization from DB models
+//! - Topology initialization from installed app revisions
 
 use super::{
     super::{lifecycle::StartPolicy, southward::NGSouthwardManager},
     actor::AppActor,
     alarm_monitor::QuotaAlarmMonitor,
     extension::HostExtensionStoreHub,
+    loader::RegisteredFactory,
+    native::{configuration_outcome, configuration_start_error},
     router::{SubscriptionInfo, SubscriptionRouter},
     subscription_sync::{compute_sync_plan, DeviceSyncStatus, SubscriptionSyncTracker, SyncPlan},
 };
-use crate::northward::{bus::NorthwardEventsBus, loader::NorthwardRegistry};
-use crate::southward::snapshot_cache::SnapshotDispatch;
+use crate::{
+    native_operation::OperationScope,
+    northward::{bus::NorthwardEventsBus, loader::NorthwardRegistry},
+    southward::snapshot_cache::SnapshotDispatch,
+};
+
 use dashmap::DashMap;
 use futures::future::join_all;
 use ng_gateway_common::metrics::NGMetricsHub;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     core::metrics::{AppActorState, NorthwardAppStatsSnapshot, NorthwardManagerMetricsSnapshot},
     domain::{
+        app::AppActivation,
+        app_sub::AppSubInfo,
         resource_alarm::{AppAlarmClock, QuotaAlarmHealth, QuotaAlarmResource},
         resource_quota::{
             web_http_ingress::{QuotaManagementSnapshot, QuotaManagementSource},
             ExtensionStoreQuotaSnapshot,
         },
     },
-    entities::{app::Model as AppModel, app_sub::Model as AppSubModel},
+    error::{NGError, NGResult},
     settings::ExtensionStoreSettings,
     NorthwardManager,
 };
+use ng_gateway_models::sample::Freshness;
+use ng_gateway_native::budget::HostBudgetProvider;
+use ng_gateway_repository::app_ext::AppExtensionStore;
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
+    admission::ByteBudget as PluginBudget,
     ingress::SampleIngress,
     northward::{
         model::{DeviceConnectedData, DeviceDisconnectedData, PointMeta},
         NorthwardData,
     },
-    sample::Freshness,
     southward::types::DataPointType,
     supervision::state::ConnectionState,
 };
-use sea_orm::DatabaseConnection;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -57,6 +67,8 @@ use tracing::{debug, error, info, warn};
 pub struct NGNorthwardManager {
     /// The same process original already retained by the actual southward manager.
     pub(super) allocation_budget: ng_gateway_runtime::admission::ByteBudget,
+    /// Plugin data and replies retain this account on the same host aggregate.
+    pub(super) plugin_budget: PluginBudget,
     pub(super) host_runtime: tokio::runtime::Handle,
     /// Plugin registry: plugin_id -> Factory (passed from Gateway)
     pub(super) plugin_registry: NorthwardRegistry,
@@ -108,31 +120,49 @@ impl NGNorthwardManager {
 
     /// Validate a candidate before the host commits or stops the active app.
     /// The plugin factory owns protocol-specific certificate identity rules.
-    pub(crate) fn validate_app_config_transition(
+    pub(crate) async fn validate_app_config_transition(
         &self,
         plugin_id: i32,
         previous: Option<&serde_json::Value>,
         candidate: &serde_json::Value,
+        deadline: Option<Instant>,
     ) -> NGResult<()> {
-        let factory = self
+        let registration = self
             .plugin_registry
             .get(&plugin_id)
-            .map(|entry| entry.value().factory().clone())
+            .map(|entry| Arc::clone(entry.value()))
             .ok_or_else(|| {
                 NGError::ConfigurationError(format!(
                     "northward plugin {plugin_id} is unavailable for configuration validation"
                 ))
             })?;
-        let next = factory
-            .convert_plugin_config(candidate.clone())
-            .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
-        if let Some(previous) = previous {
-            let current = factory
-                .convert_plugin_config(previous.clone())
-                .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
-            factory
-                .validate_config_transition(current.as_ref(), next.as_ref())
-                .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+        match &registration.factory {
+            RegisteredFactory::Native(native) => {
+                let scope = OperationScope::new()?;
+                let next = scope.convert(&native.factory, candidate, deadline).await?;
+                if let Some(previous) = previous {
+                    let current = scope.convert(&native.factory, previous, deadline).await?;
+                    let validation = native
+                        .factory
+                        .validate_configuration_transition(scope.key()?, current, next)
+                        .map_err(configuration_start_error)?;
+                    configuration_outcome(validation, deadline).await?;
+                }
+            }
+            #[cfg(test)]
+            RegisteredFactory::Linked(factory) => {
+                let next = factory
+                    .convert_plugin_config(candidate.clone())
+                    .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+                if let Some(previous) = previous {
+                    let current = factory
+                        .convert_plugin_config(previous.clone())
+                        .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+                    factory
+                        .validate_config_transition(current.as_ref(), next.as_ref())
+                        .map_err(|error| NGError::ConfigurationError(error.to_string()))?;
+                }
+            }
         }
         Ok(())
     }
@@ -154,7 +184,7 @@ impl NGNorthwardManager {
         plugin_registry: NorthwardRegistry,
         metrics_hub: Arc<NGMetricsHub>,
         southward_manager: Arc<NGSouthwardManager>,
-        db: DatabaseConnection,
+        store: AppExtensionStore,
         host_runtime: tokio::runtime::Handle,
         extension_store: ExtensionStoreSettings,
     ) -> NGResult<Arc<Self>> {
@@ -166,6 +196,7 @@ impl NGNorthwardManager {
         ));
         Ok(Arc::new(Self {
             allocation_budget: southward_manager.allocation_budget.clone(),
+            plugin_budget: HostBudgetProvider::retained_sdk(&southward_manager.allocation_budget)?,
             host_runtime: host_runtime.clone(),
             plugin_registry,
             app_actors,
@@ -174,10 +205,10 @@ impl NGNorthwardManager {
             )),
             metrics_hub,
             southward_manager,
-            subscription_tracker: Arc::new(SubscriptionSyncTracker::new()),
+            subscription_tracker: Arc::new(SubscriptionSyncTracker::default()),
             subscription_sync_locks: Arc::new(DashMap::new()),
             app_lifecycle_locks: Arc::new(DashMap::new()),
-            extension_store_hub: HostExtensionStoreHub::new(db, host_runtime, extension_store)?,
+            extension_store_hub: HostExtensionStoreHub::new(store, host_runtime, extension_store)?,
             quota_management,
             quota_alarms,
         }))
@@ -196,7 +227,7 @@ impl NGNorthwardManager {
             .and_then(|channel_id| {
                 self.southward_manager
                     .get_channel(channel_id)
-                    .filter(|channel| channel.is_connected())
+                    .filter(|channel| channel.state.phase.is_connected())
                     .map(|channel| Arc::clone(&channel.ingress))
             })
             .and_then(|ingress| ingress.generation().ok());
@@ -415,7 +446,6 @@ impl NGNorthwardManager {
     /// This delegates the common "start + wait" logic to the core lifecycle
     /// helper while keeping app-specific bookkeeping (metrics, router) inside
     /// the manager.
-    #[inline]
     pub(super) async fn start_app_with_policy(
         &self,
         actor: &Arc<AppActor>,
@@ -443,23 +473,22 @@ impl NGNorthwardManager {
     /// It is safe to call this even when the app is currently stopped (no actor in registry).
     ///
     /// # Arguments
-    /// * `app` - Latest application model from database
-    /// * `sub` - Latest subscription model for this app (if any)
-    /// * `db` - Database connection for extension manager
+    /// * `app` - Exact installed application revision
+    /// * `sub` - Latest subscription projection for this app
     /// * `global_events_tx` - Global event channel sender for forwarding app events
     /// * `shutdown_token` - Cancellation token for graceful shutdown
     /// * `timeout_ms` - Maximum time to wait for connection (default: 30000ms)
-    pub async fn restart_app(
+    pub(crate) async fn restart_app(
         &self,
-        app: &AppModel,
-        sub: Option<AppSubModel>,
+        app: &AppActivation,
+        sub: Option<AppSubInfo>,
         northward_events_bus: Arc<NorthwardEventsBus>,
         shutdown_token: CancellationToken,
         timeout_ms: u64,
     ) -> NGResult<()> {
         let lock = self.app_lifecycle_lock(app.id);
         let lifecycle_guard = lock.lock().await;
-        self.stop_and_remove_app_locked(app.id).await?;
+        self.teardown_app_locked(app.id).await?;
         let result = self
             .create_app_locked(
                 app,
@@ -471,39 +500,6 @@ impl NGNorthwardManager {
             .await;
         drop(lifecycle_guard);
         result
-    }
-
-    /// Create and start a new app at runtime
-    ///
-    /// This is used when a new app is added via API during gateway operation.
-    /// The app's events will be automatically forwarded to the global events channel.
-    ///
-    /// Uses `StartPolicy::SyncWaitConnected` to wait for connection before returning,
-    /// ensuring the app is ready to process data when this method returns.
-    /// If connection fails, the error is propagated to the caller for user feedback.
-    ///
-    /// # Arguments
-    /// * `app` - Application model from database
-    /// * `subs` - Subscription models for this app
-    /// * `global_events_tx` - Global event channel sender for forwarding app events
-    /// * `shutdown_token` - Cancellation token for graceful shutdown
-    /// * `timeout_ms` - Maximum time to wait for connection (default: 30000ms)
-    pub async fn create_and_start_app(
-        &self,
-        app: &AppModel,
-        sub: Option<AppSubModel>,
-        northward_events_bus: Arc<NorthwardEventsBus>,
-        shutdown_token: CancellationToken,
-        timeout_ms: u64,
-    ) -> NGResult<()> {
-        self.create_app_with_policy(
-            app,
-            sub,
-            northward_events_bus,
-            shutdown_token,
-            StartPolicy::SyncWaitConnected { timeout_ms },
-        )
-        .await
     }
 
     fn app_lifecycle_lock(&self, app_id: i32) -> Arc<tokio::sync::Mutex<()>> {
@@ -519,10 +515,11 @@ impl NGNorthwardManager {
         )
     }
 
-    pub(super) async fn create_app_with_policy(
+    /// Install the original app revision under its selected start policy.
+    pub(crate) async fn create_app_with_policy(
         &self,
-        app: &AppModel,
-        sub: Option<AppSubModel>,
+        app: &AppActivation,
+        sub: Option<AppSubInfo>,
         events: Arc<NorthwardEventsBus>,
         shutdown: CancellationToken,
         policy: StartPolicy,
@@ -538,8 +535,8 @@ impl NGNorthwardManager {
 
     async fn create_app_locked(
         &self,
-        app: &AppModel,
-        sub: Option<AppSubModel>,
+        app: &AppActivation,
+        sub: Option<AppSubInfo>,
         events: Arc<NorthwardEventsBus>,
         shutdown: CancellationToken,
         policy: StartPolicy,
@@ -550,7 +547,9 @@ impl NGNorthwardManager {
                 app.id
             )));
         }
-        let (actor, pending_plan) = self.prepare_app_runtime(app, sub, shutdown).await?;
+        let (actor, pending_plan) = self
+            .prepare_app_runtime(app, sub, &events, shutdown)
+            .await?;
         // Publish ownership before any awaited startup. Cancellation of the API
         // request must not discard supervision or permit a replacement instance.
         self.app_actors.insert(app.id, Arc::clone(&actor));
@@ -738,12 +737,12 @@ impl NGNorthwardManager {
     pub async fn stop_and_remove_app(&self, app_id: i32) -> NGResult<()> {
         let lock = self.app_lifecycle_lock(app_id);
         let lifecycle_guard = lock.lock().await;
-        let result = self.stop_and_remove_app_locked(app_id).await;
+        let result = self.teardown_app_locked(app_id).await;
         drop(lifecycle_guard);
         result
     }
 
-    async fn stop_and_remove_app_locked(&self, app_id: i32) -> NGResult<()> {
+    async fn teardown_app_locked(&self, app_id: i32) -> NGResult<()> {
         let actor = self
             .app_actors
             .get(&app_id)
@@ -796,13 +795,18 @@ impl NGNorthwardManager {
         self.app_actors.get(&app_id).map(|e| e.value().clone())
     }
 
+    /// Observe whether the current runtime owns this application.
+    pub(crate) fn has_app(&self, app_id: i32) -> bool {
+        self.app_actors.contains_key(&app_id)
+    }
+
     /// Return the current point metadata and point kind from the runtime index.
     ///
     /// # Notes
     /// This is a low-frequency control-plane helper used by export/reporting
     /// endpoints. It clones cheap `Arc<PointMeta>` values and avoids exposing
     /// the internal runtime index shape to web handlers.
-    pub fn get_point_meta_and_type(
+    pub fn point_metadata_and_kind(
         &self,
         point_id: i32,
     ) -> Option<(Arc<PointMeta>, DataPointType)> {
@@ -819,7 +823,7 @@ impl NGNorthwardManager {
     }
 
     /// Get app statistics by ID
-    pub async fn get_app_snapshot(&self, app_id: i32) -> Option<NorthwardAppStatsSnapshot> {
+    pub fn get_app_snapshot(&self, app_id: i32) -> Option<NorthwardAppStatsSnapshot> {
         let actor = self.app_actors.get(&app_id)?;
         let actor = actor.value();
 
@@ -838,10 +842,10 @@ impl NGNorthwardManager {
     pub async fn get_all_app_snapshot(&self) -> Vec<NorthwardAppStatsSnapshot> {
         let mut stats = Vec::new();
 
-        // IMPORTANT: never hold DashMap iter guards across `.await`.
+        // Release iteration guards before reading individual actor snapshots.
         let app_ids: Vec<i32> = self.app_actors.iter().map(|e| *e.key()).collect();
         for app_id in app_ids {
-            if let Some(stat) = self.get_app_snapshot(app_id).await {
+            if let Some(stat) = self.get_app_snapshot(app_id) {
                 stats.push(stat);
             }
         }
@@ -990,33 +994,34 @@ impl NorthwardManager for NGNorthwardManager {
 
 #[cfg(test)]
 mod shutdown_tests {
-    use crate::northward::manager::NGNorthwardManager;
     use crate::{
-        northward::{bus::NorthwardEventsBus, loader::NorthwardRegistration},
+        lifecycle::StartPolicy,
+        northward::{
+            bus::NorthwardEventsBus, loader::NorthwardRegistration, manager::NGNorthwardManager,
+        },
         southward::NGSouthwardManager,
     };
     use async_trait::async_trait;
     use dashmap::DashMap;
     use ng_gateway_common::metrics::{channel::bounded, NGMetricsHub};
-    use ng_gateway_error::{NGError, NGResult};
-    use ng_gateway_models::{
-        entities::app::Model as AppModel,
+    use ng_gateway_domain::{
+        domain::{app::AppActivation, native_artifact::NorthwardProbeInfo},
         enums::common::Status,
+        error::{NGError, NGResult},
         settings::{ExtensionStoreSettings, Northward, Southward},
     };
+    use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
     use ng_gateway_runtime::allocation::Shared;
     use ng_gateway_sdk::{
-        bin_inspect::{BinaryArch, BinaryOsType},
         delivery::{DeliveryRequest, DeliveryTicket},
         error::{NorthwardError, NorthwardResult},
         northward::{
-            model::QueuePolicy, probe::NorthwardProbeInfo, NorthwardInitContext, Plugin,
-            PluginConfig, PluginFactory,
+            model::QueuePolicy, NorthwardInitContext, Plugin, PluginConfig, PluginFactory,
         },
         retry::RetryPolicy,
         supervision::state::{ConnectionState, Phase},
     };
-    use sea_orm::Database;
+    use ng_gateway_test_support::sqlite::InstalledSqlite;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -1059,9 +1064,9 @@ mod shutdown_tests {
         async fn create_plugin(
             &self,
             context: NorthwardInitContext,
-        ) -> NorthwardResult<ng_gateway_runtime::allocation::Shared<dyn Plugin>> {
+        ) -> NorthwardResult<ng_gateway_sdk::allocation::Shared<dyn Plugin>> {
             let output_storage =
-                ng_gateway_runtime::allocation::PreparedShared::try_new(&context.allocation_budget)
+                ng_gateway_sdk::allocation::PreparedShared::try_new(&context.allocation_budget)
                     .map_err(
                         |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
                             reason: format!("fixture plugin output admission refused: {error}"),
@@ -1069,7 +1074,17 @@ mod shutdown_tests {
                     )?;
 
             self.creates.fetch_add(1, Ordering::AcqRel);
-            let (state, _) = watch::channel(ConnectionState::arc_now(Phase::Connected, 1));
+            let initial = ConnectionState::arc_now(Phase::Connected, 1);
+            context
+                .observer_factory
+                .create_northward(
+                    ng_gateway_sdk::supervision::observer::NorthwardObserverLabels {
+                        app_id: context.app_id,
+                        plugin_kind: Arc::from("shutdown-fixture"),
+                    },
+                )
+                .on_state(&initial);
+            let (state, _) = watch::channel(initial);
             Ok(output_storage
                 .initialize(StopFailurePlugin {
                     state,
@@ -1123,6 +1138,7 @@ mod shutdown_tests {
                 )
                 .expect("test budget admission")
             },
+            tokio::runtime::Handle::current(),
         )?);
         let creates = Arc::new(AtomicUsize::new(0));
         let stops = Arc::new(AtomicUsize::new(0));
@@ -1133,7 +1149,7 @@ mod shutdown_tests {
                 stops: Arc::clone(&stops),
             })
             .map_err(|error| {
-                ng_gateway_error::NGError::Error(format!(
+                ng_gateway_domain::error::NGError::Error(format!(
                     "fixture factory admission refused: {error}"
                 ))
             })?
@@ -1158,41 +1174,36 @@ mod shutdown_tests {
                 },
             ),
         );
+        let directory = tempfile::tempdir()?;
+        let repository =
+            InstalledSqlite::open_at(&directory.path().join("extension.sqlite")).await?;
         let manager = NGNorthwardManager::new(
             plugins,
             Arc::clone(&metrics),
             southward,
-            Database::connect("sqlite::memory:").await?,
+            repository.app_extensions(),
             tokio::runtime::Handle::current(),
             ExtensionStoreSettings::default(),
         )?;
-        let app = AppModel {
+        let app = AppActivation {
             id: 9,
             plugin_id: 3,
             name: "shutdown-test".into(),
-            description: None,
             config: serde_json::json!({}),
             retry_policy: serde_json::to_value(RetryPolicy::default())?,
             queue_policy: serde_json::to_value(QueuePolicy::default())?,
             status: Status::Enabled,
-            created_at: None,
-            updated_at: None,
-            desired_revision: 1,
-            applied_revision: None,
-            configuration_state:
-                ng_gateway_models::domain::configuration::ConfigurationState::Pending,
-            activation_error: None,
-            configuration_updated_at: Some(chrono::Utc::now()),
+            revision: 1,
         };
         let (sender, receiver) = bounded(&metrics, "shutdown-test-events", 4)?;
         let events = Arc::new(NorthwardEventsBus::new(sender, &Northward::default())?);
         manager
-            .create_and_start_app(
+            .create_app_with_policy(
                 &app,
                 None,
                 Arc::clone(&events),
                 CancellationToken::new(),
-                1000,
+                StartPolicy::SyncWaitConnected { timeout_ms: 1000 },
             )
             .await?;
         let old = manager
@@ -1215,7 +1226,13 @@ mod shutdown_tests {
             Err(NGError::StdError(error)) if matches!(error.downcast_ref::<NorthwardError>(), Some(NorthwardError::ShutdownIncomplete { .. }))));
         assert!(matches!(
             manager
-                .create_and_start_app(&app, None, events, CancellationToken::new(), 1000)
+                .create_app_with_policy(
+                    &app,
+                    None,
+                    events,
+                    CancellationToken::new(),
+                    StartPolicy::SyncWaitConnected { timeout_ms: 1000 }
+                )
                 .await,
             Err(NGError::InvalidStateError(_))
         ));
@@ -1232,6 +1249,7 @@ mod shutdown_tests {
             .get_app(app.id)
             .is_some_and(|current| Arc::ptr_eq(&current, &old)));
         drop(receiver);
+        repository.close().await?;
         Ok(())
     }
 }

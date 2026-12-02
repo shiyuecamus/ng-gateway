@@ -1,0 +1,23 @@
+{
+  "default": [],
+  "feature_inactive_platform": [],
+  "feature_active": [
+    {
+      "rule_id": "AR001",
+      "severity": "hard",
+      "package": "fixture-model",
+      "forbidden_dependency": "fixture-runtime",
+      "witness": [
+        ["fixture-helper", "codec", ["cfg(unix)"]],
+        ["fixture-runtime", "runtime_alias", [null]]
+      ]
+    }
+  ],
+  "publication_default": [
+    ["fixture-host-tool", [["fixture-host-tool", "host_tools", false, [{"kind":"build","target":null}]]]],
+    ["fixture-runtime", [
+      ["syntax-probe", "syntax_probe", true, [{"kind":"normal","target":null}]],
+      ["fixture-runtime", "fixture_runtime", false, [{"kind":"normal","target":null}]]
+    ]]
+  ]
+}

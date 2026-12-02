@@ -26,5 +26,5 @@ ng_driver_factory!(
 );
 
 #[cfg(test)]
-#[path = "../tests/unit/loopback.rs"]
+#[path = "../tests/unit/loopback/mod.rs"]
 mod test_support;

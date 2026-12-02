@@ -20,8 +20,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::timeout_at,
 };
-use tokio_util::codec::Framed;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{codec::Framed, sync::CancellationToken};
 
 /// Perform the original CR/CC exchange and apply its exact native transport limit.
 pub(super) async fn iso_connect(

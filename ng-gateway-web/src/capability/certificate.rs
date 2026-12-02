@@ -4,8 +4,10 @@ use super::ObservationBody;
 use base64::Engine as _;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::domain::capability::{CapabilityResult, ObservationPublication};
+use ng_gateway_domain::{
+    error::{NGError, NGResult},
+    ports::capability::{CapabilityResult, ObservationPublication},
+};
 use ng_gateway_runtime::admission::ByteLease;
 use ng_gateway_sdk::{
     northward::opcua_server::{OpcuaServerCertSummary, PublicCertificate},
@@ -112,8 +114,7 @@ fn decode_der(
         return Err(invalid());
     }
     let credit = publication
-        .context()
-        .allocation_budget()
+        .host_budget()
         .reserve(capacity)
         .ok_or_else(exhausted)?;
     let mut result = Der {
@@ -151,6 +152,21 @@ struct Scope {
     exhausted: bool,
 }
 impl Scope {
+    /// Retire an admitted temporary string before returning its exact credit.
+    fn release_text<E: serde::de::Error>(&mut self, value: String) -> Result<(), E> {
+        let capacity = value.capacity();
+        drop(value);
+        let remaining = self
+            .credit
+            .bytes()
+            .checked_sub(capacity)
+            .ok_or_else(|| E::custom("certificate temporary credit invariant"))?;
+        if !self.credit.shrink_to(remaining) {
+            return Err(E::custom("certificate temporary credit invariant"));
+        }
+        Ok(())
+    }
+
     fn reserve<E: serde::de::Error>(&mut self, bytes: usize) -> Result<(), E> {
         if !self.credit.grow(bytes) {
             self.exhausted = true;
@@ -244,20 +260,6 @@ fn raw_value<'de, D: Deserializer<'de>>(
     Ok(raw)
 }
 
-/// Retire an admitted temporary string before returning its exact credit.
-fn release_text<E: serde::de::Error>(scope: &mut Scope, value: String) -> Result<(), E> {
-    let capacity = value.capacity();
-    drop(value);
-    let remaining = scope
-        .credit
-        .bytes()
-        .checked_sub(capacity)
-        .ok_or_else(|| E::custom("certificate temporary credit invariant"))?;
-    if !scope.credit.shrink_to(remaining) {
-        return Err(E::custom("certificate temporary credit invariant"));
-    }
-    Ok(())
-}
 impl Decode for String {
     fn decode<'de, D: Deserializer<'de>>(
         scope: &mut Scope,
@@ -337,7 +339,7 @@ impl Decode for DateTime<Utc> {
         let parsed = text
             .parse()
             .map_err(|_| D::Error::custom("invalid certificate timestamp"));
-        release_text::<D::Error>(scope, text)?;
+        scope.release_text::<D::Error>(text)?;
         parsed
     }
 }
@@ -445,7 +447,7 @@ impl Decode for ClientIdentity {
                     "secure" => Ok(Self::Secure),
                     _ => Err(F::Error::custom("invalid client identity mode")),
                 };
-                release_text::<F::Error>(scope, text)?;
+                scope.release_text::<F::Error>(text)?;
                 mode
             }
         }
@@ -503,7 +505,7 @@ impl Decode for ClientIdentity {
 async fn decode<T: Decode>(result: CapabilityResult) -> NGResult<Owned<T>> {
     let publication = Arc::clone(result.publication());
     publication.verify().await?;
-    let budget = publication.context().allocation_budget();
+    let budget = publication.host_budget();
     // The longest fixed certificate schema path has five active slice/raw parsers:
     // input, certificate object, summary object, name array and escaped name text.
     // Numeric conversion uses borrowed lexical values and std integer parsing only.
@@ -546,9 +548,15 @@ async fn decode<T: Decode>(result: CapabilityResult) -> NGResult<Owned<T>> {
 mod tests {
     use super::*;
     use actix_web::body::MessageBody;
-    use ng_gateway_models::domain::capability::CapabilityPublication;
+    use ng_gateway_domain::ports::capability::CapabilityPublication;
+    use ng_gateway_error::capability::CapabilityError;
+    use ng_gateway_native::budget::HostBudgetProvider;
     use ng_gateway_runtime::admission::ByteBudget;
-    use ng_gateway_sdk::capability::{Context, Error, ResponseReservation};
+    use ng_gateway_sdk::{
+        admission::{ByteBudget as SdkBudget, ByteLease as SdkLease},
+        cancellation::Authority,
+        capability::{Context, ResponseReservation},
+    };
     use serde::Serialize;
     use std::{
         future::poll_fn,
@@ -558,40 +566,45 @@ mod tests {
     use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
     struct Reservation {
-        budget: ByteBudget,
+        budget: SdkBudget,
         _count: OwnedSemaphorePermit,
     }
     impl ResponseReservation for Reservation {
         fn response_limit(&self) -> usize {
             512 * 1024
         }
-        fn allocation_budget(&self) -> &ByteBudget {
+        fn allocation_budget(&self) -> &SdkBudget {
             &self.budget
         }
-        fn reserve_response(&self, size: usize) -> Result<ByteLease, Error> {
-            self.budget.reserve(size).ok_or(Error::ResourceExhausted {
-                resource: "certificate fixture response",
-            })
+        fn reserve_response(&self, size: usize) -> Result<SdkLease, CapabilityError> {
+            self.budget
+                .reserve(size)
+                .ok_or(CapabilityError::ResourceExhausted {
+                    resource: "certificate fixture response",
+                })
         }
     }
-    struct Publication(Context);
+    struct Publication(Context, ByteBudget);
     #[async_trait::async_trait]
     impl ObservationPublication for Publication {
         /// This parsing-only fixture has no host executor and refuses native submission.
         fn spawn_blocking(
             self: Arc<Self>,
             _work: ng_gateway_runtime::admission::blocking::BlockingWork,
-        ) -> ng_gateway_error::NGResult<
+        ) -> ng_gateway_domain::error::NGResult<
             ng_gateway_runtime::admission::future::AdmittedFuture<
                 'static,
-                ng_gateway_error::NGResult<()>,
+                ng_gateway_domain::error::NGResult<()>,
             >,
         > {
-            Err(ng_gateway_error::NGError::ServiceUnavailable)
+            Err(ng_gateway_domain::error::NGError::ServiceUnavailable)
         }
 
         fn context(&self) -> &Context {
             &self.0
+        }
+        fn host_budget(&self) -> &ByteBudget {
+            &self.1
         }
         fn check(&self) -> NGResult<()> {
             self.0.check().map_err(Into::into)
@@ -601,10 +614,10 @@ mod tests {
         }
         fn revoked(
             self: Arc<Self>,
-        ) -> ng_gateway_error::NGResult<
+        ) -> ng_gateway_domain::error::NGResult<
             ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>,
         > {
-            let budget = self.context().allocation_budget().clone();
+            let budget = self.host_budget().clone();
             ng_gateway_runtime::admission::future::AdmittedFuture::new(
                 &budget,
                 move || async move {
@@ -612,7 +625,9 @@ mod tests {
                 },
             )
             .ok_or_else(|| {
-                ng_gateway_error::NGError::ResourceExhausted("publication revocation future".into())
+                ng_gateway_domain::error::NGError::ResourceExhausted(
+                    "publication revocation future".into(),
+                )
             })
         }
     }
@@ -653,12 +668,14 @@ mod tests {
                 .try_acquire_owned()
                 .map_err(|_| exhausted())?;
             let before_context = budget.used_bytes();
+            let sdk_budget = HostBudgetProvider::retained_sdk(&budget)?;
             let context = Context::new(
                 Instant::now() + Duration::from_secs(30),
-                ng_gateway_runtime::cancellation::Authority::new(budget.clone())
-                    .map_err(ng_gateway_sdk::capability::Error::from)?,
+                Authority::new(sdk_budget.clone()).map_err(|_| {
+                    NGError::ResourceExhausted("capability cancellation storage".into())
+                })?,
                 Arc::new(Reservation {
-                    budget: budget.clone(),
+                    budget: sdk_budget,
                     _count: permit,
                 }),
             )?;
@@ -667,7 +684,8 @@ mod tests {
                 .checked_sub(before_context)
                 .ok_or_else(exhausted)?;
             let reply = context.respond(value)?;
-            let result = CapabilityResult::new(reply, Arc::new(Publication(context)))?;
+            let result =
+                CapabilityResult::new(reply, Arc::new(Publication(context, budget.clone())))?;
             Ok(Self {
                 result,
                 budget,
@@ -695,7 +713,7 @@ mod tests {
         } = Fixture::new(&client())?;
         let owned = Owned::<ClientIdentity>::decode(result).await?;
         assert!(ng_gateway_runtime::admission::ByteBudget::is_same_domain(
-            owned.publication().context().allocation_budget(),
+            owned.publication().host_budget(),
             &budget
         ));
         assert!(budget.used_bytes() >= 68 + ByteBudget::control_bytes().expect("root layout"));

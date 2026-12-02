@@ -2,7 +2,7 @@
 //! Pure SQLite/native ownership regression; no route, Session or external database.
 //! Reuses existing storage runtime/models/SeaORM/Tokio dependencies only.
 
-use ng_gateway_models::web::input::{RequestInput, RequestOrigin};
+use ng_gateway_domain::web::input::{RequestInput, RequestOrigin};
 use ng_gateway_runtime::{
     admission::{native::NativeJoinScope, output::Output, task::TaskSet, ByteBudget},
     allocation::Shared,

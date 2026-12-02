@@ -1,6 +1,6 @@
 //! Full boot schema with direct read-only audit metadata fixtures; no control API runs.
-pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
+use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{
     sqlx::{
         self,
@@ -12,19 +12,23 @@ use sea_orm::{
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
 /// A private native SQLite worker preserves the real boot constraints and triggers.
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) rows: ByteBudget,
     native: NativeJoinScope,
+    _installed: InstalledSqlite,
 }
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
         let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
         let native = NativeJoinScope::new(&Handle::current(), &native_budget, 2)?;
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
+        let installed = InstalledSqlite::new().await?;
+        let options = SqliteConnectOptions::new()
+            .filename(installed.path())
             .admitted_on(&native)
             .row_data_budget(&rows)
             .max_value_bytes(8 * 1024 * 1024)
@@ -37,13 +41,17 @@ impl Fixture {
             .connect_with(options)
             .await?;
         let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
         sqlx::query("INSERT INTO control_authority(authority_id,label,state,revision,created_at,updated_at) VALUES(?,'read fixture','unverified',1,?,?)")
             .bind(Uuid::from_u128(1).to_string())
             .bind("2026-10-30T00:00:00+00:00")
             .bind("2026-10-30T00:00:00+00:00")
             .execute(db.get_sqlite_connection_pool()).await?;
-        Ok(Self { db, rows, native })
+        Ok(Self {
+            db,
+            rows,
+            native,
+            _installed: installed,
+        })
     }
 
     /// Seed inert retained metadata only. Real discovery/accounting insert triggers run.
@@ -126,7 +134,12 @@ impl Fixture {
     }
 
     pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
+        let Self {
+            _installed,
+            db,
+            rows,
+            native,
+        } = self;
         let database = db.close().await;
         let joined = native.shutdown().await;
         database?;

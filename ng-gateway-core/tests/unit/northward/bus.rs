@@ -1,6 +1,5 @@
 use super::{processor::QueueCutover, NorthwardEventEnvelope, NorthwardEventSubmission};
-use crate::northward::bus::NorthwardEventsBus;
-use crate::request_input_fixture::revocable_input;
+use crate::{northward::bus::NorthwardEventsBus, request_input_fixture::revocable_input};
 use bytes::Bytes;
 use chrono::Utc;
 use futures::poll;
@@ -8,23 +7,29 @@ use ng_gateway_common::metrics::{
     channel::{bounded, InstrumentedReceiver},
     NGMetricsHub,
 };
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         northward_queue::NorthwardEventQueueLimit, QuotaAmount, QuotaPolicyWitness,
     },
+    error::{NGError, NGResult},
     settings::{Northward, NorthwardEventQuotaLimits},
 };
+use ng_gateway_models::value::NGValue;
+use ng_gateway_native::{budget::HostBudgetProvider, ingress::NorthwardIngressProvider};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
+    allocation::Shared,
+    error::NorthwardError,
+    ffi::ingress::NativeNorthwardIngress,
     northward::{
+        event_ingress::NorthwardEventSender,
         model::{Command, WritePoint},
         types::TargetType,
         NorthwardEvent, NorthwardIngress,
     },
-    value::NGValue,
 };
 use std::{
+    num::NonZeroU64,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Weak,
@@ -95,6 +100,151 @@ async fn queuing_control_does_not_complete_its_durable_receipt() -> NGResult<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn native_queue_retains_control_time_and_requires_its_receipt(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let settings = settings(2, 4096, 1024, 16)?;
+    let (bus, mut events) = fixture(&settings, 1)?;
+    let original = ByteBudget::try_new(128 * 1024)?;
+    let (sender, mut app_queue) = tokio::sync::mpsc::channel(1);
+    let provider = NorthwardIngressProvider::new(
+        &original,
+        tokio::runtime::Handle::current(),
+        NonZeroU64::MIN,
+        sender,
+        Arc::new(move || settings.event_max_bytes()),
+    )?;
+    // SAFETY: The actual host provider remains installed while the SDK retains its table.
+    let sdk = HostBudgetProvider::retained_sdk(&original)?;
+    let ingress = unsafe { NativeNorthwardIngress::from_abi(provider.callbacks(), &sdk) }?;
+    let ingress = NorthwardEventSender::Native(Shared::try_new(&sdk, || ingress)?);
+    let event = write_event(NGValue::UInt64(u64::MAX));
+    let NorthwardEvent::WritePoint(source) = &event else {
+        return Err("fixture write event is missing".into());
+    };
+    let received = source.received_at;
+    let (event, receipt) = NorthwardIngress::awaiting_durable_control(event);
+    let mut receipt = receipt.ok_or("missing native control waiter")?;
+    let mut pending = Box::pin(ingress.send(event));
+    assert!(poll!(pending.as_mut()).is_pending());
+    let delivered = timeout(Duration::from_secs(2), app_queue.recv())
+        .await?
+        .ok_or("the original app never received its native event")?;
+    let mut submission = NorthwardEventSubmission::from(delivered);
+    bus.submit(9, Weak::new(), &mut submission).await?;
+    assert!(poll!(pending.as_mut()).is_pending());
+    assert!(matches!(
+        receipt.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let record = receive(&mut events).await?;
+    let NorthwardEvent::WritePoint(decoded) = &record.event else {
+        return Err("the actual bus delivered a different event owner".into());
+    };
+    assert!(decoded.received_at <= received);
+    assert_eq!(decoded.timeout_ms, Some(1000));
+    assert_eq!(decoded.value, NGValue::UInt64(u64::MAX));
+    assert_eq!(decoded.idempotency_key, "write-intent");
+    assert!(record.admission.transport.is_some());
+    assert!(record.control_receipt.is_some());
+    // Drop the original registration opportunity. Queue acceptance cannot mint a durable ID.
+    drop(record);
+    timeout(Duration::from_secs(2), pending).await??;
+    assert!(receipt.await.is_err());
+    provider.close();
+    assert!(matches!(
+        ingress
+            .send(write_event(NGValue::Boolean(true)).into())
+            .await,
+        Err(NorthwardError::NotConnected)
+    ));
+    assert!(app_queue.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_reservation_owns_the_real_app_slot() -> Result<(), Box<dyn std::error::Error>> {
+    let settings = settings(2, 4096, 1024, 16)?;
+    let original = ByteBudget::try_new(128 * 1024)?;
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let provider = NorthwardIngressProvider::new(
+        &original,
+        tokio::runtime::Handle::current(),
+        NonZeroU64::MIN,
+        sender.clone(),
+        Arc::new(move || settings.event_max_bytes()),
+    )?;
+    // SAFETY: The installed original queue remains retained through the native reservation.
+    let sdk = HostBudgetProvider::retained_sdk(&original)?;
+    let native = unsafe { NativeNorthwardIngress::from_abi(provider.callbacks(), &sdk) }?;
+    let native = NorthwardEventSender::Native(Shared::try_new(&sdk, || native)?);
+    sender.try_send(write_event(NGValue::Boolean(false)).into())?;
+    assert_eq!(sender.capacity(), 0);
+    let mut cancelled = Box::pin(native.reserve());
+    assert!(poll!(cancelled.as_mut()).is_pending());
+    drop(cancelled);
+    drop(
+        receiver
+            .recv()
+            .await
+            .ok_or("missing occupied original slot")?,
+    );
+    drop(timeout(Duration::from_secs(2), sender.reserve()).await??);
+    assert_eq!(sender.capacity(), 1);
+    assert!(receiver.try_recv().is_err());
+
+    let unused = timeout(Duration::from_secs(2), native.reserve()).await??;
+    assert_eq!(sender.capacity(), 0);
+    assert!(receiver.try_recv().is_err());
+    drop(unused);
+    assert_eq!(sender.capacity(), 1);
+
+    let reserved = timeout(Duration::from_secs(2), native.reserve()).await??;
+    let event = write_event(NGValue::UInt64(u64::MAX));
+    let NorthwardEvent::WritePoint(issued) = &event else {
+        return Err("fixture native write is missing".into());
+    };
+    let original_time = issued.received_at;
+    reserved.send(event)?;
+    let (event, receipt, transport) = receiver.try_recv()?.into_parts();
+    let NorthwardEvent::WritePoint(received) = event else {
+        return Err("the original app queue received the wrong event".into());
+    };
+    assert!(received.received_at <= original_time);
+    assert_eq!(received.value, NGValue::UInt64(u64::MAX));
+    assert!(receipt.is_none());
+    assert!(transport.is_some());
+    assert_eq!(sender.capacity(), 1);
+
+    let expired = timeout(Duration::from_secs(2), native.reserve()).await??;
+    let mut old = write_event(NGValue::Boolean(true));
+    let NorthwardEvent::WritePoint(request) = &mut old else {
+        return Err("fixture deadline lacks a native write".into());
+    };
+    request.timeout_ms = Some(1);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(matches!(
+        expired.send(old),
+        Err(NorthwardError::Timeout { timeout_ms: 1, .. })
+    ));
+    assert_eq!(sender.capacity(), 1);
+    assert!(receiver.try_recv().is_err());
+
+    let retired = timeout(Duration::from_secs(2), native.reserve()).await??;
+    provider.close();
+    assert!(matches!(
+        retired.send(write_event(NGValue::Boolean(true))),
+        Err(NorthwardError::NotConnected)
+    ));
+    assert_eq!(sender.capacity(), 1);
+    assert!(matches!(
+        native.reserve().await,
+        Err(NorthwardError::NotConnected)
+    ));
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
 struct Rejection {
     event: NorthwardEvent,
     reason: NGError,
@@ -108,7 +258,7 @@ async fn rejection(bus: &NorthwardEventsBus, event: NorthwardEvent) -> NGResult<
         .err()
         .ok_or_else(|| NGError::Error("event unexpectedly bypassed its resource limit".into()))?;
     Ok(Rejection {
-        event: submission.try_into()?,
+        event: submission.into_rejected()?.0,
         reason,
     })
 }
@@ -655,7 +805,7 @@ async fn refused_submission_retains_original_backing_until_the_source_retires() 
         dropped: Arc::clone(&dropped),
     });
     let slice = frame.slice(400..404);
-    let canonical: ng_gateway_sdk::value::binary::BinaryValue = slice.as_ref().into();
+    let canonical: ng_gateway_models::value::binary::BinaryValue = slice.as_ref().into();
     let original = canonical.as_ptr();
     assert!(!dropped.load(Ordering::Acquire));
     drop(slice);
@@ -669,7 +819,7 @@ async fn refused_submission_retains_original_backing_until_the_source_retires() 
         Err(NGError::ResourceExhausted(_))
     ));
     assert!(dropped.load(Ordering::Acquire));
-    let event = NorthwardEvent::try_from(submission)?;
+    let (event, _receiving) = submission.into_rejected()?;
     assert!(matches!(
         &event,
         NorthwardEvent::WritePoint(WritePoint { point_id: 17, value: NGValue::Binary(bytes), .. })
@@ -700,7 +850,7 @@ async fn cancelled_blocked_submission_retires_backing_and_recovers_admission() -
     });
     let mut submission =
         NorthwardEventSubmission::from(NorthwardIngress::from(write_event(NGValue::Binary(
-            ng_gateway_sdk::value::binary::BinaryValue::from(&frame[400..404]),
+            ng_gateway_models::value::binary::BinaryValue::from(&frame[400..404]),
         ))));
     assert!(!dropped.load(Ordering::Acquire));
     drop(frame);
@@ -716,7 +866,7 @@ async fn cancelled_blocked_submission_retires_backing_and_recovers_admission() -
     ));
     drop(blocked);
     assert!(matches!(
-        NorthwardEvent::try_from(submission),
+        submission.into_rejected(),
         Err(NGError::InvalidStateError(_))
     ));
     let processing = receive(&mut receiver).await?;
@@ -816,13 +966,13 @@ async fn invalid_encoded_size_and_json_depth_never_consume_admission() -> NGResu
 /// Command admission moves original decoded data and its local receipt through the actual bus.
 #[tokio::test]
 async fn admitted_command_moves_original_backing_and_receiving_through_queue() -> NGResult<()> {
-    let original = ng_gateway_runtime::admission::ByteBudget::try_new(16 * 1024)
+    let original = ng_gateway_sdk::admission::ByteBudget::try_new(16 * 1024)
         .map_err(|_| NGError::DataAdmission)?;
     let baseline = original.used_bytes();
-    let receiving = ng_gateway_runtime::allocation::Shared::try_new(&original, || {
-        ng_gateway_runtime::admission::DataLease::from(
-            ng_gateway_runtime::admission::ByteLease::new(original.clone()),
-        )
+    let receiving = Shared::try_new(&original, || {
+        ng_gateway_sdk::admission::DataLease::from(ng_gateway_sdk::admission::ByteLease::new(
+            original.clone(),
+        ))
     })
     .map_err(|_| NGError::DataAdmission)?;
     receiving.grow(2048).map_err(|_| NGError::DataAdmission)?;
@@ -850,7 +1000,7 @@ async fn admitted_command_moves_original_backing_and_receiving_through_queue() -
     ));
     bus.submit(9, Weak::new(), &mut submission).await?;
     assert!(matches!(
-        NorthwardEvent::try_from(submission),
+        submission.into_rejected(),
         Err(NGError::InvalidStateError(_))
     ));
     let envelope = receive(&mut receiver).await?;

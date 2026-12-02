@@ -1,8 +1,9 @@
-pub mod bin_inspect;
+pub mod admission;
+pub mod allocation;
+pub mod cancellation;
 pub mod capability;
 pub mod collection;
 pub mod control;
-pub mod control_binding;
 pub mod control_operation;
 pub mod delivery;
 pub mod engineering;
@@ -13,15 +14,12 @@ pub mod ingress;
 pub mod log;
 pub mod mqtt;
 pub mod northward;
-pub mod plugin_identity;
 pub mod retry;
 pub mod revocation;
-pub mod sample;
 pub mod southward;
 pub mod supervision;
 pub mod transform;
 pub mod ui_schema;
-pub mod value;
 
 /// Public SDK constants for loader/driver macros to reference.
 ///

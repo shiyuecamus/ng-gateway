@@ -1,15 +1,11 @@
-use ng_gateway_runtime::{
+use ng_gateway_models::control::{binding::ControlBinding, phase::ControlSendPhase};
+use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
-};
-use ng_gateway_sdk::{
-    control::{
-        ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlSendPhase,
-        ControlTarget,
-    },
-    control_binding::ControlBinding,
+    control::{ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlTarget},
     error::{DriverError, DriverResult},
 };
+
 use serde_json::Value;
 use std::{
     sync::Arc,

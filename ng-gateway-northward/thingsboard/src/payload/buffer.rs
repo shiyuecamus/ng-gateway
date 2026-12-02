@@ -1,8 +1,12 @@
 //! Protocol-bounded ThingsBoard JSON storage in the original host byte domain.
 
 use bytes::Bytes;
-use ng_gateway_runtime::{admission::ByteBudget, allocation::mutable::Mutable};
-use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
+use ng_gateway_sdk::{
+    admission::ByteBudget,
+    allocation::mutable::Mutable,
+    error::{NorthwardError, NorthwardResult},
+};
+
 use std::{
     io::{self, Write as _},
     ops::Deref,

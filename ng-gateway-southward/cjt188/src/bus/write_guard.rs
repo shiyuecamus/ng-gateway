@@ -1,6 +1,6 @@
 //! Original deadlines fence each actual write/flush poll, including ready partial writes.
 
-use ng_gateway_runtime::cancellation::Cancellation;
+use ng_gateway_sdk::cancellation::Cancellation;
 use std::{
     io,
     pin::Pin,

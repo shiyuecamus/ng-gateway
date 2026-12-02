@@ -62,7 +62,7 @@ fn envelope(data: Value) -> Value {
     json!({"code":0,"message":"ok","data":data})
 }
 fn operation(id: Uuid, state: ControlOperationState) -> Value {
-    json!({"operationId":id,"state":state})
+    json!({"operation_id":id,"state":state})
 }
 
 #[tokio::test]
@@ -146,7 +146,7 @@ async fn pending_at_observation_deadline_is_not_service_acceptance() -> anyhow::
 }
 
 #[tokio::test]
-async fn a_different_operation_identity_cannot_supply_the_result() -> anyhow::Result<()> {
+async fn reject_foreign_operation_results() -> anyhow::Result<()> {
     let id = Uuid::new_v4();
     let (base, server) = peer(vec![
         envelope(operation(id, ControlOperationState::Registered)),

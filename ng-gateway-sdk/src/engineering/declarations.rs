@@ -1,19 +1,9 @@
 //! Canonical bounded documentary declarations shared by host and native source preparation.
 
 use super::AssetDigest;
+use ng_gateway_error::engineering::DeclarationError;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, mem::size_of};
-
-/// Invalid declarations cannot become a source capability or runtime certificate.
-#[derive(Debug, thiserror::Error)]
-pub enum DeclarationError {
-    /// One documentary field or immutable-source relationship is invalid.
-    #[error("invalid IED declaration: {0}")]
-    Invalid(&'static str),
-    /// Encoding the complete bounded documentary value failed.
-    #[error("IED declaration encoding failed: {0}")]
-    Encoding(#[from] serde_json::Error),
-}
 
 /// A part-specific declaration cannot become a global device edition or runtime grant.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -222,14 +212,16 @@ impl IedContract {
             .substitution
             .capacity()
             .checked_mul(size_of::<SubstitutionDeclaration>())
-            .ok_or(invalid("substitution retention overflow"))?)?;
+            .ok_or(DeclarationError::Invalid("substitution retention overflow"))?)?;
         for declaration in &self.substitution {
             add(declaration.locator.capacity())?;
             add(declaration
                 .objects
                 .capacity()
                 .checked_mul(size_of::<ObjectScope>())
-                .ok_or(invalid("substitution scope retention overflow"))?)?;
+                .ok_or(DeclarationError::Invalid(
+                    "substitution scope retention overflow",
+                ))?)?;
             for object in &declaration.objects {
                 add(object.domain.capacity())?;
                 add(object.logical_node.capacity())?;
@@ -237,14 +229,18 @@ impl IedContract {
                     .path
                     .capacity()
                     .checked_mul(size_of::<ObjectComponent>())
-                    .ok_or(invalid("substitution path retention overflow"))?)?;
+                    .ok_or(DeclarationError::Invalid(
+                        "substitution path retention overflow",
+                    ))?)?;
                 for component in &object.path {
                     add(component.name.capacity())?;
                     add(component
                         .indices
                         .capacity()
                         .checked_mul(size_of::<u32>())
-                        .ok_or(invalid("substitution index retention overflow"))?)?;
+                        .ok_or(DeclarationError::Invalid(
+                            "substitution index retention overflow",
+                        ))?)?;
                 }
             }
         }
@@ -259,7 +255,7 @@ impl IedContract {
             || self.parts.len() > 6
             || self.substitution.len() > 32
         {
-            return Err(invalid(
+            return Err(DeclarationError::Invalid(
                 "IED contract exceeds its domain/document/part count bounds",
             ));
         }
@@ -278,19 +274,23 @@ impl IedContract {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
                 || !domains.insert(domain)
             {
-                return Err(invalid("IED contract requires unique exact native domains"));
+                return Err(DeclarationError::Invalid(
+                    "IED contract requires unique exact native domains",
+                ));
             }
         }
         let mut sources = BTreeSet::new();
         for document in &self.documents {
             if !sources.insert(document.digest) {
-                return Err(invalid("IED contract document digest is duplicated"));
+                return Err(DeclarationError::Invalid(
+                    "IED contract document digest is duplicated",
+                ));
             }
             if document.roles.is_empty()
                 || document.roles.len() > 6
                 || document.roles.iter().collect::<BTreeSet<_>>().len() != document.roles.len()
             {
-                return Err(invalid(
+                return Err(DeclarationError::Invalid(
                     "IED document requires unique explicit documentary roles",
                 ));
             }
@@ -308,7 +308,7 @@ impl IedContract {
                 || declaration.sources.is_empty()
                 || declaration.sources.len() > 32
             {
-                return Err(invalid(
+                return Err(DeclarationError::Invalid(
                     "IED part declaration is duplicated, unbounded or unsupported by sources",
                 ));
             }
@@ -316,7 +316,7 @@ impl IedContract {
             let mut used = BTreeSet::new();
             for source in &declaration.sources {
                 if !sources.contains(source) || !used.insert(source) {
-                    return Err(invalid(
+                    return Err(DeclarationError::Invalid(
                         "IED part source must name a unique attached immutable document",
                     ));
                 }
@@ -333,19 +333,19 @@ impl IedContract {
                         && document.roles.contains(&DocumentRole::Pics)
                 })
             {
-                return Err(invalid("substitution assertion requires an exact attached PICS original and nonempty scopes"));
+                return Err(DeclarationError::Invalid("substitution assertion requires an exact attached PICS original and nonempty scopes"));
             }
             for object in &declaration.objects {
-                scope_count = scope_count
-                    .checked_add(1)
-                    .ok_or(invalid("substitution scope count overflow"))?;
+                scope_count = scope_count.checked_add(1).ok_or(DeclarationError::Invalid(
+                    "substitution scope count overflow",
+                ))?;
                 if scope_count > 256
                     || !domains.contains(&object.domain)
                     || object.path.is_empty()
                     || object.path.len() > 64
                     || !selected.insert(object)
                 {
-                    return Err(invalid(
+                    return Err(DeclarationError::Invalid(
                         "substitution object scopes are duplicated, unbounded or foreign",
                     ));
                 }
@@ -353,14 +353,18 @@ impl IedContract {
                 for component in &object.path {
                     identifier(&component.name)?;
                     if component.indices.len() > 64 {
-                        return Err(invalid("substitution component exceeds its index count"));
+                        return Err(DeclarationError::Invalid(
+                            "substitution component exceeds its index count",
+                        ));
                     }
                 }
             }
         }
         // This bound also applies to durable projections, independent of historical mappings.
         if serde_json::to_vec(self)?.len() > MAX_CONTRACT_BYTES {
-            return Err(invalid("IED contract exceeds its encoded byte bound"));
+            return Err(DeclarationError::Invalid(
+                "IED contract exceeds its encoded byte bound",
+            ));
         }
         Ok(())
     }
@@ -372,7 +376,7 @@ pub const MAX_CONTRACT_BYTES: usize = 128 * 1024;
 /// One bounded declaration text; controls are never accepted into labels or locators.
 fn text(value: &str, maximum: usize) -> Result<(), DeclarationError> {
     if value.is_empty() || value.len() > maximum || value.chars().any(char::is_control) {
-        return Err(invalid(
+        return Err(DeclarationError::Invalid(
             "IED declaration text is empty, too long or contains controls",
         ));
     }
@@ -387,16 +391,11 @@ fn identifier(value: &str) -> Result<(), DeclarationError> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     {
-        return Err(invalid(
+        return Err(DeclarationError::Invalid(
             "documentary object identifier is empty, unbounded or contains separators",
         ));
     }
     Ok(())
-}
-
-/// Invalid declarations cannot be treated as supported capabilities.
-fn invalid(reason: &'static str) -> DeclarationError {
-    DeclarationError::Invalid(reason)
 }
 
 #[cfg(test)]

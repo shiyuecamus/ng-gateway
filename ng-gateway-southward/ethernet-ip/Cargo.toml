@@ -9,7 +9,7 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ng-gateway-runtime = { workspace = true }
+ng-gateway-models.workspace = true
 rust-ethernet-ip = { version = "=1.2.1" }
 rust-ethernet-ip-protocol = { version = "=1.2.1" }
 rust-ethernet-ip-tag-path = { version = "=1.2.1" }
@@ -28,7 +28,7 @@ futures = { version = "0.3.34" }
 tracing-subscriber = { version = "0.3.23" }
 
 # Internal crates
-ng-gateway-sdk = "=0.0.0-boot"
+ng-gateway-sdk = "=0.2.0"
 
 [dev-dependencies]
 uuid = { workspace = true }

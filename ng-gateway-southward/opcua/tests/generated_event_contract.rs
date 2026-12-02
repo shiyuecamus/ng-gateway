@@ -1,8 +1,8 @@
-#[path = "fixtures/generated_qualified_event/mod.rs"]
-mod qualified_events;
+#[path = "fixtures/generated_qualified_event/generated.rs"]
+mod generated_event;
 #[cfg(test)]
 mod tests {
-    use super::qualified_events::DemoEvent;
+    use super::generated_event::DemoEvent;
     use ng_gateway_runtime::admission::ByteBudget;
     use opcua_nodes::{events::event::Event, DefaultTypeTree};
     use opcua_types::{

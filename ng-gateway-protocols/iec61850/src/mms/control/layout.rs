@@ -36,7 +36,9 @@ impl TryFrom<u8> for Model {
             2 => Ok(Self::SelectNormal),
             3 => Ok(Self::DirectEnhanced),
             4 => Ok(Self::SelectEnhanced),
-            _ => Err(invalid("ctlModel is not an immediate control model")),
+            _ => Err(ProtocolError::InvalidMms(
+                "ctlModel is not an immediate control model",
+            )),
         }
     }
 }
@@ -121,7 +123,9 @@ impl ControlObject {
                 Some("SBO" | "SBOw" | "Oper" | "Cancel")
             )
         {
-            return Err(invalid("invalid IEC control MMS object reference"));
+            return Err(ProtocolError::InvalidMms(
+                "invalid IEC control MMS object reference",
+            ));
         }
         Ok(Self {
             domain: domain.to_owned(),
@@ -146,7 +150,9 @@ impl ControlObject {
             .checked_add(service.len() + 1)
             .is_none_or(|length| length > 255)
         {
-            return Err(invalid("control MMS service item exceeds 255 octets"));
+            return Err(ProtocolError::InvalidMms(
+                "control MMS service item exceeds 255 octets",
+            ));
         }
         Ok(ObjectName::Domain {
             domain: Cow::Borrowed(&self.domain),
@@ -197,10 +203,6 @@ pub enum CheckedPhase {
     Operate,
 }
 
-fn invalid(reason: &'static str) -> ProtocolError {
-    ProtocolError::InvalidMms(reason)
-}
-
 fn identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
@@ -217,7 +219,7 @@ fn structure<'spec, 'wire>(
         components,
     } = specification
     else {
-        return Err(invalid(
+        return Err(ProtocolError::InvalidMms(
             "control service requires an unpacked MMS structure",
         ));
     };
@@ -228,9 +230,13 @@ fn named<'spec, 'wire>(
     component: Option<&'spec TypeComponent<'wire>>,
     name: &'static str,
 ) -> Result<&'spec TypeSpecification<'wire>, ProtocolError> {
-    let component = component.ok_or(invalid("control service field is missing"))?;
+    let component = component.ok_or(ProtocolError::InvalidMms(
+        "control service field is missing",
+    ))?;
     if component.name.as_deref() != Some(name) {
-        return Err(invalid("control service field order or name differs"));
+        return Err(ProtocolError::InvalidMms(
+            "control service field order or name differs",
+        ));
     }
     Ok(&component.specification)
 }
@@ -239,7 +245,7 @@ fn timestamp(specification: &TypeSpecification<'_>) -> Result<TimestampKind, Pro
     match specification {
         TypeSpecification::UtcTime => Ok(TimestampKind::Utc),
         TypeSpecification::BinaryTime(true) => Ok(TimestampKind::Binary),
-        _ => Err(invalid(
+        _ => Err(ProtocolError::InvalidMms(
             "control timestamp is not UTC or six-octet BinaryTime",
         )),
     }
@@ -253,13 +259,15 @@ fn origin(specification: &TypeSpecification<'_>) -> Result<i32, ProtocolError> {
             TypeSpecification::Integer(8)
         )
     {
-        return Err(invalid("control origin structure or field types differ"));
+        return Err(ProtocolError::InvalidMms(
+            "control origin structure or field types differ",
+        ));
     }
     match named(components.get(1), "orIdent")? {
         TypeSpecification::OctetString(size) if (1..=64).contains(&size.unsigned_abs()) => {
             Ok(*size)
         }
-        _ => Err(invalid(
+        _ => Err(ProtocolError::InvalidMms(
             "control origin identifier is not a bounded OctetString",
         )),
     }
@@ -272,24 +280,30 @@ fn service<'s, 'wire>(
     let components = structure(specification)?;
     let allowed = if has_check { 5..=7 } else { 4..=6 };
     if !allowed.contains(&components.len()) {
-        return Err(invalid(
+        return Err(ProtocolError::InvalidMms(
             "control service structure has an invalid field count",
         ));
     }
     let mut fields = components.iter();
     let value = fields
         .next()
-        .ok_or(invalid("control value field is missing"))?;
+        .ok_or(ProtocolError::InvalidMms("control value field is missing"))?;
     let value_name = value
         .name
         .as_deref()
         .filter(|name| matches!(*name, "ctlVal" | "setMag"))
-        .ok_or(invalid("control value is not ctlVal or setMag"))?;
-    let next = fields.next().ok_or(invalid("control origin is missing"))?;
+        .ok_or(ProtocolError::InvalidMms(
+            "control value is not ctlVal or setMag",
+        ))?;
+    let next = fields
+        .next()
+        .ok_or(ProtocolError::InvalidMms("control origin is missing"))?;
     let (operate_time, origin_field) = if next.name.as_deref() == Some("operTm") {
         (
             Some(timestamp(&next.specification)?),
-            fields.next().ok_or(invalid("control origin is missing"))?,
+            fields
+                .next()
+                .ok_or(ProtocolError::InvalidMms("control origin is missing"))?,
         )
     } else {
         (None, next)
@@ -297,31 +311,35 @@ fn service<'s, 'wire>(
     let origin_identifier_size = origin(named(Some(origin_field), "origin")?)?;
     let next = fields
         .next()
-        .ok_or(invalid("control timestamp is missing"))?;
+        .ok_or(ProtocolError::InvalidMms("control timestamp is missing"))?;
     let (control_number, time_field) = if next.name.as_deref() == Some("ctlNum") {
         if !matches!(next.specification, TypeSpecification::Unsigned(8)) {
-            return Err(invalid("control ctlNum is not UINT8"));
+            return Err(ProtocolError::InvalidMms("control ctlNum is not UINT8"));
         }
         (
             true,
             fields
                 .next()
-                .ok_or(invalid("control timestamp is missing"))?,
+                .ok_or(ProtocolError::InvalidMms("control timestamp is missing"))?,
         )
     } else {
         (false, next)
     };
     let time = timestamp(named(Some(time_field), "T")?)?;
     if !matches!(named(fields.next(), "Test")?, TypeSpecification::Boolean) {
-        return Err(invalid("control Test is not Boolean"));
+        return Err(ProtocolError::InvalidMms("control Test is not Boolean"));
     }
     if has_check
         && !matches!(named(fields.next(), "Check")?, TypeSpecification::BitString(size) if size.unsigned_abs() == 2)
     {
-        return Err(invalid("control Check is not a two-bit BitString"));
+        return Err(ProtocolError::InvalidMms(
+            "control Check is not a two-bit BitString",
+        ));
     }
     if fields.next().is_some() {
-        return Err(invalid("control service has unsupported trailing fields"));
+        return Err(ProtocolError::InvalidMms(
+            "control service has unsupported trailing fields",
+        ));
     }
     Ok((
         ServiceLayout {
@@ -370,7 +388,9 @@ impl Layout {
     ) -> Result<(Self, &'s TypeSpecification<'wire>), ProtocolError> {
         let components = structure(specification)?;
         if components.is_empty() || components.len() > 4 {
-            return Err(invalid("control object has an invalid service count"));
+            return Err(ProtocolError::InvalidMms(
+                "control object has an invalid service count",
+            ));
         }
         let mut select = None;
         let mut select_with_value = None;
@@ -381,7 +401,9 @@ impl Layout {
                 Some("SBO") if select.is_none() => {
                     if !matches!(component.specification, TypeSpecification::VisibleString(size) if (1..=1024).contains(&size.unsigned_abs()))
                     {
-                        return Err(invalid("SBO is not a bounded VisibleString"));
+                        return Err(ProtocolError::InvalidMms(
+                            "SBO is not a bounded VisibleString",
+                        ));
                     }
                     select = Some(());
                 }
@@ -395,20 +417,22 @@ impl Layout {
                     cancel = Some(service(&component.specification, false)?);
                 }
                 _ => {
-                    return Err(invalid(
+                    return Err(ProtocolError::InvalidMms(
                         "control object has an unknown or duplicate service",
                     ))
                 }
             }
         }
         let (operate_layout, value_specification, value_name) =
-            operate.ok_or(invalid("control object lacks Oper"))?;
+            operate.ok_or(ProtocolError::InvalidMms("control object lacks Oper"))?;
         let expects_select = matches!(model, Model::SelectNormal | Model::SelectEnhanced);
         if select.is_some() != matches!(model, Model::SelectNormal)
             || select_with_value.is_some() != matches!(model, Model::SelectEnhanced)
             || (expects_select && cancel.is_none())
         {
-            return Err(invalid("control service set differs from ctlModel"));
+            return Err(ProtocolError::InvalidMms(
+                "control service set differs from ctlModel",
+            ));
         }
         for (layout, value, name) in [select_with_value, cancel].into_iter().flatten() {
             if layout.operate_time != operate_layout.operate_time
@@ -418,7 +442,9 @@ impl Layout {
                 || value != value_specification
                 || name != value_name
             {
-                return Err(invalid("control service structures disagree"));
+                return Err(ProtocolError::InvalidMms(
+                    "control service structures disagree",
+                ));
             }
         }
         Ok((
@@ -436,7 +462,9 @@ impl Layout {
     /// Construct Select as an MMS Read of SBO for a normal-security SBO model.
     pub fn select(&self) -> Result<Request<'_>, ProtocolError> {
         if self.model != Model::SelectNormal {
-            return Err(invalid("ctlModel does not permit SBO Select"));
+            return Err(ProtocolError::InvalidMms(
+                "ctlModel does not permit SBO Select",
+            ));
         }
         Ok(Request::Read {
             specification_with_result: false,
@@ -459,8 +487,9 @@ impl Layout {
         let (service, layout) = match phase {
             CheckedPhase::SelectWithValue => (
                 "SBOw",
-                self.select_with_value
-                    .ok_or(invalid("ctlModel does not permit SelectWithValue"))?,
+                self.select_with_value.ok_or(ProtocolError::InvalidMms(
+                    "ctlModel does not permit SelectWithValue",
+                ))?,
             ),
             CheckedPhase::Operate => ("Oper", self.operate),
         };
@@ -471,9 +500,9 @@ impl Layout {
 
     /// Construct Cancel only when the online control object actually declares it.
     pub fn cancel<'a>(&'a self, fields: ControlFields<'a>) -> Result<Request<'a>, ProtocolError> {
-        let layout = self
-            .cancel
-            .ok_or(invalid("control object does not declare Cancel"))?;
+        let layout = self.cancel.ok_or(ProtocolError::InvalidMms(
+            "control object does not declare Cancel",
+        ))?;
         write(&self.object, "Cancel", common_fields(layout, fields)?)
     }
 }
@@ -485,10 +514,12 @@ fn common_fields<'a>(
     if fields.origin.category > 8
         || !layout.accepts_origin_identifier(fields.origin.identifier.len())
     {
-        return Err(invalid("control origin is outside IEC bounds"));
+        return Err(ProtocolError::InvalidMms(
+            "control origin is outside IEC bounds",
+        ));
     }
     if layout.control_number != fields.control_number.is_some() {
-        return Err(invalid(
+        return Err(ProtocolError::InvalidMms(
             "control number presence differs from online structure",
         ));
     }
@@ -497,7 +528,11 @@ fn common_fields<'a>(
         (TimestampKind::Binary, ControlTimestamp::Binary(bytes)) => {
             Data::BinaryTime(BinaryTime::TimeAndDate(bytes))
         }
-        _ => return Err(invalid("control T format differs from online structure")),
+        _ => {
+            return Err(ProtocolError::InvalidMms(
+                "control T format differs from online structure",
+            ))
+        }
     };
     let mut result = Vec::with_capacity(5 + usize::from(layout.operate_time.is_some()));
     result.push(fields.value);

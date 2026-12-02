@@ -3,7 +3,7 @@
 
 use super::{
     fixture::{Fixture, TestResult},
-    ControlCapacity, ControlOperationRepository,
+    ControlCapacity, SqliteControlHistoryReader,
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
@@ -88,15 +88,9 @@ async fn history_identity_arguments_survive_waiter_abort_until_actual_native_res
             max_footprints: 16,
             max_binding_bytes: 4096,
         };
-        ControlOperationRepository::find_history_identity(
-            &database,
-            &principal,
-            &scope,
-            &identity_key,
-            &limits,
-            &submitted,
-        )
-        .await
+        SqliteControlHistoryReader::new(database)
+            .retained_identity(&principal, &scope, &identity_key, &limits, &submitted)
+            .await
     });
     // The HTTP/caller token cannot accidentally keep the argument receipt alive.
     // On task cancellation, its submitted token and source principal also retire.

@@ -1,24 +1,36 @@
 //! Real supervisor and dual-stack endpoints expose accidental mixed-controller pools.
 use super::*;
-use ng_gateway_runtime::{
+use crate::{
+    test_support::wire,
+    types::{
+        EthernetIpAction, EthernetIpDevice, EthernetIpParameter, EthernetIpPoint, TagAddressKind,
+    },
+};
+use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
-};
-use ng_gateway_sdk::collection::plan::CollectionPlan;
-use ng_gateway_sdk::{
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
+    control::{
+        ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlTarget,
+    },
+    ingress::IngressGeneration,
     retry::RetryPolicy,
     southward::{
         model::ConnectionPolicy,
         supervised::SupervisedDriver,
         transport::noop::NoopSouthwardTransportMeter,
-        types::{CollectionType, ReportType, Status},
-        Driver,
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
+        Driver, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::{
         r#loop::{SupervisorLoop, SupervisorParams},
         state::Phase,
     },
+    transform::Transform,
 };
+
+use ng_gateway_test_support::control_context;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
@@ -154,8 +166,6 @@ async fn one_pool_cannot_fall_back_to_another_endpoint_after_its_first_session(
     Ok(())
 }
 
-use crate::test_support::wire;
-
 /// Test host source changes generation at actual supervisor attempt boundaries.
 #[derive(Debug, Default)]
 struct EpochSource {
@@ -220,7 +230,7 @@ impl ng_gateway_sdk::ingress::SampleIngress for EpochSource {
             None => self.accept(generation, data).map(|receipt| {
                 ng_gateway_sdk::ingress::TimedIngressReceipt {
                     receipt,
-                    admitted_at: std::time::Instant::now(),
+                    admitted_no_later_than: std::time::Instant::now(),
                 }
             }),
         }
@@ -248,27 +258,9 @@ impl ng_gateway_sdk::supervision::observer::Observer for EpochSource {
     }
 }
 
-use ng_gateway_test_support::control_context;
-
 #[tokio::test]
 async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_and_closes(
 ) -> anyhow::Result<()> {
-    use crate::types::{
-        EthernetIpAction, EthernetIpDevice, EthernetIpParameter, EthernetIpPoint, TagAddressKind,
-    };
-    use ng_gateway_sdk::{
-        collection::{CollectionContext, CollectionIdentity},
-        control::{
-            ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlTarget,
-        },
-        ingress::IngressGeneration,
-        southward::{
-            types::{AccessMode, DataPointType, DataType},
-            RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
-        },
-        transform::Transform,
-        value::NGValue,
-    };
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let channel = Arc::new(EthernetIpChannel {

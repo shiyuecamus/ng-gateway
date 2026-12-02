@@ -5,10 +5,13 @@
 //! owned graph backing; it does not infer arbitrary backend message size from S.
 
 use super::JsonLimits;
-use crate::control_operation::{canonical_json, invalid, nonnegative, ControlError};
-use crate::native_text::{self, TextError};
+use crate::{
+    control_operation::{canonical_json, invalid, nonnegative, ControlError},
+    native_text::{self, TextError},
+    persistence::integer_enum::{OsArch, OsType},
+};
 use futures_util::StreamExt;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::driver::DriverArtifactIdentity,
     json_bound::{map_bound, prefix_graph_bound, value_bound_from_slice, ValueBound},
 };
@@ -29,6 +32,35 @@ use std::{alloc::Layout, any::type_name, fmt, io, mem::size_of};
 const SIZE_SQL: &str = "SELECT length(CAST(COALESCE(c.driver_config,'null') AS BLOB))+length(CAST(COALESCE(d.driver_config,'null') AS BLOB))+length(CAST(COALESCE(a.checksum,'')||COALESCE(a.driver_type,'')||COALESCE(a.version,'')||COALESCE(a.boot_contract,'')||COALESCE(a.sdk_version,'') AS BLOB)) AS config_bytes FROM device d JOIN channel c ON c.id=d.channel_id LEFT JOIN driver a ON a.id=c.driver_id WHERE d.id=? AND c.id=? LIMIT 1";
 const CONFIG_SQL: &str = "SELECT c.driver_id,c.driver_config AS channel_config,d.driver_config AS device_config FROM device d JOIN channel c ON c.id=d.channel_id WHERE d.id=? AND c.id=? LIMIT 1";
 const ARTIFACT_SQL: &str = "SELECT checksum,driver_type,version,boot_contract,sdk_version,os_type,os_arch,size FROM driver WHERE id=? LIMIT 1";
+
+/// SQLite projection preserving SeaORM's field order and nullable error precedence.
+#[derive(FromQueryResult)]
+struct DriverArtifactRow {
+    checksum: String,
+    driver_type: String,
+    version: String,
+    boot_contract: String,
+    sdk_version: String,
+    os_type: OsType,
+    os_arch: OsArch,
+    size: i64,
+}
+
+impl From<DriverArtifactRow> for DriverArtifactIdentity {
+    fn from(row: DriverArtifactRow) -> Self {
+        Self {
+            checksum: row.checksum,
+            driver_type: row.driver_type,
+            version: row.version,
+            boot_contract: row.boot_contract,
+            sdk_version: row.sdk_version,
+            os_type: row.os_type.into(),
+            os_arch: row.os_arch.into(),
+            size: row.size,
+        }
+    }
+}
+
 const COMPLETION: &str = "fingerprint query did not produce exactly one native completion";
 const ENVELOPE_KEYS: [&str; 4] = ["driverId", "artifact", "channel", "device"];
 const ARTIFACT_KEYS: [&str; 8] = [
@@ -290,9 +322,9 @@ fn database(error: sqlx::Error) -> DbErr {
 }
 fn text_error(error: TextError) -> ControlError {
     match error {
-        TextError::Storage(ng_gateway_error::storage::StorageError::DBError(error)) => error.into(),
+        TextError::Database(error) => error.into(),
         // native_text::text only constructs DBError or the explicit capacity variant.
-        TextError::Storage(_) | TextError::Capacity => ControlError::ReceivingCapacity,
+        TextError::Capacity => ControlError::ReceivingCapacity,
     }
 }
 fn required_text<'a>(row: &'a QueryResult, column: &str) -> Result<&'a str, ControlError> {
@@ -471,7 +503,8 @@ pub(super) async fn configuration_fingerprint(
         // The unchanged same-transaction size query includes all five identity
         // Strings. Native String decoding copies their exact UTF-8 byte length.
         grow(&mut work, size)?;
-        let artifact = DriverArtifactIdentity::from_query_result(&registered, "")?;
+        let artifact =
+            DriverArtifactIdentity::from(DriverArtifactRow::from_query_result(&registered, "")?);
         artifact
             .validate()
             .map_err(|error| invalid(&error.to_string()))?;

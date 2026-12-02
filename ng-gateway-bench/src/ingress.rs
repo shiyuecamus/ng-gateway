@@ -2,7 +2,7 @@
 
 use ng_gateway_sdk::{
     ingress::{
-        IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
+        IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
     northward::NorthwardData,
@@ -43,22 +43,12 @@ impl SampleIngress for ReadBenchmarkIngress {
     }
     fn accept_with_work(
         &self,
-        generation: ng_gateway_sdk::ingress::IngressGeneration,
-        data: &[ng_gateway_sdk::northward::NorthwardData],
-        deadline: Option<std::time::Instant>,
-        _work: &mut ng_gateway_sdk::ingress::IngressWork,
-    ) -> Result<ng_gateway_sdk::ingress::TimedIngressReceipt, ng_gateway_sdk::ingress::IngressError>
-    {
-        // This observation double has no authoritative Core preparation workspace.
-        match deadline {
-            Some(deadline) => self.accept_before(generation, data, deadline),
-            None => self.accept(generation, data).map(|receipt| {
-                ng_gateway_sdk::ingress::TimedIngressReceipt {
-                    receipt,
-                    admitted_at: std::time::Instant::now(),
-                }
-            }),
-        }
+        _: IngressGeneration,
+        _: &[NorthwardData],
+        _: Option<std::time::Instant>,
+        _: &mut IngressWork,
+    ) -> Result<TimedIngressReceipt, IngressError> {
+        Err(IngressError::Unavailable)
     }
 
     fn accept_patches(

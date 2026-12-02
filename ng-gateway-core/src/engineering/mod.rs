@@ -22,5 +22,5 @@ mod value_type;
 mod view;
 
 #[cfg(test)]
-#[path = "../../tests/unit/engineering/mod.rs"]
+#[path = "../../tests/unit/engineering.rs"]
 mod tests;

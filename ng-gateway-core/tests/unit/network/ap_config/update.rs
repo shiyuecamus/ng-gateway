@@ -1,7 +1,7 @@
 //! Complete native-source transformations exercise candidate admission before file effects.
 
 use super::*;
-use ng_gateway_models::domain::network::{
+use ng_gateway_domain::domain::network::{
     PlatformSupport, StaApCapability, WifiBand, WirelessInterfaceCapability,
 };
 use ng_gateway_runtime::admission::ByteBudget;
@@ -17,7 +17,7 @@ fn required_native_source_failure_is_preserved_before_any_output_or_transaction(
     let path = directory.path().to_str().ok_or("UTF8 path")?;
     fs::write(directory.path().join(AP_ENV_FILE), [0xff, 0xfe])?;
     fs::write(directory.path().join(HOSTAPD_CONF_FILE), "channel=6\n")?;
-    let Err(ng_gateway_error::NGError::ApFile(error)) =
+    let Err(ng_gateway_domain::error::NGError::ApFile(error)) =
         plan(&context, path, &caps(ApMode::Concurrent), &channels())
     else {
         return Err("required source fault was hidden".into());
@@ -27,7 +27,7 @@ fn required_native_source_failure_is_preserved_before_any_output_or_transaction(
     assert_eq!(fs::read(directory.path().join(AP_ENV_FILE))?, [0xff, 0xfe]);
     assert!(!directory.path().join(".ap-config.intent").exists());
     fs::remove_file(directory.path().join(AP_ENV_FILE))?;
-    let Err(ng_gateway_error::NGError::ApFile(error)) = restore_plan(&context, path) else {
+    let Err(ng_gateway_domain::error::NGError::ApFile(error)) = restore_plan(&context, path) else {
         return Err("missing required source was hidden".into());
     };
     assert_eq!(error.file, 0);

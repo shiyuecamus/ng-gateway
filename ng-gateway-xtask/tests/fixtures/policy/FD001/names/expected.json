@@ -1,0 +1,6 @@
+[
+  ["free_function", "read_five_named_test_words", 5, "5"],
+  ["implementation_method", "read_one_segment_for_a_case", 6, "6"],
+  ["trait_method", "read_http_payload_in_order", 5, "-> usize;"],
+  ["foreign_function", "register_current_device_state_at_startup", 6, "();"]
+]

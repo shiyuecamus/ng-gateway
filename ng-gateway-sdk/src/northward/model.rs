@@ -1,15 +1,17 @@
 use super::types::{AlarmSeverity, DropPolicy, TargetType};
 use crate::{
-    sample::PointSample,
-    southward::types::{AccessMode, DataPointType, DataType},
-    transform::Transform,
-    value::NGValue,
-};
-use bytes::Bytes;
-use chrono::{DateTime, Utc};
-use ng_gateway_runtime::{
     admission::{ByteBudget, DataLease},
     allocation::Shared,
+    southward::types::{AccessMode, DataPointType},
+    transform::Transform,
+};
+
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use ng_gateway_error::control::WritePointErrorKind;
+use ng_gateway_models::{
+    sample::PointSample,
+    value::{data_type::DataType, NGValue},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
@@ -81,7 +83,6 @@ impl Command {
         self
     }
 
-    #[inline]
     /// Check if command has expired
     pub fn is_expired(&self) -> bool {
         self.timeout_ms.is_some_and(|timeout| {
@@ -177,7 +178,7 @@ impl<'de> Deserialize<'de> for WritePoint {
                     "binary write value must be its default hexadecimal JSON encoding",
                 )
             })?;
-            NGValue::Binary(crate::value::binary::BinaryValue::from(
+            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(
                 hex::decode(encoded).map_err(serde::de::Error::custom)?,
             ))
         } else {
@@ -303,6 +304,10 @@ impl WritePointResponse {
         self.receiving.as_ref()
     }
 
+    pub(crate) fn admit_receiving(&mut self, receiving: Shared<DataLease>) {
+        self.receiving = Some(receiving);
+    }
+
     /// Admit only responses carrying this actual host domain, never an equal numeric quota.
     pub fn is_admitted_by(&self, original: &ByteBudget) -> bool {
         self.receiving.as_ref().is_some_and(|owner| {
@@ -322,36 +327,12 @@ impl WritePointError {
     ///
     /// This helper is designed for hot-path code where we want to construct errors
     /// without introducing additional allocation patterns beyond the final `String`.
-    #[inline]
     pub fn new(kind: WritePointErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub enum WritePointErrorKind {
-    /// The original write target does not exist.
-    NotFound,
-    /// The target does not support writing its value.
-    NotWritable,
-    /// The calling principal has no authority to write this target.
-    AccessDenied,
-    TypeMismatch,
-    OutOfRange,
-    /// The target's current configuration cannot admit control.
-    InvalidState,
-    NotConnected,
-    // ===== Queueing/serialization =====
-    QueueTimeout,
-    /// Rejected before execution because an admission budget is exhausted.
-    ResourceExhausted,
-    /// Rejected because the payload is invalid or exceeds a single-request limit.
-    InvalidRequest,
-    // ===== Driver execution =====
-    DriverError,
 }
 
 /// Device connected data message
@@ -741,7 +722,7 @@ pub struct QueuePolicy {
     #[serde(default = "QueuePolicy::default_reply_max_bytes")]
     pub reply_max_bytes: u64,
     /// Reply attempts added to, rather than taken from, the ordinary delivery window.
-    #[serde(default = "QueuePolicy::default_reply_max_in_flight")]
+    #[serde(default = "QueuePolicy::default_reply_concurrency")]
     pub reply_max_in_flight: u32,
 }
 
@@ -808,7 +789,7 @@ fn explicit_reply_bytes<'de, D: serde::Deserializer<'de>>(
 impl From<queue_policy_wire::QueuePolicy> for QueuePolicy {
     fn from(fields: queue_policy_wire::QueuePolicy) -> Self {
         let reply_max_in_flight = fields.reply_max_in_flight.unwrap_or_else(|| {
-            Self::default_reply_max_in_flight().min(fields.delivery_max_in_flight)
+            Self::default_reply_concurrency().min(fields.delivery_max_in_flight)
         });
         Self {
             capacity: fields.capacity,
@@ -849,7 +830,7 @@ impl Default for QueuePolicy {
             delivery_retry_ms: 1000,
             reply_capacity: Self::default_reply_capacity(),
             reply_max_bytes: Self::default_reply_max_bytes(),
-            reply_max_in_flight: Self::default_reply_max_in_flight(),
+            reply_max_in_flight: Self::default_reply_concurrency(),
         }
     }
 }
@@ -905,7 +886,7 @@ impl QueuePolicy {
         32 * 1024 * 1024
     }
     /// Match the plugin's ordinary default reply concurrency while preserving data throughput.
-    fn default_reply_max_in_flight() -> u32 {
+    fn default_reply_concurrency() -> u32 {
         16
     }
 
@@ -956,28 +937,116 @@ mod arc_str_serde {
         let s = String::deserialize(deserializer)?;
         Ok(Arc::<str>::from(s))
     }
+}
 
-    pub mod option {
-        use super::*;
-        use serde::Deserialize;
+/// A point label retained in the image that originally owns its storage.
+#[derive(Clone)]
+pub enum MetadataText {
+    /// An existing local metadata label.
+    Local(Arc<str>),
+    /// Text received into admitted native backing.
+    Admitted(Shared<str>),
+}
 
-        pub fn serialize<S>(v: &Option<Arc<str>>, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            match v {
-                Some(s) => serializer.serialize_some(s.as_ref()),
-                None => serializer.serialize_none(),
-            }
+impl std::ops::Deref for MetadataText {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Local(text) => text,
+            Self::Admitted(text) => text,
         }
+    }
+}
 
-        pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Arc<str>>, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            let opt = Option::<String>::deserialize(deserializer)?;
-            Ok(opt.map(Arc::<str>::from))
+impl AsRef<str> for MetadataText {
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
+impl PartialEq for MetadataText {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for MetadataText {}
+
+impl Debug for MetadataText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Debug::fmt(self.as_ref(), formatter)
+    }
+}
+
+impl std::fmt::Display for MetadataText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.as_ref(), formatter)
+    }
+}
+
+impl From<Arc<str>> for MetadataText {
+    fn from(value: Arc<str>) -> Self {
+        Self::Local(value)
+    }
+}
+
+impl From<Shared<str>> for MetadataText {
+    fn from(value: Shared<str>) -> Self {
+        Self::Admitted(value)
+    }
+}
+
+impl From<&str> for MetadataText {
+    fn from(value: &str) -> Self {
+        Self::Local(Arc::<str>::from(value))
+    }
+}
+
+impl From<MetadataText> for Arc<str> {
+    fn from(value: MetadataText) -> Self {
+        match value {
+            MetadataText::Local(text) => text,
+            MetadataText::Admitted(text) => Arc::<str>::from(&*text),
         }
+    }
+}
+
+impl Serialize for MetadataText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for MetadataText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|text| Self::Local(Arc::<str>::from(text)))
+    }
+}
+
+/// Immutable runtime metadata retained in the local index or admitted receiving image.
+#[derive(Clone, Debug)]
+pub enum PointSnapshot {
+    /// A local host index entry.
+    Local(Arc<PointMeta>),
+    /// A metadata projection admitted in the receiving image.
+    Native(Shared<PointMeta>),
+}
+
+impl std::ops::Deref for PointSnapshot {
+    type Target = PointMeta;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Local(point) => point,
+            Self::Native(point) => point,
+        }
+    }
+}
+
+impl AsRef<PointMeta> for PointSnapshot {
+    fn as_ref(&self) -> &PointMeta {
+        self
     }
 }
 
@@ -985,10 +1054,10 @@ mod arc_str_serde {
 ///
 /// This struct is intended to be:
 /// - **Read-only** for plugins
-/// - **Cheap to clone** via `Arc<PointMeta>`
+/// - **Cheap to retain** through its owning snapshot
 /// - **Stable** across core internal refactors
 ///
-/// All strings are stored as `Arc<str>` to reduce cloning cost.
+/// Every text field retains its original local or admitted native backing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointMeta {
     /// Point identifier (primary key).
@@ -996,19 +1065,15 @@ pub struct PointMeta {
     /// Channel identifier.
     pub channel_id: i32,
     /// Channel name.
-    #[serde(with = "arc_str_serde")]
-    pub channel_name: Arc<str>,
+    pub channel_name: MetadataText,
     /// Device identifier.
     pub device_id: i32,
     /// Device name.
-    #[serde(with = "arc_str_serde")]
-    pub device_name: Arc<str>,
+    pub device_name: MetadataText,
     /// Point display name.
-    #[serde(with = "arc_str_serde")]
-    pub point_name: Arc<str>,
+    pub point_name: MetadataText,
     /// Point key used for protocol encoding and UI display.
-    #[serde(with = "arc_str_serde")]
-    pub point_key: Arc<str>,
+    pub point_key: MetadataText,
     /// Strong data type definition for this point.
     pub data_type: DataType,
     /// Semantic point category (telemetry vs attribute).
@@ -1021,8 +1086,8 @@ pub struct PointMeta {
     /// Access mode for read/write validation.
     pub access_mode: AccessMode,
     /// Unit of measurement (optional).
-    #[serde(default, with = "arc_str_serde::option")]
-    pub unit: Option<Arc<str>>,
+    #[serde(default)]
+    pub unit: Option<MetadataText>,
     /// Minimum allowed engineering value (optional).
     pub min_value: Option<f64>,
     /// Maximum allowed engineering value (optional).
@@ -1033,15 +1098,14 @@ pub struct PointMeta {
     #[serde(default)]
     pub transform: Transform,
     /// Human-readable description (optional).
-    #[serde(default, with = "arc_str_serde::option")]
-    pub description: Option<Arc<str>>,
+    #[serde(default)]
+    pub description: Option<MetadataText>,
 }
 
 impl PointMeta {
     /// Get the wire data type (protocol-level, memory-layout semantics).
     ///
     /// For `PointMeta`, this is the configured `data_type` persisted in the gateway.
-    #[inline]
     pub fn wire_data_type(&self) -> DataType {
         self.data_type
     }
@@ -1050,17 +1114,14 @@ impl PointMeta {
     ///
     /// This is derived from `transform.transform_data_type` and falls back to the
     /// wire data type when not configured.
-    #[inline]
     pub fn logical_data_type(&self) -> DataType {
         self.transform.resolve_logical_datatype(self.data_type)
     }
 
-    #[inline]
     pub fn readable(&self) -> bool {
         matches!(self.access_mode, AccessMode::Read | AccessMode::ReadWrite)
     }
 
-    #[inline]
     pub fn writable(&self) -> bool {
         matches!(self.access_mode, AccessMode::Write | AccessMode::ReadWrite)
     }
@@ -1080,7 +1141,9 @@ mod control_json_tests {
             NGValue::Int128(i128::MAX),
             NGValue::String(Arc::from("18446744073709551615")),
             NGValue::Int16(-7),
-            NGValue::Binary(crate::value::binary::BinaryValue::from(&[0, 1, 255])),
+            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(&[
+                0, 1, 255,
+            ])),
             NGValue::Float32(1.25),
             NGValue::Timestamp(1_700_000_000_000),
         ] {

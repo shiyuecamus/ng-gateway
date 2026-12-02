@@ -6,7 +6,8 @@ for NG Gateway.
 ## What you can build
 
 - **Southward driver** (`cdylib`): connect to field devices/buses (e.g. Modbus, S7, IEC104), implement
-  collection / write-point / actions, and export the `boot` native contract so the matching NG Gateway build can load the driver at runtime.
+  collection, point writes and actions. The factory macro exports the versioned native entry that
+  NG Gateway loads at runtime.
 - **Northward plugin** (`cdylib`): consume unified `NorthwardData` from the gateway and deliver to
   external platforms (e.g. Kafka, Pulsar, ThingsBoard, HTTP), with backpressure-aware, supervised
   connection lifecycle.
@@ -18,7 +19,19 @@ for NG Gateway.
   (`NGValue`) to avoid JSON on critical paths.
 - **Product-grade observability**: `tracing` bridge to host, runtime log level governance, and
   structured state snapshots for UI/ops.
-- **Exact build cohort**: host, drivers, and plugins use `0.0.0-boot`, the `boot` contract, and the same build fingerprint. Rust trait objects are not a stable ABI across builds.
+- **Native ABI** uses the `boot` contract, SDK `0.2.0` and one versioned C entry. Built-in components
+  share the host build fingerprint. Independently built components retain their own artifact identity.
+
+## UI enum label lookup
+
+Use `ng_gateway_sdk::ui_schema::UiDataType::enum_key_by_label` in place of
+`find_enum_key_by_label`. The lookup takes the same label and returns the same enum key.
+
+## Rust API migration from 0.1
+
+- Read connection predicates on `state.phase`, for example `state.phase.is_connected()`. The phase owns the connected, reconnecting, failed, and disconnected predicates.
+- Read a northward envelope discriminator with `envelope.payload.envelope_kind()` for owned and borrowed envelopes. The wire discriminator remains `event.kind`.
+- Use `duration.num_milliseconds()` in place of `ValueCodec::duration_to_ms(duration)`. S7 uses this signed value for text, timestamps, and numeric transforms.
 
 ## Template reader migration
 
@@ -34,72 +47,38 @@ Union selectors reuse their existing typed field and normalize before branch fie
 
 ## Native runtime resource ownership
 
-The host passes its original process `Arc<ByteBudget>` through Gateway preparation
-and the process-native registry. Native initialization uses
-`ng_driver_initialize_factory` / `ng_plugin_initialize_factory`; remove the former
-zero-argument factory and tracing initialization calls. Both sides must verify the
-complete image and SDK build identity before calling this Rust cohort adapter.
+Both factory macros export `ng_gateway_plugin_v1`. The host reads the descriptor and verifies the
+component kind, target platform, SDK version, ABI fingerprint and artifact checksum before
+construction. Built-in components must belong to the exact host build cohort. Independently built
+components are installed through the authorized Custom driver or plugin path using their own
+validated artifact identity. The published header defines the entry point, handles and callback
+tables. [Native ABI header](abi/ng_gateway_plugin_v1.h)
 
-The initialization call borrows `ffi::runtime::Bootstrap` and writes one typed
-`io::Result<ng_gateway_runtime::allocation::Shared<dyn DriverFactory/PluginFactory>>` into the
-host's initialized empty output slot. A managed library runtime and both concrete
-factory controls are admitted before the factory implementation is constructed.
-There is no unavailable-runtime factory or host-runtime tracing fallback. Copied
-factory views and construction tasks keep the original domain through their real
-allocation lifetime. Native image policy, domain identity and failed initialization
-remain frozen until process restart; cached callbacks and mapped code stay resident.
-
-`NativeImageRegistry::process` also takes the admitted host runtime's applied
-`Handle::metrics().num_workers()`. It freezes that count with the original byte
-owner. `Bootstrap::new` carries the original `Arc<ByteBudget>` and this nonzero
-worker count; the former budget-only `From<Arc<ByteBudget>>` is removed. Native
-`LibraryRuntime::initialize` consumes this policy and calls the public Builder
-worker setting, so it does not reread or allocate `TOKIO_WORKER_THREADS` inside
-the factory boundary. A different worker policy cannot rebind an existing image.
-The process runtime still resolves its usual environment/CPU default once;
-embedding hosts propagate their explicitly applied count. This is a cohort API
-change: migrate all callers and rebuild host and every native plugin together.
-
-This remains a matching-source/toolchain build cohort, not a stable multiversion
-C ABI. Arbitrary factory captures, actor/mailbox/metadata/residency controls and
-native stacks/TLS still require their own original ownership and final acceptance.
+The host lends the allocation domain and its configured worker count through the native bootstrap
+table. The issuing image constructs and owns its runtime and Rust objects. Callbacks borrow data
+for the duration of the call. Operations that outlive a call retain their original handles and
+publish one terminal result. The issuing owner releases each handle. A retired generation refuses
+new work while outstanding owners return their leases. Loaded images remain resident while code
+and callbacks can still be referenced.
 
 ## Runtime-bound actor execution
 
-Runtime-aware actors retain their factory's exact original process domain.
-Startup replies, actor/stop task cells, operation replies and the fixed real
-collection/control task registries are admitted before native callbacks. Startup
-quota refusal leaves the mailbox receiver in place for a later retry. Stop
-refusal reports incomplete cleanup and keeps the retained join/result policy;
-losing a startup or shutdown waiter does not discard the actual task owner.
+Startup replies, actor and stop tasks, operation replies and the bounded collection and control
+registries are admitted before the corresponding native work starts. Startup quota refusal
+leaves the mailbox receiver in place for retry. Stop failure retains the outstanding join and
+surfaces incomplete cleanup. Losing a startup or shutdown waiter leaves the actual task owned.
 
-Collection work may be cancelled during shutdown. Accepted controls retain their
-original deadline, cancellation and observed evidence until their actual handles
-are joined. Fixed cancellation metadata uses canonical physical storage in the
-same domain; no replacement executor, queue or quota is created. Reply data uses
-admitted oneshot storage and is retired before its original allocation credit.
-Both construction contexts require `allocation_budget`, the exact original process
-owner already retained by the real factory. Runtime-aware factories reject a
-foreign owner even when its numeric limit is equal. `DriverFactory::create_driver`
-and `PluginFactory::create_plugin` return canonical `Shared` views; callers retain
-those views directly. The former Box output and Box-to-Arc receiving conversion
-are removed. Concrete macro outputs and runtime-aware outer outputs prepare their
-actual final storage before invoking the asynchronous constructor or publishing.
+Collection work may be cancelled during shutdown. Accepted controls carry their original
+deadline, cancellation and protocol evidence through the terminal result. Construction contexts
+supply `allocation_budget`, and factories admit their concrete outputs in that exact domain.
+`DriverFactory::create_driver` and `PluginFactory::create_plugin` return
+`ng_gateway_sdk::allocation::Shared` views inside the issuing Rust image.
 
-`Shared`, `PreparedShared`, and fixed `Buffer` are defined by the existing
-`ng-gateway-runtime` owner. Tokio's native storage stays private; SDK and FFI
-signatures use the project types directly. The runtime keeps its unsafe-code
-prohibition and uses pinned official safe components with source-bound layouts.
-Factory macro consumers declare `ng-gateway-runtime = { workspace = true }`
-directly in the same host build workspace; no SDK re-export provides a legacy
-Tokio container path.
-
-Custom factories prepare concrete output with `PreparedShared::try_new` before
-construction and handle its fallible `initialize` result only after success; error/cancellation
-releases the unpublished physical storage before its original receipt. This is a
-clean source-cohort migration: recreate every context and rebuild the host and all
-drivers/plugins together. Actual mpsc backing, variable payload, metadata/opaque/
-native OS/global ownership and full lifecycle acceptance remain required.
+Use `ng_gateway_sdk::admission::ByteBudget` for admission and
+`ng_gateway_sdk::allocation::{Shared, PreparedShared, Buffer}` for owned storage. Custom factories
+prepare their concrete output with `PreparedShared::try_new` before asynchronous construction,
+then consume the preparation with `initialize` after success. Error and cancellation retire the
+unpublished storage before returning the original credit.
 
 ## Registered observation contract
 
@@ -152,7 +131,8 @@ by each sample's derived data time.
 
 ## Build inputs
 
-The host workspace must declare `workspace.metadata.ng-plugin-build.inputs` in its
+A product build uses the host workspace inputs. That workspace declares
+`workspace.metadata.ng-plugin-build.inputs` in its
 `Cargo.toml`. These are distinct relative paths to existing, mandatory files or
 directories and must include `Cargo.toml` and `Cargo.lock`. Add every workspace
 configuration root that contributes to the cohort; changing this list invalidates
@@ -166,7 +146,7 @@ inputs. Cargo-provided `CARGO_*`, `DEP_*`, `TARGET`, `HOST`, `OUT_DIR`, and prof
 fields cannot be declared as global watch inputs. The repository explicitly
 tracks its global C/C++ compiler, flags, archiver and pkg-config settings.
 
-A local dependency or external plugin can declare
+A local package contributing to that cohort can declare
 `package.metadata.ng-plugin-build` with both `inputs` and `env` arrays. Its input
 paths are relative to that package and must exist; unknown keys are rejected.
 Declare every native header, generated-input template, linker script, extra Rust
@@ -182,18 +162,18 @@ environment watcher can treat that value as absent, so build.rs validation
 alone cannot establish this preflight guarantee.
 
 Every local package directory is watched so creating or deleting an optional
-`build.rs`, `build_identity.rs`, `boot-contract`, `src`, `assets` or a package's
+`build.rs`, `build_identity/mod.rs`, `boot-contract`, `src`, `assets` or a package's
 declared build inputs invalidates the
 identity. Existing production files in those roots are hashed. Cargo output must
-be outside every watched package or declared input directory; the workspace's
-usual `target/` satisfies this when packages are subdirectories. External plugins
-set `NG_GATEWAY_BUILD_ROOT` to this host workspace and keep their output outside
-their own package directory. No missing path is emitted as a Cargo watch input.
+be outside every watched package or declared input directory. The workspace's
+usual `target/` satisfies this when packages are subdirectories. Native tool
+binaries and installed libraries need separately pinned source or artifact evidence.
 
-This input contract does not certify Rust trait-object ABI compatibility across
-builds or discover undeclared inputs used by arbitrary external tools. Native
-tool binaries and externally installed libraries need separately pinned source
-roots or artifact evidence; declaring a tool path alone does not hash its bytes.
+For an independent extension, use a separate Cargo project, pin the crates published
+at `0.2.0`, keep its own `Cargo.lock` and leave `NG_GATEWAY_BUILD_ROOT` unset.
+The packaged SDK derives its build identity from its own sources, ABI header,
+available package metadata and compiler settings. Build the `cdylib` for the
+host target and install it with the SHA-256 of that exact image.
 
 ## Quick start (driver)
 
@@ -213,11 +193,14 @@ table after Figure 64. Unsupported conditions remain unknown. The former combine
 must rebuild their requests and regenerate preflight plans. Rule selection does not
 establish captured device editions or grant runtime authority.
 
-Add dependency:
+Declare the library output and pin the SDK.
 
 ```toml
+[lib]
+crate-type = ["cdylib"]
+
 [dependencies]
-ng-gateway-sdk = "=0.0.0-boot"
+ng-gateway-sdk = "=0.2.0"
 ```
 
 Export a driver factory via macro:
@@ -237,11 +220,14 @@ ng_driver_factory!(
 
 ## Quick start (plugin)
 
-Add dependency:
+Declare the library output and pin the SDK.
 
 ```toml
+[lib]
+crate-type = ["cdylib"]
+
 [dependencies]
-ng-gateway-sdk = "=0.0.0-boot"
+ng-gateway-sdk = "=0.2.0"
 ```
 
 Export a plugin factory via macro:

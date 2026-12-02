@@ -1,5 +1,6 @@
 //! Full private boot schema and inert read projections; no registration or event-write API.
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
+use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{
     sqlx::{
         self,
@@ -71,6 +72,7 @@ pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) rows: ByteBudget,
     native: NativeJoinScope,
+    _installed: InstalledSqlite,
 }
 
 impl Fixture {
@@ -78,8 +80,9 @@ impl Fixture {
         let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
         let native = NativeJoinScope::new(&Handle::current(), &native_budget, 2)?;
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
+        let installed = InstalledSqlite::new().await?;
+        let options = SqliteConnectOptions::new()
+            .filename(installed.path())
             .admitted_on(&native)
             .row_data_budget(&rows)
             .max_value_bytes(8 * 1024 * 1024)
@@ -92,12 +95,16 @@ impl Fixture {
             .connect_with(options)
             .await?;
         let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
         sqlx::query("INSERT INTO control_authority(authority_id,label,state,revision,created_at,updated_at) VALUES(?,'history read fixture','unverified',1,?,?)")
             .bind(Uuid::from_u128(1).to_string())
             .bind("2026-10-30T00:00:00+00:00").bind("2026-10-30T00:00:00+00:00")
             .execute(db.get_sqlite_connection_pool()).await?;
-        Ok(Self { db, rows, native })
+        Ok(Self {
+            db,
+            rows,
+            native,
+            _installed: installed,
+        })
     }
 
     /// Retain only inert operation metadata under every real boot constraint/trigger.
@@ -189,7 +196,12 @@ impl Fixture {
 
     /// Close the actual pool and then join its native worker before releasing row evidence.
     pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
+        let Self {
+            _installed,
+            db,
+            rows,
+            native,
+        } = self;
         let database = db.close().await;
         let joined = native.shutdown().await;
         database?;

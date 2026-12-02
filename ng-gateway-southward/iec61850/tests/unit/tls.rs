@@ -6,10 +6,10 @@ use crate::{
     config::{Association, Limits, MmsConfig, TlsFile, TlsLimits, Transport},
     stream::Stream,
 };
-use ng_gateway_sdk::southward::transport::{
-    noop::NoopSouthwardTransportMeter, stream::MeteredStream,
+use ng_gateway_sdk::{
+    southward::transport::{noop::NoopSouthwardTransportMeter, stream::MeteredStream},
+    supervision::converter::SouthwardModelConverter,
 };
-use ng_gateway_sdk::supervision::converter::SouthwardModelConverter;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, CertificateRevocationListParams,
     CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose,
@@ -32,6 +32,29 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[test]
+#[ignore = "paired with the isolated Core native material verification"]
+fn retain_signed_fixture_through_native_material_verification() -> Result<()> {
+    let runtime = PathBuf::from(
+        std::env::var_os("NG_PHASE01_MMS_FIXTURE_ROOT").ok_or("missing fixture root")?,
+    );
+    let fixture = Fixture::new(false, false)?;
+    let staging = runtime.join("policy.tmp");
+    let ready = runtime.join("policy.json");
+    fs::write(&staging, serde_json::to_vec(&fixture.policy)?)?;
+    fs::rename(&staging, &ready)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !runtime.join("retire").is_file() {
+        if Instant::now() >= deadline {
+            return Err("native material fixture was never retired".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(fixture);
+    println!("OBSERVED_NATIVE_MMS_SIGNED_FIXTURE_RETIRED");
+    Ok(())
+}
 
 /// Real local CA, independent client/server keys, signed leafs and a complete signed CRL.
 struct Fixture {
@@ -235,9 +258,11 @@ async fn roundtrip(fixture: &Fixture, prepared: &Arc<Prepared>, mutual: bool) ->
 #[tokio::test]
 async fn planned_tls_close_preserves_unfinished_writes_and_the_deadline() -> Result<()> {
     let fixture = Fixture::new(false, false)?;
+    let authority: Arc<dyn ng_gateway_sdk::revocation::Authority> =
+        Arc::new(TestAuthority::default());
     let prepared = Prepared::load(
         &fixture.policy,
-        Arc::new(TestAuthority::default()),
+        Arc::clone(&authority),
         Instant::now() + Duration::from_secs(5),
     )
     .await?;
@@ -269,6 +294,7 @@ async fn planned_tls_close_preserves_unfinished_writes_and_the_deadline() -> Res
                 .1
                 .peer_certificates()
                 .ok_or("peer certificate is absent")?,
+            &authority,
         )?;
         if unfinished {
             io.get_mut().1.writer().write_all(b"pending")?;
@@ -608,7 +634,9 @@ fn pem_roles_and_surrounding_content_do_not_cross_material_boundaries() -> Resul
 #[test]
 fn malformed_certificate_cannot_supply_a_validity_interval() {
     let mut validity = Validity::default();
-    assert!(certificate_validity(&CertificateDer::from(vec![0x30, 0]), &mut validity).is_err());
+    assert!(validity
+        .include_certificate(&CertificateDer::from(vec![0x30, 0]))
+        .is_err());
 }
 
 /// Lost waiters cannot release ownership, admit duplicate IO or renew its original deadline.
@@ -616,7 +644,7 @@ fn malformed_certificate_cannot_supply_a_validity_interval() {
 async fn cancelled_material_waiter_retains_one_task_and_shutdown_joins_real_completion(
 ) -> Result<()> {
     let mut work = Work::default();
-    let cancel = ng_gateway_runtime::cancellation::Cancellation::from(CancellationToken::new());
+    let cancel = ng_gateway_sdk::cancellation::Cancellation::from(CancellationToken::new());
     let (finish, completion) = tokio::sync::oneshot::channel();
     let original = Duration::from_millis(500);
     let caller = Instant::now() + Duration::from_millis(100);
@@ -691,9 +719,11 @@ async fn connector_material_bootstrap_is_reused_and_retirement_seals_future_io()
 #[tokio::test]
 async fn live_tls_certificate_expiry_fences_application_io_and_joins_the_peer() -> Result<()> {
     let fixture = Fixture::with_lifetime(false, false, TimeDuration::seconds(5))?;
+    let authority: Arc<dyn ng_gateway_sdk::revocation::Authority> =
+        Arc::new(TestAuthority::default());
     let prepared = Prepared::load(
         &fixture.policy,
-        Arc::new(TestAuthority::default()),
+        Arc::clone(&authority),
         Instant::now() + Duration::from_secs(5),
     )
     .await?;
@@ -722,6 +752,7 @@ async fn live_tls_certificate_expiry_fences_application_io_and_joins_the_peer() 
             .1
             .peer_certificates()
             .ok_or("peer certificate is absent")?,
+        &authority,
     )?;
     let cancel = CancellationToken::new();
     security
@@ -950,10 +981,11 @@ async fn forged_crl_signature_and_wrong_signer_cannot_advance_host_knowledge() -
 #[tokio::test]
 async fn compilation_is_read_only_and_requires_exact_policy_for_resource_reuse() -> Result<()> {
     let fixture = Fixture::new(false, false)?;
+    let comparison = Arc::new(TestAuthority::default());
     let authority = Arc::new(TestAuthority::default());
     let prepared = Prepared::load(
         &fixture.policy,
-        Arc::clone(&authority) as Arc<dyn ng_gateway_sdk::revocation::Authority>,
+        Arc::clone(&comparison) as Arc<dyn ng_gateway_sdk::revocation::Authority>,
         Instant::now() + Duration::from_secs(5),
     )
     .await?;
@@ -987,10 +1019,14 @@ async fn compilation_is_read_only_and_requires_exact_policy_for_resource_reuse()
     let typed = channel
         .downcast_ref::<crate::model::MmsChannel>()
         .ok_or("MMS runtime channel")?;
-    let owner = Material::from_prepared(material.clone(), typed)?;
+    let owner = Material::from_prepared(
+        material.clone(),
+        typed,
+        Arc::clone(&authority) as Arc<dyn ng_gateway_sdk::revocation::Authority>,
+    )?;
     owner
         .inspect(
-            &ng_gateway_runtime::cancellation::Cancellation::from(CancellationToken::new()),
+            &ng_gateway_sdk::cancellation::Cancellation::from(CancellationToken::new()),
             Instant::now() + Duration::from_secs(5),
         )
         .await?;
@@ -1013,6 +1049,11 @@ async fn compilation_is_read_only_and_requires_exact_policy_for_resource_reuse()
             .len(),
         1
     );
+    assert!(comparison
+        .floors
+        .lock()
+        .map_err(|_| "fixture comparison floor poisoned")?
+        .is_empty());
     owner.shutdown().await?;
     let mut changed = model;
     changed.driver_config["transport"]["security"]["serverName"] = "different.example.test".into();
@@ -1020,7 +1061,7 @@ async fn compilation_is_read_only_and_requires_exact_policy_for_resource_reuse()
     let typed = channel
         .downcast_ref::<crate::model::MmsChannel>()
         .ok_or("MMS runtime channel")?;
-    assert!(Material::from_prepared(material, typed).is_err());
+    assert!(Material::from_prepared(material, typed, authority).is_err());
     Ok(())
 }
 

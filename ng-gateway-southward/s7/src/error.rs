@@ -10,7 +10,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// The original aggregate byte domain rejected a native cancellation owner.
     #[error(transparent)]
-    Admission(#[from] ng_gateway_runtime::cancellation::CancellationError),
+    Admission(#[from] ng_gateway_sdk::cancellation::CancellationError),
     /// Exact underlying transport failure.
     #[error("S7 transport: {0}")]
     Io(#[from] io::Error),

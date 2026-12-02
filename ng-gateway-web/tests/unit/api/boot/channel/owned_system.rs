@@ -4,28 +4,39 @@
 //! ownership. It does not construct a Gateway or bypass global authentication.
 //! Tests of the receiving helper do not qualify production route authorization.
 
-use crate::ingress::owner::{Origin, Owner};
-use ng_gateway_models::{
-    domain::{channel::ChannelPageParams, common::SortOrder},
-    web::input::RequestInput,
+use super::super::receiver;
+use crate::{
+    ingress::{
+        input_error,
+        owner::{Origin, Owner},
+    },
+    response::{error::WebError, WebResult},
 };
-use ng_gateway_repository::channel_configuration::ChannelConfigurationRepository;
+use async_trait::async_trait;
+use ng_gateway_domain::{
+    domain::{
+        channel::{ChannelInfo, ChannelPageQuery},
+        common::{SortOrder, SortParams},
+    },
+    error::storage::StorageError,
+    ports::{
+        channel_read::{ChannelRead, ChannelReadReceiver, ChannelRows},
+        topology::TopologyReader,
+    },
+    web::input::{InputRetention, RequestInput},
+};
+use ng_gateway_models::query::PageWindow;
+use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
-    admission::{native::NativeJoinScope, ByteBudget, ByteLease},
-    allocation::Shared,
+    admission::{ByteBudget, ByteLease},
+    allocation::{Buffer, Shared},
     cancellation::Authority,
     execution::{RuntimeContext, RuntimeOwner},
 };
 use ng_gateway_sdk::sdk::{SDK_BOOT_CONTRACT, SDK_VERSION};
-use sea_orm::{
-    sqlx::{
-        self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions,
-    },
-    DatabaseConnection, SqlxSqliteConnector,
-};
-use std::{io, time::Instant};
+use ng_gateway_test_support::{sqlite::InstalledSqlite, sqlite_rows::ConfigurationRow};
+use sea_orm::{sqlx, ConnectionTrait, DatabaseConnection};
+use std::{io, sync::Arc, time::Instant};
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -81,32 +92,28 @@ pub(super) fn receiving(owner: &Shared<Owner>) -> io::Result<RequestInput<()>> {
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) rows: ByteBudget,
-    native: NativeJoinScope,
+    repository: SqliteRepository,
+    _installed: InstalledSqlite,
 }
 
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
-        let native = TEST_EXECUTION.with(|execution| {
-            NativeJoinScope::new(execution.handle(), execution.allocation_budget(), 2)
-        })?;
-        // These bounds admit the complete schema and the cross-500-row fixture;
-        // tests apply independent receiving pressure through the real Web owner.
+        // Keep the installed pool, its original worker and the independent row meter.
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
-            .admitted_on(&native)
+        let installed = InstalledSqlite::new().await?;
+        let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
+        let pool = db.get_sqlite_connection_pool();
+        let initial = pool.acquire().await?;
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
             .row_data_budget(&rows)
             .max_value_bytes(8 * 1024 * 1024)
             .max_result_rows(2048)
-            .max_result_bytes(8 * 1024 * 1024)
-            .foreign_keys(true)
-            .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
+            .max_result_bytes(8 * 1024 * 1024);
+        pool.set_connect_options(options);
+        initial.close().await?;
         sqlx::query(
             "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) \
              VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')",
@@ -116,7 +123,12 @@ impl Fixture {
         .bind("a".repeat(64))
         .execute(db.get_sqlite_connection_pool())
         .await?;
-        Ok(Self { db, rows, native })
+        Ok(Self {
+            db,
+            rows,
+            repository,
+            _installed: installed,
+        })
     }
 
     /// Raw JSON text is deliberate: duplicate keys and malformed persisted input
@@ -145,19 +157,110 @@ impl Fixture {
         if result.rows_affected() != 1 {
             return Err(io::Error::other("channel fixture did not insert one row").into());
         }
-        ChannelConfigurationRepository::insert_initial(&self.db, id).await?;
+        ConfigurationRow::seed(&self.db, id).await?;
         Ok(())
     }
 
-    pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
-        // Always collect native retirement, including a database-close error.
-        let database_result = db.close().await;
-        let native_result = native.shutdown().await;
-        database_result?;
-        native_result?;
-        assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
+    /// Arrange an immutable supporting source on this fixture's already installed pool.
+    pub(super) async fn seed_reference(
+        &self,
+        digest: ng_gateway_sdk::engineering::AssetDigest,
+    ) -> TestResult {
+        let source = ng_gateway_domain::domain::engineering::AssetSource::Scl {
+            profile: "2007B4".into(),
+            encoding: ng_gateway_domain::domain::engineering::XmlEncoding::Utf8,
+        };
+        source.validate()?;
+        let result = sqlx::query(
+            "INSERT INTO engineering_asset(digest,size_bytes,source_json,imported_by,created_at) VALUES(?,1,?,'user:1',?)",
+        )
+        .bind(digest.to_string())
+        .bind(serde_json::to_string(&source)?)
+        .bind(chrono::Utc::now())
+        .execute(self.db.get_sqlite_connection_pool())
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(io::Error::other("source fixture did not insert one row").into());
+        }
         Ok(())
+    }
+
+    /// Independently decode the current publication timestamp on the same fixture pool.
+    pub(super) async fn publication_timestamp(
+        &self,
+        channel_id: i32,
+    ) -> ng_gateway_domain::error::NGResult<chrono::DateTime<chrono::Utc>> {
+        let row = self.db.query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Sqlite,
+            "SELECT p.created_at FROM engineering_publication p JOIN channel_configuration c ON p.channel_id=c.channel_id AND p.desired_revision=c.desired_revision WHERE p.channel_id=?",
+            [channel_id.into()],
+        )).await.map_err(StorageError::database)?.ok_or_else(|| ng_gateway_domain::error::NGError::Error("current publication timestamp fixture missing".into()))?;
+        row.try_get("", "created_at")
+            .map_err(StorageError::database)
+            .map_err(Into::into)
+    }
+
+    pub(super) fn reader(&self) -> Arc<dyn TopologyReader> {
+        self.repository.topology_reader()
+    }
+
+    pub(super) async fn load(
+        &self,
+        selection: ChannelRead,
+        input: RequestInput<()>,
+    ) -> Result<receiver::StoredChannels, receiver::ReadFailure> {
+        let retention = input.into_parts().retention;
+        receiver::load(self.reader().as_ref(), selection, &retention).await
+    }
+
+    pub(super) async fn receive_under_pressure(
+        &self,
+        selection: ChannelRead,
+        input: RequestInput<()>,
+        occupy: impl FnMut() -> io::Result<Buffer<u8>>,
+    ) -> TestResult<WebError> {
+        let retention = input.into_parts().retention;
+        let mut receiver = PressuredReceiver {
+            retention: &retention,
+            occupy,
+            result: None,
+        };
+        assert!(
+            self.reader()
+                .read_channels(selection, &retention, &mut receiver)
+                .await?
+        );
+        match receiver
+            .result
+            .ok_or("store never delivered selected rows")?
+        {
+            Err(error) => Ok(error),
+            Ok(_) => Err("receiving ignored original allocation pressure".into()),
+        }
+    }
+
+    pub(super) async fn close(self) -> TestResult {
+        self.repository.close().await?;
+        assert_eq!(self.rows.used_bytes(), ByteBudget::control_bytes()?);
+        Ok(())
+    }
+}
+
+struct PressuredReceiver<'a, Occupy> {
+    retention: &'a InputRetention,
+    occupy: Occupy,
+    result: Option<WebResult<RequestInput<Vec<ChannelInfo>>>>,
+}
+
+#[async_trait(?Send)]
+impl<Occupy: FnMut() -> io::Result<Buffer<u8>>> ChannelReadReceiver
+    for PressuredReceiver<'_, Occupy>
+{
+    async fn receive(&mut self, rows: &mut dyn ChannelRows) {
+        self.result = Some(match (self.occupy)() {
+            Ok(_pressure) => receiver::records(rows, self.retention.clone().wrap(())).await,
+            Err(error) => Err(input_error(error)),
+        });
     }
 }
 
@@ -168,16 +271,15 @@ pub(super) fn params(
     status: Option<i32>,
     sort_by: Option<&str>,
     sort_order: Option<SortOrder>,
-) -> ChannelPageParams {
-    serde_json::from_value(serde_json::json!({
-        "name": name,
-        "status": status,
-        "page": page,
-        "pageSize": page_size,
-        "sortBy": sort_by,
-        "sortOrder": sort_order,
-        "startTime": null,
-        "endTime": null,
-    }))
-    .expect("channel page fixture parameters match the public query schema")
+) -> ChannelPageQuery {
+    ChannelPageQuery {
+        window: PageWindow::new(i128::from(page), i128::from(page_size))
+            .expect("channel page fixture uses a valid window"),
+        name: name.map(str::to_owned),
+        status,
+        sort: SortParams {
+            sort_by: sort_by.map(str::to_owned),
+            sort_order,
+        },
+    }
 }

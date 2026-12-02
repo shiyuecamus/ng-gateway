@@ -1,0 +1,22 @@
+[package]
+name = "ng-gateway-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chrono.workspace = true
+ng-gateway-models.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde-aux.workspace = true
+serde_json.workspace = true
+serde_repr.workspace = true
+serde_with.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+validator.workspace = true
+
+[dev-dependencies]
+schemars = "=1.1.0"

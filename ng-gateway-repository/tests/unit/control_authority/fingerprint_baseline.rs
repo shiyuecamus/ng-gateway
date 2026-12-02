@@ -2,10 +2,11 @@
 //! deliberately preserves the original eight-field macro and sequential errors.
 use super::super::JsonLimits;
 use crate::control_operation::{canonical_json, invalid, nonnegative, statement, ControlError};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::driver::DriverArtifactIdentity,
     enums::common::{OsArch, OsType},
 };
+use ng_gateway_test_support::sqlite_rows::SqliteInteger;
 use sea_orm::{ConnectionTrait, FromQueryResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -17,8 +18,8 @@ struct OriginalArtifact {
     version: String,
     boot_contract: String,
     sdk_version: String,
-    os_type: OsType,
-    os_arch: OsArch,
+    os_type: SqliteInteger<OsType>,
+    os_arch: SqliteInteger<OsArch>,
     size: i64,
 }
 impl From<OriginalArtifact> for DriverArtifactIdentity {
@@ -29,8 +30,8 @@ impl From<OriginalArtifact> for DriverArtifactIdentity {
             version: value.version,
             boot_contract: value.boot_contract,
             sdk_version: value.sdk_version,
-            os_type: value.os_type,
-            os_arch: value.os_arch,
+            os_type: value.os_type.0,
+            os_arch: value.os_arch.0,
             size: value.size,
         }
     }

@@ -45,7 +45,7 @@ pub struct RetryPolicy {
     /// Optional maximum total elapsed time in milliseconds (None = no time limit)
     ///
     /// Note: If both max_attempts and max_elapsed_time are set, whichever is reached first stops retries
-    #[serde(default = "RetryPolicy::default_max_elapsed_time_ms")]
+    #[serde(default = "RetryPolicy::default_elapsed_limit_ms")]
     pub max_elapsed_time_ms: Option<u64>,
 }
 
@@ -57,7 +57,7 @@ impl Default for RetryPolicy {
             max_interval_ms: Self::default_max_interval_ms(),
             randomization_factor: Self::default_randomization_factor(),
             multiplier: Self::default_multiplier(),
-            max_elapsed_time_ms: Self::default_max_elapsed_time_ms(),
+            max_elapsed_time_ms: Self::default_elapsed_limit_ms(),
         }
     }
 }
@@ -111,7 +111,7 @@ impl RetryPolicy {
         2.0 // Exponential backoff
     }
 
-    fn default_max_elapsed_time_ms() -> Option<u64> {
+    fn default_elapsed_limit_ms() -> Option<u64> {
         None // No time limit by default
     }
 

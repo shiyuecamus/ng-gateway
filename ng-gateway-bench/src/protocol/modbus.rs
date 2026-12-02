@@ -9,6 +9,7 @@ use ng_driver_modbus::{
         ModbusFunctionCode, ModbusPoint,
     },
 };
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::DriverResult,
     southward::{
@@ -16,7 +17,7 @@ use ng_gateway_sdk::{
         model::{ConnectionPolicy, SouthwardInitContext},
         supervised::SupervisedDriver,
         transport::noop::NoopSouthwardTransportMeter,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         Driver, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
     supervision::{
@@ -179,9 +180,9 @@ pub async fn build_modbus_channel_runtime(
     let channel_id = runtime_channel.id();
 
     let ctx = SouthwardInitContext {
-        allocation_budget: ng_gateway_runtime::admission::ByteBudget::try_new(256 * 1024 * 1024)
+        allocation_budget: ng_gateway_sdk::admission::ByteBudget::try_new(256 * 1024 * 1024)
             .map_err(|_| ng_gateway_sdk::error::DriverError::ServiceUnavailable)?,
-        pending_ingress: ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)
+        pending_ingress: ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)
             .map_err(|_| ng_gateway_sdk::error::DriverError::ServiceUnavailable)?,
         prepared: None,
         revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
@@ -202,7 +203,7 @@ pub async fn build_modbus_channel_runtime(
         observer_factory: Arc::new(NoopObserverFactory),
     };
 
-    let output_storage = ng_gateway_runtime::allocation::PreparedShared::<
+    let output_storage = ng_gateway_sdk::allocation::PreparedShared::<
         SupervisedDriver<ModbusConnector>,
     >::try_new(&ctx.allocation_budget)
     .map_err(|error| {
@@ -222,7 +223,7 @@ pub async fn build_modbus_channel_runtime(
         loop_,
         CollectorConcurrencyProfile::concurrent(args.tcp_pool_size as usize),
     );
-    let driver: ng_gateway_runtime::allocation::Shared<dyn Driver> = output_storage
+    let driver: ng_gateway_sdk::allocation::Shared<dyn Driver> = output_storage
         .initialize(driver)
         .map_err(|error| {
             ng_gateway_sdk::error::DriverError::ExecutionError(format!(

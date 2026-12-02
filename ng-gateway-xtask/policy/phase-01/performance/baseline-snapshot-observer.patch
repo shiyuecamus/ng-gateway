@@ -1,0 +1,422 @@
+diff --git a/ng-gateway-core/src/southward/mod.rs b/ng-gateway-core/src/southward/mod.rs
+--- a/ng-gateway-core/src/southward/mod.rs
++++ b/ng-gateway-core/src/southward/mod.rs
+@@ -11,6 +11,8 @@
+ mod queries;
+ pub(crate) mod snapshot_cache;
+ mod snapshot_gc;
++#[cfg(feature = "phase01-observation")]
++pub mod snapshot_observation;
+ pub(crate) mod topology;
+ 
+ use self::{index::RuntimeIndex, loader::SouthwardRegistry};
+diff --git a/ng-gateway-core/src/southward/ingress/collection.rs b/ng-gateway-core/src/southward/ingress/collection.rs
+--- a/ng-gateway-core/src/southward/ingress/collection.rs
++++ b/ng-gateway-core/src/southward/ingress/collection.rs
+@@ -6,6 +6,10 @@
+ };
+ use crate::southward::{internal::snapshot_now_ms, SouthwardRuntime};
+ use chrono::Utc;
++#[cfg(feature = "phase01-observation")]
++use crate::southward::snapshot_observation;
++#[cfg(feature = "phase01-observation")]
++use ng_gateway_sdk::value::NGValue;
+ use ng_gateway_sdk::{
+     collection::{
+         plan::{CollectionPlan, CollectionPointSpec},
+@@ -327,6 +331,8 @@
+         if context.remaining().is_err() {
+             return Err(IngressError::CollectionExpired);
+         }
++        #[cfg(feature = "phase01-observation")]
++        let devices = batches.batches.len();
+         self.commit_batches(&runtime, batches, None)?;
+         #[cfg(feature = "phase01-observation")]
+         let ingress_published = ingress_started.published(ingress_counts);
+@@ -336,6 +342,14 @@
+         self.bus.notify();
+         #[cfg(feature = "phase01-observation")]
+         {
++            snapshot_observation::published(context, devices, observations, |device, point| {
++                let snapshot = runtime.device_snapshots.get(&device)?;
++                let Some(NGValue::UInt16(value)) = find_entry(snapshot.value(), point)?.sample.value.as_ref()
++                else {
++                    return None;
++                };
++                Some(*value)
++            });
+             drop(session);
+             crate::performance_observer::record(ingress_published, observations, failed_points);
+         }
+diff --git a/ng-gateway-web/src/lib.rs b/ng-gateway-web/src/lib.rs
+--- a/ng-gateway-web/src/lib.rs
++++ b/ng-gateway-web/src/lib.rs
+@@ -8,6 +8,8 @@
+ #[cfg(feature = "phase01-observation")]
+ pub mod observation;
+ mod rbac;
++#[cfg(feature = "phase01-observation")]
++pub mod snapshot_observation;
+ mod static_ui;
+ mod streams;
+ mod tls;
+diff --git a/ng-gateway-bin/src/main.rs b/ng-gateway-bin/src/main.rs
+--- a/ng-gateway-bin/src/main.rs
++++ b/ng-gateway-bin/src/main.rs
+@@ -99,6 +99,8 @@
+     if outcome.is_ok() {
+         ng_gateway_core::performance_observer::write_samples().map_err(|cause| NGError::StdError(Box::new(cause)))?;
+         ng_gateway_web::observation::write().map_err(|cause| NGError::StdError(Box::new(cause)))?;
++        ng_gateway_core::southward::snapshot_observation::write().map_err(|cause| NGError::StdError(Box::new(cause)))?;
++        ng_gateway_web::snapshot_observation::write().map_err(|cause| NGError::StdError(Box::new(cause)))?;
+     }
+     outcome
+ }
+diff --git a/ng-gateway-web/src/api/boot/ws/monitor.rs b/ng-gateway-web/src/api/boot/ws/monitor.rs
+--- a/ng-gateway-web/src/api/boot/ws/monitor.rs
++++ b/ng-gateway-web/src/api/boot/ws/monitor.rs
+@@ -8,6 +8,12 @@
+     AppState,
+ };
+ use actix_web::{web, Error as ActixError, HttpRequest, HttpResponse};
++#[cfg(feature = "phase01-observation")]
++use crate::snapshot_observation::{self, Reading};
++#[cfg(feature = "phase01-observation")]
++use ng_gateway_core::southward::DeviceDataSnapshot;
++#[cfg(feature = "phase01-observation")]
++use ng_gateway_sdk::{sample::PointSample, value::NGValue};
+ use ng_gateway_core::southward::{NGSouthwardManager, PointSnapshotEntry};
+ use ng_gateway_error::web::WebError;
+ use ng_gateway_models::{
+@@ -125,6 +131,30 @@
+     connection.require(&Permission::All(permissions)).await
+ }
+ 
++#[cfg(feature = "phase01-observation")]
++fn reading(snapshot: &DeviceDataSnapshot, device: i32, cloned: bool) -> Option<Reading> {
++    let (point, _) = snapshot.point_key_by_id.iter().find(|(_, key)| key.as_ref() == "slow-sink-register")?;
++    let Some(NGValue::UInt16(value)) = snapshot.telemetry.get(point)?.sample.value.as_ref() else {
++        return None;
++    };
++    let clones = if cloned {
++        snapshot.telemetry.len() + snapshot.client_attributes.len()
++            + snapshot.shared_attributes.len() + snapshot.server_attributes.len()
++    } else {
++        0
++    };
++    Some(Reading {
++        device,
++        point: *point,
++        value: *value,
++        revision_ms: snapshot.last_update.timestamp_millis(),
++        clones,
++        cloned_bytes: clones * std::mem::size_of::<PointSample>(),
++        // The pinned PointSnapshotEntry clone leaves its allocation with the authoritative entry.
++        retained_bytes: 0,
++    })
++}
++
+ async fn run(connection: &mut Connection) -> Result<(), WebError> {
+     let manager = connection
+         .state
+@@ -134,6 +164,8 @@
+         .map_err(|_| WebError::ServiceUnavailable)?;
+     let mut devices = BTreeMap::new();
+     let mut request_id = String::new();
++    #[cfg(feature = "phase01-observation")]
++    let mut retained: Option<(i32, DeviceDataSnapshot)> = None;
+     loop {
+         match connection.event().await? {
+             Event::Closed => return Ok(()),
+@@ -195,6 +227,14 @@
+                             ));
+                         }
+                         devices.clear();
++                        #[cfg(feature = "phase01-observation")]
++                        if let Some((device, snapshot)) = retained.take() {
++                            let original = reading(&snapshot, device, true);
++                            drop(snapshot);
++                            if let Some(original) = original {
++                                original.record(&request_id, "release");
++                            }
++                        }
+                         request_id = next_id;
+                     }
+                 }
+@@ -212,6 +252,25 @@
+                             // Empty is an explicit baseline; it cannot leave a previous Current value.
+                             return batch.push(&serde_json::json!({"type":"snapshot","requestId":request_id,"meta":{"id":id,"channelId":channel,"deviceName":""},"telemetry":{},"attributes":{"client":{},"shared":{},"server":{}},"lastUpdate":null}));
+                         };
++                        #[cfg(feature = "phase01-observation")]
++                        if snapshot_observation::enabled() {
++                            if let Some(observed) = reading(snapshot, *id, false) {
++                                observed.record(&request_id, "read");
++                                if request_id == "phase01-0" {
++                                    if let Some((device, snapshot)) = retained.as_ref() {
++                                        if let Some(held) = reading(snapshot, *device, true) {
++                                            held.record(&request_id, "held");
++                                        }
++                                    } else {
++                                        let copy = snapshot.clone();
++                                        if let Some(held) = reading(&copy, *id, true) {
++                                            held.record(&request_id, "hold");
++                                        }
++                                        retained = Some((*id, copy));
++                                    }
++                                }
++                            }
++                        }
+                         let point_map = |points| PointMap { keys: &snapshot.point_key_by_id, points };
+                         batch.push(&Snapshot { r#type: "snapshot", request_id: &request_id,
+                             meta: DeviceMeta { id: *id, channel_id: *channel, device_name: &snapshot.device_name },
+diff --git a/ng-gateway-core/src/southward/snapshot_observation.rs b/ng-gateway-core/src/southward/snapshot_observation.rs
+new file mode 100644
+--- /dev/null
++++ b/ng-gateway-core/src/southward/snapshot_observation.rs
+@@ -0,0 +1,126 @@
++//! Record successful two-device publications for the isolated snapshot workload.
++
++use ng_gateway_sdk::collection::CollectionContext;
++use std::{
++    env,
++    fs::OpenOptions,
++    io::{self, BufWriter, Write},
++    path::PathBuf,
++    sync::{Mutex, OnceLock},
++    time::Instant,
++};
++
++const OUTPUT_ENV: &str = "NG_PHASE01_SNAPSHOT_PUBLICATIONS";
++const MAX_PUBLICATIONS: usize = 8192;
++static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();
++
++struct Capture {
++    path: PathBuf,
++    origin: Instant,
++    entries: Mutex<Entries>,
++}
++
++struct Entries {
++    rows: Vec<Publication>,
++    full: bool,
++}
++
++struct Publication {
++    started_ns: u128,
++    config: u64,
++    session: u64,
++    attempt: u64,
++    samples: [(i32, i32, u16); 2],
++    accepted: usize,
++}
++
++fn capture() -> Option<&'static Capture> {
++    CAPTURE
++        .get_or_init(|| {
++            Some(Capture {
++                path: PathBuf::from(env::var_os(OUTPUT_ENV)?),
++                origin: Instant::now(),
++                entries: Mutex::new(Entries {
++                    rows: Vec::with_capacity(MAX_PUBLICATIONS),
++                    full: false,
++                }),
++            })
++        })
++        .as_ref()
++}
++
++/// Record the actual two-device state only after the original atomic commit succeeds.
++pub(crate) fn published(
++    context: &CollectionContext,
++    devices: usize,
++    accepted: usize,
++    mut read: impl FnMut(i32, i32) -> Option<u16>,
++) {
++    let Some(owner) = capture() else { return };
++    if devices != 2 || accepted != context.expected().len() {
++        return;
++    }
++    let mut selected = context
++        .expected()
++        .iter()
++        .filter(|point| point.point_key.as_ref() == "slow-sink-register");
++    let (Some(first), Some(second), None) = (selected.next(), selected.next(), selected.next())
++    else {
++        return;
++    };
++    let Some(left) = read(first.device_id, first.point_id) else {
++        return;
++    };
++    let Some(right) = read(second.device_id, second.point_id) else {
++        return;
++    };
++    let identity = context.identity();
++    if let Ok(mut entries) = owner.entries.lock() {
++        if entries.rows.len() == MAX_PUBLICATIONS {
++            entries.full = true;
++            return;
++        }
++        entries.rows.push(Publication {
++            started_ns: owner.origin.elapsed().as_nanos(),
++            config: identity.generation.config_epoch,
++            session: identity.generation.session_epoch,
++            attempt: identity.attempt,
++            samples: [
++                (first.device_id, first.point_id, left),
++                (second.device_id, second.point_id, right),
++            ],
++            accepted,
++        });
++    }
++}
++
++/// Write the original publication trace once both snapshot and collector owners retire.
++pub fn write() -> io::Result<()> {
++    if env::var_os(OUTPUT_ENV).is_none() {
++        return Ok(());
++    }
++    let owner = CAPTURE
++        .get()
++        .and_then(Option::as_ref)
++        .ok_or_else(|| io::Error::other("snapshot observation never started"))?;
++    let entries = owner
++        .entries
++        .lock()
++        .map_err(|_| io::Error::other("snapshot observations are unavailable"))?;
++    if entries.full || entries.rows.is_empty() {
++        return Err(io::Error::other(
++            "snapshot observations are empty or exceeded their bound",
++        ));
++    }
++    let file = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&owner.path)?;
++    let mut output = BufWriter::new(file);
++    for row in &entries.rows {
++        let [(left_device, left_point, left), (right_device, right_point, right)] = row.samples;
++        writeln!(output, "{}\t{}\t{}\t{}\t{}\t{left_device}\t{left_point}\t{left}\t{right_device}\t{right_point}\t{right}",
++                 row.started_ns, row.config, row.session, row.attempt, row.accepted)?;
++    }
++    output.flush()
++}
+diff --git a/ng-gateway-web/src/snapshot_observation.rs b/ng-gateway-web/src/snapshot_observation.rs
+new file mode 100644
+--- /dev/null
++++ b/ng-gateway-web/src/snapshot_observation.rs
+@@ -0,0 +1,115 @@
++//! Observe actual authorized snapshot reads and one retained input in the isolated workload.
++
++use std::{
++    env,
++    fs::OpenOptions,
++    io::{self, BufWriter, Write},
++    path::PathBuf,
++    sync::{Mutex, OnceLock},
++    time::Instant,
++};
++
++const OUTPUT_ENV: &str = "NG_PHASE01_SNAPSHOT_READERS";
++const MAX_ROWS: usize = 8192;
++static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();
++
++struct Capture {
++    origin: Instant,
++    path: PathBuf,
++    entries: Mutex<Entries>,
++}
++
++struct Entries {
++    rows: Vec<(u128, u16, &'static str, Reading)>,
++    full: bool,
++}
++
++fn capture() -> Option<&'static Capture> {
++    CAPTURE
++        .get_or_init(|| {
++            Some(Capture {
++                origin: Instant::now(),
++                path: PathBuf::from(env::var_os(OUTPUT_ENV)?),
++                entries: Mutex::new(Entries {
++                    rows: Vec::with_capacity(MAX_ROWS),
++                    full: false,
++                }),
++            })
++        })
++        .as_ref()
++}
++
++pub(crate) fn enabled() -> bool {
++    capture().is_some()
++}
++
++#[derive(Clone, Copy)]
++pub(crate) struct Reading {
++    pub(crate) device: i32,
++    pub(crate) point: i32,
++    pub(crate) value: u16,
++    pub(crate) revision_ms: i64,
++    pub(crate) clones: usize,
++    pub(crate) cloned_bytes: usize,
++    pub(crate) retained_bytes: usize,
++}
++
++impl Reading {
++    pub(crate) fn record(self, label: &str, stage: &'static str) {
++        let Some(owner) = capture() else { return };
++        let Some(reader) = label
++            .strip_prefix("phase01-")
++            .and_then(|text| text.parse().ok())
++        else {
++            return;
++        };
++        if let Ok(mut entries) = owner.entries.lock() {
++            if entries.rows.len() == MAX_ROWS {
++                entries.full = true;
++                return;
++            }
++            entries
++                .rows
++                .push((owner.origin.elapsed().as_nanos(), reader, stage, self));
++        }
++    }
++}
++
++/// Write raw observations after the process has joined the actual WebSocket owners.
++pub fn write() -> io::Result<()> {
++    if env::var_os(OUTPUT_ENV).is_none() {
++        return Ok(());
++    }
++    let owner = CAPTURE
++        .get()
++        .and_then(Option::as_ref)
++        .ok_or_else(|| io::Error::other("snapshot reader observation never started"))?;
++    let entries = owner
++        .entries
++        .lock()
++        .map_err(|_| io::Error::other("snapshot readers are unavailable"))?;
++    if entries.full || entries.rows.is_empty() {
++        return Err(io::Error::other(
++            "snapshot reader observations are empty or exceeded the bound",
++        ));
++    }
++    let file = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&owner.path)?;
++    let mut output = BufWriter::new(file);
++    for (at, reader, stage, row) in &entries.rows {
++        writeln!(
++            output,
++            "{stage}\t{at}\t{reader}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
++            row.device,
++            row.point,
++            row.value,
++            row.revision_ms,
++            row.clones,
++            row.cloned_bytes,
++            row.retained_bytes
++        )?;
++    }
++    output.flush()
++}

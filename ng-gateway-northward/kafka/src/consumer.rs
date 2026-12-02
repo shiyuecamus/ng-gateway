@@ -5,16 +5,18 @@ use super::{
     error::{classify, NativeFailure},
     session::build_client_config_base,
 };
+use ng_gateway_northward_codec::downlink::{
+    AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, FailurePolicy,
+};
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
-    northward::{
-        downlink::{AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, FailurePolicy},
-        NorthwardEvent, NorthwardIngress,
-    },
+    northward::event_ingress::NorthwardEventSender,
+    northward::{NorthwardEvent, NorthwardIngress},
     retry::{RetryController, RetryDecision},
     supervision::state::FailureKind,
 };
+
 use rdkafka::{
     client::ClientContext,
     consumer::{BaseConsumer, CommitMode, Consumer, ConsumerContext},
@@ -32,10 +34,7 @@ use std::{
     thread::Builder,
     time::{Duration, Instant},
 };
-use tokio::{
-    runtime::Handle,
-    sync::{mpsc, oneshot},
-};
+use tokio::{runtime::Handle, sync::oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -68,7 +67,7 @@ impl ConsumerOwner {
         app_id: i32,
         connection: KafkaConnectionConfig,
         plan: ConsumerPlan,
-        ingress: mpsc::Sender<NorthwardIngress>,
+        ingress: NorthwardEventSender,
         retry: RetryController,
         cancel: CancellationToken,
     ) -> NorthwardResult<Self> {
@@ -147,7 +146,7 @@ struct ConsumerWorker {
     connection: KafkaConnectionConfig,
     routes: Arc<DownlinkRouteTable>,
     headers: KafkaHeaderLimits,
-    ingress: mpsc::Sender<NorthwardIngress>,
+    ingress: NorthwardEventSender,
     retry: RetryController,
     runtime: Handle,
     cancel: CancellationToken,
@@ -270,8 +269,8 @@ impl ConsumerWorker {
                     })
                 },
             };
-            let control = ng_gateway_sdk::northward::mapping::control::MappingControl::for_attempt(
-                ng_gateway_runtime::cancellation::Cancellation::from(&self.cancel),
+            let control = ng_gateway_northward_codec::mapping::control::MappingControl::for_attempt(
+                ng_gateway_sdk::cancellation::Cancellation::from(&self.cancel),
             );
             route
                 .decode(&meta, message.payload().unwrap_or(&[]), &control)

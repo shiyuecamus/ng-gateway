@@ -1,25 +1,28 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use ng_gateway_test_support::native_budget;
-
 use dashmap::DashMap;
 use ng_gateway_core::{northward::loader::NorthwardLoader, southward::loader::SouthwardLoader};
-use ng_gateway_models::{
-    domain::driver::DriverArtifactIdentity, entities::plugin::Model as PluginModel,
+use ng_gateway_domain::{
+    domain::{
+        driver::DriverArtifactIdentity, native_artifact::NativeImageLimits, plugin::PluginArtifact,
+    },
     enums::common::SourceType,
 };
+use ng_gateway_native::{
+    bin_inspect::inspect_binary, plugin_identity::resident::NativeImageRegistry,
+};
 use ng_gateway_sdk::{
-    bin_inspect::inspect_binary,
-    plugin_identity::resident::{NativeImageLimits, NativeImageRegistry},
+    ffi::abi::{NG_PLUGIN_NORTHWARD, NG_PLUGIN_SOUTHWARD},
     sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
 };
-use ng_gateway_test_support::identity::IdentityFixture;
+use ng_gateway_test_support::{identity::IdentityFixture, native_budget};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 #[tokio::test]
 async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let host_runtime = tokio::runtime::Handle::current();
     let images = NativeImageRegistry::process(
         NativeImageLimits {
             max_images: 8,
@@ -28,7 +31,7 @@ async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
             max_concurrent_loads: 1,
         },
         &native_budget::original(),
-        tokio::runtime::Handle::current().metrics().num_workers(),
+        host_runtime.metrics().num_workers(),
     )?;
     let different_id = if SDK_BUILD_ID.starts_with('0') {
         "1"
@@ -43,9 +46,18 @@ async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
             Some(different_id.as_str()),
             "build identity mismatch",
         ),
-        (SDK_BOOT_CONTRACT, None, "Missing native export"),
+        (
+            SDK_BOOT_CONTRACT,
+            None,
+            "missing native metadata field build_id",
+        ),
     ] {
-        let fixture = IdentityFixture::compile(contract, SDK_VERSION, build_id)?;
+        let fixture =
+            IdentityFixture::compile(NG_PLUGIN_SOUTHWARD, contract, SDK_VERSION, build_id, None)?;
+        let north_fixture =
+            IdentityFixture::compile(NG_PLUGIN_NORTHWARD, contract, SDK_VERSION, build_id, None)?;
+        let north_bytes = std::fs::read(north_fixture.path())?;
+        let north_platform = inspect_binary(&north_bytes);
         let bytes = std::fs::read(fixture.path())?;
         let platform = inspect_binary(&bytes);
         let identity = DriverArtifactIdentity {
@@ -59,35 +71,38 @@ async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
             size: bytes.len().try_into()?,
         };
         let south_registry = Arc::new(DashMap::new());
-        let south = SouthwardLoader::new(Arc::clone(&south_registry), Arc::clone(&images));
+        let south = SouthwardLoader::new(
+            Arc::clone(&south_registry),
+            Arc::clone(&images),
+            host_runtime.clone(),
+        );
         let error = south
-            .load_driver_library(fixture.path(), 1, &identity)
+            .load_driver_library(fixture.path(), 1, SourceType::BuiltIn, &identity)
             .await
             .expect_err("gate must refuse driver");
         assert!(error.to_string().contains(expected), "{error}");
         assert!(south_registry.is_empty());
         let north_registry = Arc::new(DashMap::new());
-        let north = NorthwardLoader::new(Arc::clone(&north_registry), Arc::clone(&images));
-        let persisted = PluginModel {
+        let north = NorthwardLoader::new(
+            Arc::clone(&north_registry),
+            Arc::clone(&images),
+            host_runtime.clone(),
+        );
+        let persisted = PluginArtifact {
             id: 1,
-            name: "identity-fixture".into(),
-            description: None,
             plugin_type: identity.driver_type,
             source: SourceType::BuiltIn,
             version: identity.version,
             boot_contract: identity.boot_contract,
             sdk_version: identity.sdk_version,
-            os_type: identity.os_type,
-            os_arch: identity.os_arch,
-            size: identity.size,
-            path: fixture.path().to_string_lossy().into_owned(),
-            checksum: identity.checksum,
-            metadata: serde_json::Value::Null,
-            created_at: None,
-            updated_at: None,
+            os_type: north_platform.os_type.into(),
+            os_arch: north_platform.arch.into(),
+            size: north_bytes.len().try_into()?,
+            path: north_fixture.path().to_string_lossy().into_owned(),
+            checksum: hex::encode(Sha256::digest(&north_bytes)),
         };
         let error = north
-            .load_library(fixture.path(), 1, &persisted)
+            .load_library(north_fixture.path(), 1, &persisted)
             .await
             .expect_err("gate must refuse plugin");
         assert!(error.to_string().contains(expected), "{error}");

@@ -7,10 +7,13 @@ use super::NativeJoinScope;
 use crate::admission::ByteBudget;
 use std::{
     cell::RefCell,
+    future::{poll_fn, Future},
     io,
+    pin::pin,
     sync::{mpsc, Arc},
-    thread::Builder as ThreadBuilder,
-    time::Duration,
+    task::Poll,
+    thread::{self, Builder as ThreadBuilder},
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::Builder as RuntimeBuilder,
@@ -37,6 +40,19 @@ impl Drop for TlsTail {
         // Cleanup may drop the sender instead of sending; both release this waiter.
         let _released = self.release.recv();
         self.retired.notify_one();
+    }
+}
+
+/// Keep the blocking join callback alive until the test releases its cleanup.
+struct JoinTail {
+    entered: Arc<Notify>,
+    release: mpsc::Receiver<()>,
+}
+
+impl Drop for JoinTail {
+    fn drop(&mut self) {
+        self.entered.notify_one();
+        let _released = self.release.recv();
     }
 }
 
@@ -295,6 +311,169 @@ fn worker_panic_result_is_published_only_after_actual_tls_join() -> io::Result<(
             matches!(drained, Err(ref error) if error.kind() == io::ErrorKind::Other),
             "native worker panic must remain a visible scope failure: {drained:?}"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn replacement_waits_for_the_supervisor_after_native_join() -> io::Result<()> {
+    let runtime = RuntimeBuilder::new_current_thread().enable_all().build()?;
+    let handle = runtime.handle().clone();
+    let original = ByteBudget::try_new(2 * 1024 * 1024)?;
+    let baseline = original.used_bytes();
+    let tail_entered = Arc::new(Notify::new());
+    let (work_tx, work_rx) = mpsc::channel::<()>();
+    let (tail_tx, tail_rx) = mpsc::channel();
+    let tail = JoinTail {
+        entered: Arc::clone(&tail_entered),
+        release: tail_rx,
+    };
+
+    runtime.block_on(async move {
+        let scope = NativeJoinScope::new(&handle, &original, 1)?;
+        let mut completion = scope
+            .spawn(
+                ThreadBuilder::new(),
+                move || {
+                    let _retain = &tail;
+                },
+                move || {
+                    let _released = work_rx.recv();
+                },
+            )
+            .await?;
+        let refused = timeout(
+            DEADLOCK_GUARD,
+            scope.spawn(ThreadBuilder::new(), || {}, || {}),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "full native scope waited"))?;
+        assert!(matches!(refused, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        drop(work_tx);
+        notified(
+            &tail_entered,
+            "native join callback did not reach its cleanup",
+        )
+        .await?;
+        drop(tail_tx);
+
+        // The blocking callback can publish completion while the single Tokio executor
+        // is still polling this test. Its async supervisor cannot have returned yet.
+        let deadline = Instant::now() + DEADLOCK_GUARD;
+        loop {
+            match completion.try_recv() {
+                Ok(result) => {
+                    result?;
+                    break;
+                }
+                Err(oneshot::error::TryRecvError::Empty) if Instant::now() < deadline => {
+                    thread::yield_now();
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
+        let completion = {
+            let mut replacement = pin!(scope.spawn(ThreadBuilder::new(), || {}, || {}));
+            let first_poll = poll_fn(|cx| Poll::Ready(replacement.as_mut().poll(cx))).await;
+            assert!(
+                first_poll.is_pending(),
+                "replacement returned before handle retirement: {first_poll:?}"
+            );
+            timeout(DEADLOCK_GUARD, replacement).await.map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "replacement admission stalled")
+            })??
+        };
+        timeout(DEADLOCK_GUARD, completion)
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "replacement native work stalled")
+            })?
+            .map_err(io::Error::other)??;
+        scope.shutdown().await?;
+        drop(scope);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    })
+}
+
+#[test]
+fn cancelled_supervisor_does_not_reopen_capacity_during_blocking_join() -> io::Result<()> {
+    let blocking_started = Arc::new(Notify::new());
+    let blocking_start = Arc::clone(&blocking_started);
+    let runtime = RuntimeBuilder::new_current_thread()
+        .on_thread_start(move || blocking_start.notify_one())
+        .enable_all()
+        .build()?;
+    let handle = runtime.handle().clone();
+    let original = ByteBudget::try_new(2 * 1024 * 1024)?;
+    let baseline = original.used_bytes();
+    let tls_entered = Arc::new(Notify::new());
+    let native_entered = Arc::clone(&tls_entered);
+    let tls_retired = Arc::new(Notify::new());
+    let (tls_tx, tls_rx) = mpsc::channel();
+
+    runtime.block_on(async move {
+        let scope = NativeJoinScope::new(&handle, &original, 1)?;
+        let mut completion = scope
+            .spawn(
+                ThreadBuilder::new(),
+                || {},
+                move || {
+                    TLS_TAIL.with(|slot| {
+                        *slot.borrow_mut() = Some(TlsTail {
+                            entered: native_entered,
+                            release: tls_rx,
+                            retired: tls_retired,
+                        });
+                    });
+                },
+            )
+            .await?;
+        notified(&tls_entered, "native TLS destructor did not start").await?;
+        notified(
+            &blocking_started,
+            "the scheduler did not submit the blocking join",
+        )
+        .await?;
+
+        {
+            let mut tasks = scope.0.tasks.lock().await;
+            tasks.abort_all();
+            let cancelled = timeout(DEADLOCK_GUARD, tasks.join_next())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "supervisor did not cancel"))?
+                .ok_or_else(|| io::Error::other("missing cancelled supervisor"))?;
+            assert!(matches!(&cancelled, Err(error) if error.is_cancelled()));
+            scope.0.record_exit(cancelled);
+        }
+        let result = timeout(
+            DEADLOCK_GUARD,
+            scope.spawn(ThreadBuilder::new(), || {}, || {}),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "true saturation waited"))?;
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::OutOfMemory));
+        let mut early = None;
+        assert!(still_pending(&mut completion, &mut early));
+        {
+            let mut shutdown = pin!(scope.shutdown());
+            let first_poll = poll_fn(|cx| Poll::Ready(shutdown.as_mut().poll(cx))).await;
+            assert!(
+                first_poll.is_pending(),
+                "shutdown returned before actual native join"
+            );
+            drop(tls_tx);
+            let joined = timeout(DEADLOCK_GUARD, shutdown)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shutdown did not retire"))?;
+            assert!(matches!(joined, Err(error) if error.kind() == io::ErrorKind::Other));
+        }
+        assert!(matches!(
+            completed(&mut completion, early).await?,
+            Completion::Joined(Ok(()))
+        ));
+        drop(scope);
+        assert_eq!(original.used_bytes(), baseline);
         Ok(())
     })
 }

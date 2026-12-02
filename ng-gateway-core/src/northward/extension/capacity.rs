@@ -2,12 +2,12 @@
 
 use super::{capacity, State};
 use chrono::{DateTime, Utc};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         ExtensionStoreQuotaSnapshot, ExtensionStoreRefusal, ExtensionStoreRefusalReason as Reason,
         QuotaAmount, QuotaUsage,
     },
+    error::{NGError, NGResult},
     settings::ExtensionStoreSettings,
 };
 use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
@@ -99,8 +99,16 @@ impl Capacity {
             policy_revision: QuotaAmount(self.revision),
             accepting,
             draining: self.pending > policy.max_pending || self.bytes > policy.max_bytes,
-            pending: usage(policy.max_pending, self.pending, self.peak_pending),
-            bytes: usage(policy.max_bytes, self.bytes, self.peak_bytes),
+            pending: QuotaUsage::new(
+                policy.max_pending.into(),
+                self.pending.into(),
+                self.peak_pending.into(),
+            ),
+            bytes: QuotaUsage::new(
+                policy.max_bytes.into(),
+                self.bytes.into(),
+                self.peak_bytes.into(),
+            ),
             max_request_bytes: policy.max_request_bytes.into(),
             max_result_bytes: policy.max_result_bytes.into(),
             max_keys: policy.max_keys.into(),
@@ -159,15 +167,6 @@ impl Capacity {
             }
         }
         self.refusals.push_back(next);
-    }
-}
-
-fn usage(limit: usize, used: usize, peak: usize) -> QuotaUsage {
-    QuotaUsage {
-        limit: limit.into(),
-        used: used.into(),
-        peak: peak.into(),
-        available: limit.saturating_sub(used).into(),
     }
 }
 

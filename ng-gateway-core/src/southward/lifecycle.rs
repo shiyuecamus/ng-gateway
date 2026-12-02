@@ -11,18 +11,21 @@
 
 use super::{super::lifecycle::StartPolicy, NGSouthwardManager};
 use chrono::Utc;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_sdk::{southward::Driver, supervision::state::Phase};
-use std::time::Duration;
+use ng_gateway_domain::error::{
+    lifecycle::{ShutdownComponent, ShutdownStageFailure},
+    NGError, NGResult,
+};
+use ng_gateway_sdk::supervision::state::Phase;
+use std::{sync::Arc, time::Duration};
 use tokio::time::{timeout, timeout_at, Instant};
 
 impl NGSouthwardManager {
     /// Wait until a driver's connection reaches Connected or Failed, with timeout.
     ///
     /// This is a thin wrapper used by lifecycle helpers to provide a unified "start + wait" semantic.
-    pub async fn wait_for_final(
+    async fn wait_for_final(
         &self,
-        driver: &ng_gateway_runtime::allocation::Shared<dyn Driver>,
+        driver: &super::native_driver::RuntimeDriver,
         timeout_ms: u64,
     ) -> NGResult<()> {
         let mut rx = driver.subscribe_connection_state();
@@ -98,11 +101,11 @@ impl NGSouthwardManager {
         Ok(())
     }
 
-    /// Stop all installed and quarantined drivers. A failed stop retains its
-    /// fenced runtime owner and diagnostics; no failure can authorize replacement.
+    /// Stop snapshot maintenance and all installed or quarantined drivers.
+    /// Retain the fenced runtime owner and diagnostics if retirement fails.
     /// Every wait uses the caller's original deadline, independent of connection establishment.
     pub async fn shutdown(&self, deadline: Instant) -> NGResult<()> {
-        self.runtime.snapshot_gc.shutdown.cancel();
+        self.runtime.snapshot_gc.request_stop(deadline);
         let mut failures = Vec::new();
         let channel_ids = self.get_channel_ids();
         // Close every source before awaiting any individual resource cleanup.
@@ -111,32 +114,49 @@ impl NGSouthwardManager {
                 failures.push(format!("channel {channel_id}: {error}"));
             }
         }
-        if let Err(error) = self.stop_quarantined_candidates(deadline).await {
-            failures.push(error.to_string());
-        }
-        for channel_id in channel_ids {
-            let result = async {
-                timeout_at(deadline, self.stop_revoked_channel(channel_id))
-                    .await
-                    .map_err(|_| {
-                        NGError::ShutdownError(format!(
-                            "Channel {channel_id} did not retire before the original process shutdown deadline"
-                        ))
-                    })??;
-                self.remove_revoked_channels(&[channel_id])
+        let channels = async {
+            if let Err(error) = self.stop_quarantined_candidates(deadline).await {
+                failures.push(error.to_string());
             }
-            .await;
-            if let Err(error) = result {
-                failures.push(format!("channel {channel_id}: {error}"));
+            for channel_id in channel_ids {
+                let result = async {
+                    timeout_at(deadline, self.stop_revoked_channel(channel_id))
+                        .await
+                        .map_err(|_| {
+                            NGError::ShutdownError(format!(
+                                "Channel {channel_id} did not retire before the original process shutdown deadline"
+                            ))
+                        })??;
+                    self.remove_revoked_channels(&[channel_id])
+                }
+                .await;
+                if let Err(error) = result {
+                    failures.push(format!("channel {channel_id}: {error}"));
+                }
             }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(NGError::ShutdownError(format!(
-                "Quarantined southward instances remain: {}",
-                failures.join("; ")
-            )))
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(NGError::ShutdownError(format!(
+                    "Quarantined southward instances remain: {}",
+                    failures.join("; ")
+                )))
+            }
+        };
+        let (channels, maintenance) =
+            tokio::join!(channels, self.runtime.snapshot_gc.join(deadline));
+        match (channels, maintenance) {
+            (channels, Ok(())) => channels,
+            (Ok(()), maintenance) => maintenance,
+            (Err(cause), Err(retirement)) => Err(NGError::StdError(Box::new(
+                ShutdownStageFailure::Retirement {
+                    primary: Arc::new(ShutdownStageFailure::Failed {
+                        component: ShutdownComponent::GatewaySouthward,
+                        cause,
+                    }),
+                    retirement,
+                },
+            ))),
         }
     }
 }

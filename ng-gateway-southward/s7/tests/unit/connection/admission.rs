@@ -1,8 +1,7 @@
 //! Independent byte-level admission regressions before kernel extraction.
 
 use super::{handshake, ConnectionConfig};
-use crate::framing::Codec;
-use crate::types::CpuType;
+use crate::{framing::Codec, types::CpuType};
 use ng_proto_s7::{
     address::Address,
     reassembly::Assembly,

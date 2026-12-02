@@ -3,10 +3,14 @@ use crate::{
     query::{self, Query},
     query_owner,
 };
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
-use ng_gateway_runtime::cancellation::Authority;
-use ng_gateway_sdk::capability::{Context as QueryContext, Error, ResponseReservation};
-use ng_gateway_sdk::southward::types::CollectionType;
+use ng_gateway_error::capability::CapabilityError;
+use ng_gateway_sdk::{
+    admission::{ByteBudget, ByteLease},
+    cancellation::Authority,
+    capability::{Context as QueryContext, ResponseReservation},
+    southward::types::CollectionType,
+};
+
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -40,10 +44,12 @@ impl ResponseReservation for Reservation {
     fn allocation_budget(&self) -> &ByteBudget {
         &self.budget
     }
-    fn reserve_response(&self, bytes: usize) -> std::result::Result<ByteLease, Error> {
-        self.budget.reserve(bytes).ok_or(Error::ResourceExhausted {
-            resource: "fixture response backing",
-        })
+    fn reserve_response(&self, bytes: usize) -> std::result::Result<ByteLease, CapabilityError> {
+        self.budget
+            .reserve(bytes)
+            .ok_or(CapabilityError::ResourceExhausted {
+                resource: "fixture response backing",
+            })
     }
 }
 impl Drop for Reservation {

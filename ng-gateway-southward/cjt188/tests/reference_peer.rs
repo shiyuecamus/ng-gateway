@@ -1,30 +1,29 @@
 //! Real supervised TCP collection against an independently implemented original peer.
 
-use ng_gateway_sdk::collection::plan::CollectionPlan;
+#[path = "support/common.rs"]
 mod common;
-use common::{build_init_context, build_test_topology_for_profile, init_tracing};
+use common::{build_init_context, build_profile_topology, init_tracing};
 use ng_driver_cjt188::{connector::Cjt188Connector, types::Cjt188Profile};
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_models::{
+    sample::QualityValidity,
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity},
+    admission::ByteBudget,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     error::{DriverError, DriverResult},
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
     northward::NorthwardData,
-    sample::QualityValidity,
-    southward::{
-        supervised::SupervisedDriver,
-        types::{DataPointType, DataType},
-        CollectItem, Driver,
-    },
+    southward::{supervised::SupervisedDriver, types::DataPointType, CollectItem, Driver},
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
     },
-    value::NGValue,
 };
+
 use serde_json::Value;
 use std::{
     error::Error,
@@ -93,7 +92,7 @@ impl SampleIngress for Generation {
             None => self.accept(generation, data).map(|receipt| {
                 ng_gateway_sdk::ingress::TimedIngressReceipt {
                     receipt,
-                    admitted_at: std::time::Instant::now(),
+                    admitted_no_later_than: std::time::Instant::now(),
                 }
             }),
         }
@@ -155,7 +154,7 @@ async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_
             .ok_or("peer did not start")?;
         let ready: Value = serde_json::from_str(&ready)?;
         let port = u16::try_from(ready["port"].as_u64().ok_or("no port")?)?;
-        let (channel, device, mut points) = build_test_topology_for_profile(
+        let (channel, device, mut points) = build_profile_topology(
             profile,
             "127.0.0.1",
             port,
@@ -181,7 +180,7 @@ async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_
         driver.start().await?;
         let mut state = driver.subscribe_connection_state();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !state.borrow().is_connected() {
+            while !state.borrow().phase.is_connected() {
                 state.changed().await?;
             }
             Ok::<_, Box<dyn Error>>(())

@@ -1,13 +1,11 @@
 //! Original-domain capacity for the actual encoded source and its native message consumers.
 use bytes::Bytes;
+use ng_gateway_northward_codec::payload::PayloadBuffer;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::BackingOwner,
 };
-use ng_gateway_sdk::{
-    error::{NorthwardError, NorthwardResult},
-    northward::payload::PayloadBuffer,
-};
+use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
 use std::io;
 
 /// A capacity reservation covers the bounded encoded source; data retires before its credit.

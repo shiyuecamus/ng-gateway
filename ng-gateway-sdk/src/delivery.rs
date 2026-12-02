@@ -1,12 +1,47 @@
 //! Bounded admission and asynchronous northward delivery confirmation.
 
 use crate::{
+    admission::DataLease,
+    allocation::{BackingOwner, Shared},
     error::{NorthwardError, NorthwardResult},
     northward::NorthwardData,
 };
+
 use std::{io, sync::Arc, time::Instant};
 use tokio::sync::oneshot;
 use uuid::Uuid;
+
+/// An immutable delivery payload and any receiving responsibility it carries.
+/// Native consumers retain this owner while using samples or response fields.
+#[derive(Clone, Debug)]
+pub struct DeliveryPayload(PayloadOwner);
+
+#[derive(Clone, Debug)]
+enum PayloadOwner {
+    Original(Arc<NorthwardData>),
+    Received(Shared<BackingOwner<NorthwardData, Shared<DataLease>>>),
+}
+
+impl DeliveryPayload {
+    pub(crate) fn received(value: Shared<BackingOwner<NorthwardData, Shared<DataLease>>>) -> Self {
+        Self(PayloadOwner::Received(value))
+    }
+}
+
+impl From<Arc<NorthwardData>> for DeliveryPayload {
+    fn from(value: Arc<NorthwardData>) -> Self {
+        Self(PayloadOwner::Original(value))
+    }
+}
+
+impl AsRef<NorthwardData> for DeliveryPayload {
+    fn as_ref(&self) -> &NorthwardData {
+        match &self.0 {
+            PayloadOwner::Original(data) => data,
+            PayloadOwner::Received(data) => data,
+        }
+    }
+}
 
 /// One immutable delivery attempt, owned by the host until confirmed.
 #[derive(Debug, Clone)]
@@ -14,7 +49,7 @@ pub struct DeliveryRequest {
     /// Host-generated identity correlating the attempt with pending revisions.
     pub delivery_id: Uuid,
     /// Immutable data selected for this attempt.
-    pub data: Arc<NorthwardData>,
+    pub data: DeliveryPayload,
     /// Absolute deadline including admission and transport confirmation.
     pub deadline: Instant,
     /// Host-reserved upper bound for all encoded messages in this attempt.
@@ -169,7 +204,14 @@ impl DeliveryCompletion {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeliveryConfirmation, DeliveryError, DeliveryTicket};
+    use super::{DeliveryConfirmation, DeliveryError, DeliveryPayload, DeliveryTicket};
+    use crate::{
+        admission::{ByteBudget, DataLease},
+        allocation::{BackingOwner, Shared},
+        northward::{model::DeviceConnectedData, NorthwardData},
+    };
+
+    use std::io;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -182,5 +224,33 @@ mod tests {
         let (ticket, completion) = DeliveryTicket::pair(Uuid::new_v4());
         drop(completion);
         assert_eq!(ticket.wait().await, Err(DeliveryError::Cancelled));
+    }
+
+    #[test]
+    fn received_delivery_credit_retires_with_the_last_payload_owner() -> io::Result<()> {
+        let original = ByteBudget::try_new(8192)?;
+        let initial = original.used_bytes();
+        let credit = original.reserve(1024).ok_or(io::ErrorKind::OutOfMemory)?;
+        let receiving = Shared::try_new(&original, || DataLease::from(credit))?;
+        let owned = Shared::try_new(&original, || {
+            BackingOwner::new(
+                NorthwardData::DeviceConnected(DeviceConnectedData {
+                    device_id: 41,
+                    device_name: "leased-device".into(),
+                    device_type: "fixture".into(),
+                }),
+                receiving,
+            )
+        })?;
+        let payload = DeliveryPayload::received(owned);
+        let alias = payload.clone();
+        let published = original.used_bytes();
+        assert!(published >= initial + 1024);
+        drop(payload);
+        assert_eq!(original.used_bytes(), published);
+        assert_eq!(alias.as_ref().device_id(), 41);
+        drop(alias);
+        assert_eq!(original.used_bytes(), initial);
+        Ok(())
     }
 }

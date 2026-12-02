@@ -2,7 +2,7 @@
 
 use super::*;
 use futures::task::AtomicWaker;
-use ng_gateway_models::web::input::RequestOrigin;
+use ng_gateway_domain::web::input::RequestOrigin;
 use ng_gateway_runtime::{
     admission::{blocking::BlockingWork, future::AdmittedFuture, output::OutputOwner, ByteBudget},
     allocation::Shared,
@@ -284,8 +284,8 @@ async fn native_bad_replies_refuse_partial_counts_and_retire_on_every_return(
         if mode == "oversize" {
             assert!(matches!(
                 result,
-                Err(NGError::WebError(
-                    ng_gateway_error::web::WebError::TooManyRequests
+                Err(NGError::NetworkAdmission(
+                    ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
                 ))
             ));
         } else {
@@ -317,8 +317,8 @@ async fn native_total_deadline_and_partial_timeout_do_not_renew_per_station(
         .await;
         assert!(matches!(
             result,
-            Err(NGError::WebError(
-                ng_gateway_error::web::WebError::RequestTimeout
+            Err(NGError::NetworkAdmission(
+                ng_gateway_domain::error::network::NetworkAdmissionError::Deadline(_)
             ))
         ));
         assert_eq!(peer.finish().await?["client_address_retired"], true);
@@ -354,8 +354,8 @@ async fn native_cancellation_stops_pending_receive_and_releases_original_budget(
     observed?;
     assert!(matches!(
         result,
-        Err(NGError::WebError(
-            ng_gateway_error::web::WebError::ServiceUnavailable
+        Err(NGError::NetworkAdmission(
+            ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
         ))
     ));
     assert_eq!(original.used_bytes(), baseline);
@@ -381,8 +381,8 @@ async fn native_receiving_refusal_precedes_send_and_same_domain_recovers(
             .ok_or("pressure admission")?;
         assert!(matches!(
             Client::read_in(&context, "wlan0", settings, peer.path()?).await,
-            Err(NGError::WebError(
-                ng_gateway_error::web::WebError::TooManyRequests
+            Err(NGError::NetworkAdmission(
+                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
             ))
         ));
         assert!(!peer.directory.path().join("entered").exists());
@@ -415,8 +415,8 @@ async fn native_original_arrival_and_absence_do_not_create_a_new_deadline(
             peer.path()?
         )
         .await,
-        Err(NGError::WebError(
-            ng_gateway_error::web::WebError::RequestTimeout
+        Err(NGError::NetworkAdmission(
+            ng_gateway_domain::error::network::NetworkAdmissionError::Deadline(_)
         ))
     ));
     assert!(!peer.directory.path().join("entered").exists());

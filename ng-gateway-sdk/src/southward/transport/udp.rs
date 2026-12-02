@@ -14,17 +14,14 @@ pub struct MeteredUdpSocket {
 }
 
 impl MeteredUdpSocket {
-    #[inline]
     pub fn new(inner: tokio::net::UdpSocket, meter: Arc<dyn SouthwardTransportMeter>) -> Self {
         Self { inner, meter }
     }
 
-    #[inline]
     pub fn into_inner(self) -> UdpSocket {
         self.inner
     }
 
-    #[inline]
     pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> IoResult<usize> {
         let n = self.inner.send_to(buf, target).await?;
         if n > 0 {
@@ -33,7 +30,6 @@ impl MeteredUdpSocket {
         Ok(n)
     }
 
-    #[inline]
     pub async fn recv_from(&self, buf: &mut [u8]) -> IoResult<(usize, SocketAddr)> {
         let (n, addr) = self.inner.recv_from(buf).await?;
         if n > 0 {

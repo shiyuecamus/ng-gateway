@@ -1,0 +1,3 @@
+[workspace]
+members = ["models", "store"]
+resolver = "3"

@@ -1,9 +1,11 @@
 //! Concrete SQLite text, JSON, date and time-parameter primitives for selected DTO reads.
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_runtime::admission::{ByteLease, DataLease};
-use ng_gateway_runtime::allocation::Shared;
-use sea_orm::prelude::DateTimeUtc;
+use ng_gateway_domain::error::storage::StorageError;
+use ng_gateway_runtime::{
+    admission::{ByteLease, DataLease},
+    allocation::Shared,
+};
 use sea_orm::{
+    prelude::DateTimeUtc,
     sqlx::{self, sqlite::SqliteRow, Row, Sqlite, Type, TypeInfo, ValueRef},
     DbErr, QueryResult, RuntimeErr,
 };
@@ -12,7 +14,7 @@ use std::fmt;
 /// Original SQLite field failures or refused text backing for selected DTO reads.
 pub(crate) enum TextError {
     /// Preserve the original storage error without formatting a replacement string.
-    Storage(StorageError),
+    Database(DbErr),
     /// The original byte domain or fallible text allocation refused admission.
     Capacity,
 }
@@ -20,7 +22,7 @@ impl TextError {
     /// Identify only the native missing-column exception accepted by SeaORM Option<T>.
     pub(crate) fn is_column_missing(&self) -> bool {
         match self {
-            Self::Storage(StorageError::DBError(DbErr::Query(RuntimeErr::SqlxError(error)))) => {
+            Self::Database(DbErr::Query(RuntimeErr::SqlxError(error))) => {
                 matches!(error.as_ref(), sqlx::Error::ColumnNotFound(_))
             }
             _ => false,
@@ -30,7 +32,7 @@ impl TextError {
 
 impl From<DbErr> for TextError {
     fn from(error: DbErr) -> Self {
-        Self::Storage(error.into())
+        Self::Database(error)
     }
 }
 fn database(error: sqlx::Error) -> TextError {
@@ -76,7 +78,7 @@ pub(crate) fn json<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a 
 }
 /// Keep the native serde error attached to its original SQL column.
 pub(crate) fn json_error(column: &str, error: serde_json::Error) -> StorageError {
-    StorageError::DBError(DbErr::Query(RuntimeErr::SqlxError(
+    StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
         sqlx::Error::ColumnDecode {
             index: format!("{column:?}"),
             source: Box::new(error),

@@ -1,10 +1,10 @@
 //! Bounded, monotonic login admission before expensive password verification.
 use chrono::Utc;
-use ng_gateway_error::auth::AuthError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         login_admission::LoginAdmissionQuotaSnapshot, QuotaAmount, QuotaUsage,
     },
+    error::auth::AuthError,
     settings::LoginAdmissionQuotaLimits,
 };
 use std::{

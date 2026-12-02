@@ -1,0 +1,19 @@
+[package]
+name = "fixture-model"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+connect = ["dep:codec"]
+
+[dependencies]
+syntax-probe = { path = "../macro" }
+
+[target.'cfg(unix)'.dependencies]
+codec = { package = "fixture-helper", path = "../helper", optional = true }
+
+[dev-dependencies]
+fixture-runtime = { path = "../runtime" }
+
+[build-dependencies]
+host_tools = { package = "fixture-host-tool", path = "../host" }

@@ -250,12 +250,8 @@ impl UiArtifactStore {
         // CommitUncertain after making exactly this identity visible.
         let object = root.open_dir_nofollow(format!("objects/{id}"))?;
         self.sync_tree(&object, 0, &mut 0)?;
-        root.open_dir_nofollow("objects")?
-            .into_std_file()
-            .sync_all()?;
-        root.open_dir_nofollow("manifests")?
-            .into_std_file()
-            .sync_all()?;
+        Self::sync_directory(&root.open_dir_nofollow("objects")?)?;
+        Self::sync_directory(&root.open_dir_nofollow("manifests")?)?;
         if previous != Some(id) {
             let mut pointer = tempfile::NamedTempFile::new_in(&self.root)?;
             writeln!(pointer, "{id}")?;
@@ -266,9 +262,9 @@ impl UiArtifactStore {
         }
         #[cfg(test)]
         let completion = faults::check(faults::Point::SelectionReplaced)
-            .and_then(|()| root.into_std_file().sync_all());
+            .and_then(|()| Self::sync_directory(&root));
         #[cfg(not(test))]
-        let completion = root.into_std_file().sync_all();
+        let completion = Self::sync_directory(&root);
         completion.map_err(|source| UiArtifactError::CommitUncertain { id, source })?;
         Ok(verified)
     }
@@ -325,15 +321,13 @@ impl UiArtifactStore {
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
-        self.validate_store()?.into_std_file().sync_all()?;
-        Self::open_directory(
-            self.root
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?
-        .into_std_file()
-        .sync_all()?;
+        Self::sync_directory(&self.validate_store()?)?;
+        let parent = self
+            .root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Self::sync_directory(&Self::open_directory(parent)?)?;
         Ok(())
     }
 
@@ -496,8 +490,20 @@ impl UiArtifactStore {
                     .sync_all()?;
             }
         }
-        directory.try_clone()?.into_std_file().sync_all()?;
+        Self::sync_directory(directory)?;
         Ok(())
+    }
+
+    fn sync_directory(directory: &Dir) -> io::Result<()> {
+        // Reopen the retained directory with a descriptor that supports syncing.
+        #[cfg(unix)]
+        {
+            directory.open(".")?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            directory.try_clone()?.into_std_file().sync_all()
+        }
     }
 
     /// Completely verify an immutable object independently of CURRENT.
@@ -611,9 +617,7 @@ impl UiArtifactStore {
             .map_err(|error| error.error)?;
         #[cfg(test)]
         faults::check(faults::Point::ManifestInstalled)?;
-        Self::open_directory(&self.root.join("manifests"))?
-            .into_std_file()
-            .sync_all()?;
+        Self::sync_directory(&Self::open_directory(&self.root.join("manifests"))?)?;
         Ok(())
     }
 

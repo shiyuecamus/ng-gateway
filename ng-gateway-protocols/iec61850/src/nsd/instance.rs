@@ -6,11 +6,13 @@ use super::{
     set::{Limits, NamespaceSet},
     Definition, Error, Kind,
 };
-use crate::engineering::{
-    BasicType, DataNode, EnumValue, FunctionalConstraint, LogicalNode, MmsScalar, NodeKind,
-    ValueType,
+use crate::{
+    engineering::{
+        BasicType, DataNode, EnumValue, FunctionalConstraint, LogicalNode, MmsScalar, NodeKind,
+        ValueType,
+    },
+    mms::data::{AccessResult, Data},
 };
-use crate::mms::data::{AccessResult, Data};
 use std::mem::size_of;
 
 /// Exact declaration context is supplied only by the complete LN compiler.

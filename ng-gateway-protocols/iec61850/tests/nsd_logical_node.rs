@@ -3,7 +3,7 @@
 use ng_proto_iec61850::{
     engineering::{
         directory::{Page, Stream},
-        namespace::coverage::{Limits as NamespaceLimits, Selection},
+        namespace::coverage::{Limits as NamespaceLimits, Position, Selection},
         observation::{Fcd, Input, Limits as ObservationLimits, Variables},
         work::Work,
         FunctionalConstraint, Model,
@@ -14,9 +14,9 @@ use ng_proto_iec61850::{
     },
     nsd::{
         namespace::Rules,
-        presence::RuleSet,
+        presence::{Assessment, RuleSet, Usage},
         set::{Limits as SetLimits, NamespaceSet},
-        Document, Error, Limits, Role,
+        Document, Error, Kind, Limits, Role,
     },
     scl::{Document as SclDocument, Limits as SclLimits},
 };
@@ -909,9 +909,6 @@ fn different_ln_namespace_owner_requires_the_scoped_attribute() -> Result<(), Bo
 #[test]
 fn concrete_sdo_namespace_conditions_use_each_override_and_exact_import_owner(
 ) -> Result<(), Box<dyn StdError>> {
-    use ng_proto_iec61850::{
-        engineering::namespace::coverage::Position, nsd::presence::Assessment,
-    };
     let xml = ORIGINAL
         .replace("</BasicTypes>", r#"<BasicType name="INT32"/></BasicTypes>"#)
         .replace("</FunctionalConstraints>", r#"<FunctionalConstraint abbreviation="CF"/></FunctionalConstraints>"#)
@@ -1054,10 +1051,6 @@ fn concrete_sdo_namespace_conditions_use_each_override_and_exact_import_owner(
 #[test]
 fn complete_cdc_ln_context_preserves_mandatory_forbidden_and_standalone_unknown(
 ) -> Result<(), Box<dyn StdError>> {
-    use ng_proto_iec61850::nsd::{
-        presence::{Assessment, Usage},
-        Kind,
-    };
     let source = ORIGINAL.replace("<PresenceCondition name=\"O\"/>", "<PresenceCondition name=\"O\"/><PresenceCondition name=\"MFln0\"/>")
         .replace("name=\"ldNs\" type=\"VisString255\" fc=\"EX\"/>", "name=\"ldNs\" type=\"VisString255\" fc=\"EX\" presCond=\"MFln0\"/>")
         .replace("<LNClasses>", "<LNClasses><LNClass name=\"LLN0\"><DataObject name=\"NamPlt\" type=\"LPL\"/></LNClass>");

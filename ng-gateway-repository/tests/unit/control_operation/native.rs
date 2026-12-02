@@ -2,7 +2,7 @@
 //! No route, authority, Session, registration, or physical protocol case is invoked.
 
 use super::*;
-use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
+use ng_gateway_runtime::admission::{native::NativeJoinScope, task::TaskSet, ByteBudget};
 use sea_orm::{
     sqlx::{
         sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -20,7 +20,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{runtime::Handle, sync::Notify, time::timeout};
+use tokio::{
+    runtime::{Builder, Handle},
+    sync::Notify,
+    time::timeout,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const DEADLOCK_GUARD: Duration = Duration::from_secs(10);
@@ -32,13 +36,37 @@ struct Fixture {
     db: DatabaseConnection,
     native: NativeJoinScope,
     native_budget: ByteBudget,
+    native_scope_bytes: usize,
     rows: ByteBudget,
 }
 
 impl Fixture {
-    async fn new() -> TestResult<Self> {
+    fn run(test: impl AsyncFnOnce(Self) -> TestResult) -> TestResult {
         let native_budget = ByteBudget::try_new(8 * 1024 * 1024)?;
-        let native = NativeJoinScope::new(&Handle::current(), &native_budget, 1)?;
+        let baseline = native_budget.used_bytes();
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(async {
+            let fixture = Self::new(runtime.handle(), &native_budget).await?;
+            test(fixture).await
+        });
+        // Pool close drains connections and permits. SQLx's return task can still
+        // hold the pool's options after handing back its permit.
+        runtime.shutdown_timeout(DEADLOCK_GUARD);
+        result?;
+        assert_eq!(native_budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    async fn new(runtime: &Handle, native_budget: &ByteBudget) -> TestResult<Self> {
+        const CAPACITY: usize = 1;
+        let native = NativeJoinScope::new(runtime, native_budget, CAPACITY)?;
+        let native_scope_bytes = native_budget
+            .used_bytes()
+            .checked_sub(TaskSet::<io::Result<()>>::storage_bytes(CAPACITY)?)
+            .ok_or("native scope receipt is smaller than its admitted registry")?;
         let rows = ByteBudget::try_new(2 * 1024 * 1024)?;
         let options = "sqlite::memory:"
             .parse::<SqliteConnectOptions>()?
@@ -61,33 +89,43 @@ impl Fixture {
         Ok(Self {
             db: SqlxSqliteConnector::from_sqlx_sqlite_pool(pool),
             native,
-            native_budget,
+            native_budget: native_budget.clone(),
+            native_scope_bytes,
             rows,
         })
     }
 
-    async fn close(self) -> TestResult {
+    /// Join every native owner before allowing any retained row to outlive the pool.
+    async fn retire(self) -> TestResult<ByteBudget> {
         let Self {
             db,
             native,
             native_budget,
+            native_scope_bytes,
             rows,
         } = self;
         let closed = db.close().await;
         let joined = native.shutdown().await;
-        drop(native);
         closed?;
         joined?;
+        assert_eq!(native_budget.used_bytes(), native_scope_bytes);
+        drop(native);
+        Ok(rows)
+    }
+
+    async fn close(self) -> TestResult {
+        let rows = self.retire().await?;
         assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
-        assert_eq!(native_budget.used_bytes(), ByteBudget::control_bytes()?);
         Ok(())
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn audit_arguments_preserve_transaction_visibility_exec_error_and_reused_bindings(
-) -> TestResult {
-    let fixture = Fixture::new().await?;
+#[test]
+fn audit_arguments_preserve_transaction_visibility_exec_error_and_reused_bindings() -> TestResult {
+    Fixture::run(verify_transaction_audit)
+}
+
+async fn verify_transaction_audit(fixture: Fixture) -> TestResult {
     let original = ByteBudget::try_new(2 * 1024 * 1024)?;
     let baseline = original.used_bytes();
     let receiving = Shared::try_new(&original, || {
@@ -197,9 +235,12 @@ impl Drop for ReleaseGate {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn audit_argument_receipt_survives_waiter_abort_until_native_reset_and_join() -> TestResult {
-    let fixture = Fixture::new().await?;
+#[test]
+fn audit_argument_receipt_survives_waiter_abort_until_native_reset_and_join() -> TestResult {
+    Fixture::run(verify_aborted_audit)
+}
+
+async fn verify_aborted_audit(fixture: Fixture) -> TestResult {
     let transaction = fixture.db.begin().await?;
     let original = ByteBudget::try_new(2 * 1024 * 1024)?;
     let baseline = original.used_bytes();
@@ -358,25 +399,24 @@ async fn audit_argument_receipt_survives_waiter_abort_until_native_reset_and_joi
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn audit_read_arguments_survive_waiter_abort_until_native_reset_and_join() -> TestResult {
-    read_arguments_abort(false, false).await
+#[test]
+fn audit_read_arguments_survive_waiter_abort_until_native_reset_and_join() -> TestResult {
+    Fixture::run(async |fixture| read_arguments_abort(fixture, false, false).await)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn audit_all_arguments_survive_waiter_abort_until_native_reset_and_join() -> TestResult {
-    read_arguments_abort(true, false).await
+#[test]
+fn audit_all_arguments_survive_waiter_abort_until_native_reset_and_join() -> TestResult {
+    Fixture::run(async |fixture| read_arguments_abort(fixture, true, false).await)
 }
 
 /// The Driver ORM SQL and arguments remain admitted until their actual native reset after abort.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn owned_sql_arguments_survive_waiter_abort_until_native_reset_and_join() -> TestResult {
-    read_arguments_abort(false, true).await
+#[test]
+fn owned_sql_arguments_survive_waiter_abort_until_native_reset_and_join() -> TestResult {
+    Fixture::run(async |fixture| read_arguments_abort(fixture, false, true).await)
 }
 
 /// Both concrete helpers retain actual native bindings through the same gated SQLite reset.
-async fn read_arguments_abort(all: bool, owned: bool) -> TestResult {
-    let fixture = Fixture::new().await?;
+async fn read_arguments_abort(fixture: Fixture, all: bool, owned: bool) -> TestResult {
     let transaction = fixture.db.begin().await?;
     let original = ByteBudget::try_new(2 * 1024 * 1024)?;
     let baseline = original.used_bytes();
@@ -560,9 +600,12 @@ async fn read_arguments_abort(all: bool, owned: bool) -> TestResult {
 }
 
 /// Native all-row reads keep original query errors and row order without invoking a business writer.
-#[tokio::test]
-async fn audit_all_reads_preserve_rows_and_original_query_error() -> TestResult {
-    let fixture = Fixture::new().await?;
+#[test]
+fn audit_all_reads_preserve_rows_and_original_query_error() -> TestResult {
+    Fixture::run(verify_read_error)
+}
+
+async fn verify_read_error(fixture: Fixture) -> TestResult {
     let original = ByteBudget::try_new(2 * 1024 * 1024)?;
     let receipt = Shared::try_new(&original, || {
         DataLease::from(ByteLease::new(original.clone()))
@@ -611,9 +654,12 @@ async fn audit_all_reads_preserve_rows_and_original_query_error() -> TestResult 
 }
 
 /// Array refusal must drain actual work; native rows and their paid array can outlive the pool.
-#[tokio::test]
-async fn audit_all_array_refusal_recovers_and_rows_retain_native_and_array_backing() -> TestResult {
-    let fixture = Fixture::new().await?;
+#[test]
+fn audit_all_array_refusal_recovers_and_rows_retain_native_and_array_backing() -> TestResult {
+    Fixture::run(verify_retained_row_array)
+}
+
+async fn verify_retained_row_array(fixture: Fixture) -> TestResult {
     let original = ByteBudget::try_new(2 * 1024 * 1024)?;
     let baseline = original.used_bytes();
     let receipt = Shared::try_new(&original, || {
@@ -638,18 +684,7 @@ async fn audit_all_array_refusal_recovers_and_rows_retain_native_and_array_backi
     assert_eq!(receipt.bytes(), 0);
     drop(receipt);
     transaction.rollback().await?;
-    let Fixture {
-        db,
-        native,
-        native_budget,
-        rows: row_budget,
-    } = fixture;
-    let closed = db.close().await;
-    let joined = native.shutdown().await;
-    closed?;
-    joined?;
-    drop(native);
-    assert_eq!(native_budget.used_bytes(), ByteBudget::control_bytes()?);
+    let row_budget = fixture.retire().await?;
     assert!(row_budget.used_bytes() > ByteBudget::control_bytes()?);
     assert!(original.used_bytes() > baseline);
     assert_eq!(rows[0].try_get::<String>("", "note")?.len(), 64 * 1024);

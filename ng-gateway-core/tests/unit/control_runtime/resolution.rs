@@ -1,10 +1,10 @@
 //! Pure snapshot/ownership cases only; no resolution, Session, registration or control workflow.
 use super::*;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::driver::DriverArtifactIdentity,
     enums::common::{OsArch, OsType},
 };
-use ng_gateway_sdk::{southward::types::DataType, value::binary::BinaryValue};
+use ng_gateway_models::value::{binary::BinaryValue, data_type::DataType};
 use std::error::Error;
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
@@ -218,13 +218,11 @@ fn snapshot_refusals_recover_and_point_handoff_rejects_reconstructed_capabilitie
         .into_backing(&receiving)
         .transfer(&receiving)?;
     let source = json!("wire-payload");
-    let logical = NGValue::receive_json_scalar(DataType::String, &source, &original)?
+    let logical = PointLogical::receive(JsonScalar::new(DataType::String, &source), &original)?
         .ok_or("logical value")?;
-    let wire = logical.clone();
-    assert!(logical.shares_backing(&wire));
-    PointLogical::Received(logical)
-        .into_backing(&receiving)
-        .transfer(&receiving)?;
+    let wire = logical.value().clone();
+    assert!(logical.value().shares_backing(&wire));
+    logical.into_backing(&receiving).transfer(&receiving)?;
     assert!(receiving.bytes() >= 12);
     drop(wire);
     drop(same_domain);

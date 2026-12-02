@@ -23,31 +23,26 @@ pub struct MeteredStream<T> {
 }
 
 impl<T> MeteredStream<T> {
-    #[inline]
     pub fn new(inner: T, meter: Arc<dyn SouthwardTransportMeter>) -> Self {
         Self { inner, meter }
     }
 
-    #[inline]
     pub fn into_inner(self) -> T {
         self.inner
     }
 
     /// Borrow the inner transport by shared reference.
-    #[inline]
     pub fn inner_ref(&self) -> &T {
         &self.inner
     }
 
     /// Borrow the inner transport by mutable reference.
-    #[inline]
     pub fn inner_mut(&mut self) -> &mut T {
         &mut self.inner
     }
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for MeteredStream<T> {
-    #[inline]
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -67,7 +62,6 @@ impl<T: AsyncRead + Unpin> AsyncRead for MeteredStream<T> {
 }
 
 impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
-    #[inline]
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -83,17 +77,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
         poll
     }
 
-    #[inline]
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
-    #[inline]
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 
-    #[inline]
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -109,7 +100,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredStream<T> {
         poll
     }
 
-    #[inline]
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
     }

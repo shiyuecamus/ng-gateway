@@ -1,6 +1,6 @@
 //! Fixed output receivers and real process-group retirement for one accepted probe.
 
-use ng_gateway_error::network::{ProbeFault, ProbeReason};
+use ng_gateway_domain::error::network::{ProbeFault, ProbeReason};
 use ng_gateway_runtime::admission::output::Output;
 use nix::{
     errno::Errno,

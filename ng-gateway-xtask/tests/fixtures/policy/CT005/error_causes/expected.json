@@ -1,0 +1,9 @@
+[
+  { "implementation": "impl From<JournalFault> for Erased", "source": "JournalFault", "unit": true, "error": true, "severity": "hard" },
+  { "implementation": "impl From<JournalFault> for OperationFault", "source": "JournalFault", "unit": false, "error": true, "severity": null },
+  { "implementation": "impl From<Signal> for ()", "source": "Signal", "unit": true, "error": false, "severity": null },
+  { "implementation": "impl<E: Error + 'static> From<Wrapped<E>> for ()", "source": "Wrapped", "unit": true, "error": true, "severity": "hard" },
+  { "implementation": "impl From<JournalFault> for TextFault", "source": "JournalFault", "unit": false, "error": true, "display_only": true, "severity": "hard" },
+  { "implementation": "impl From<Box<dyn Error>> for TextFault", "source": "Box", "unit": false, "error": false, "boxed_error": true, "display_only": true, "severity": "hard" },
+  { "implementation": "impl From<JournalFault> for DiagnosticFault", "source": "JournalFault", "unit": false, "error": true, "display_only": false, "severity": null }
+]

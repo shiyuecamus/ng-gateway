@@ -2,30 +2,32 @@
 
 use super::{
     list_tests::{receiving, web_owner, OwnedSystem, TestResult},
+    projection::ControlOperationResponse,
     read_tests::{bytes, occupy},
     submit_response,
 };
+use crate::response::{error::WebError, handler::RetainResponse, WebResponse, WebResult};
 use actix_web::{http::StatusCode, test, Responder, ResponseError};
 use chrono::{DateTime, Utc};
-use ng_gateway_error::{web::WebError, NGError, WebResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::control::ControlOperation,
+    error::NGError,
     json_copy::{self, CopyError},
-    web::{input::RequestInput, WebResponse},
+    web::input::RequestInput,
+};
+use ng_gateway_models::control::{
+    binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+    state::ControlOperationState,
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, DataLease},
     allocation::Shared,
 };
-use ng_gateway_sdk::{
-    control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
-    control_operation::ControlOperationState,
-};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{io, mem::size_of, time::Duration};
 use uuid::Uuid;
 
-type Reply = RequestInput<WebResult<WebResponse<ControlOperation>>>;
+type Reply = RequestInput<WebResult<WebResponse<ControlOperationResponse>>>;
 
 /// Build the actual native parser failure with its original receiving responsibility.
 fn received_json_error(receiving: &Shared<DataLease>, input: &[u8]) -> TestResult<NGError> {
@@ -44,7 +46,7 @@ fn assert_error_wire(
 ) -> TestResult {
     let expected_wire = serde_json::to_vec(&expected)?;
     let request = test::TestRequest::get().to_http_request();
-    let response = reply.respond_to(&request);
+    let response = reply.retain_response().respond_to(&request);
     assert_eq!(response.status(), expected.status_code());
     assert!(response
         .head()
@@ -192,7 +194,34 @@ async fn submit_preserves_other_mappings_and_complete_operation_wire() -> TestRe
     let input = receiving(&owner)?;
     let value = operation(input.storage_credit())?;
     let principal = value.principal.as_ptr();
-    let expected = serde_json::to_vec(&WebResponse::ok(&value))?;
+    let expected = serde_json::to_value(WebResponse::ok(json!({
+        "operation_id": value.operation_id,
+        "principal": "user:17",
+        "scope": "control",
+        "idempotency_key": "response-only-key",
+        "client_request": {"text": "界\n", "same": 1},
+        "fingerprint": format!("{:064x}", 1),
+        "completion_fingerprint": null,
+        "cancellation": null,
+        "target_snapshot": null,
+        "channel_id": 1,
+        "device_id": 2,
+        "authority_binding_revision": "9223372036854775807",
+        "binding": {
+            "authority_id": Uuid::from_u128(1),
+            "footprints": [{"kind": "wholeAuthority"}],
+            "requires_termination": false,
+            "requires_release": false
+        },
+        "configuration_revision": "9223372036854775807",
+        "deadline": value.deadline,
+        "state": "failedBeforeDispatch",
+        "phase": null,
+        "phase_mask": 0,
+        "event_count": "2",
+        "created_at": value.created_at,
+        "updated_at": value.updated_at
+    })))?;
     let before = input.storage_credit().bytes();
     let reply = submit_response(input.map(|()| Ok(value)));
     let data = reply
@@ -201,12 +230,14 @@ async fn submit_preserves_other_mappings_and_complete_operation_wire() -> TestRe
         .data
         .as_ref()
         .ok_or_else(|| io::Error::other("operation absent"))?;
-    assert_eq!(data.principal.as_ptr(), principal);
+    assert_eq!(data.0.principal.as_ptr(), principal);
     assert_eq!(reply.storage_credit().bytes(), before);
-    let response = reply.respond_to(&test::TestRequest::get().to_http_request());
+    let response = reply
+        .retain_response()
+        .respond_to(&test::TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
-    assert_eq!(body.as_ref(), expected.as_slice());
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, expected);
     let alias = body.clone();
     let retained = original.used_bytes();
     drop(body);
@@ -238,7 +269,9 @@ async fn submit_error_receiving_and_output_refuse_then_recover() -> TestResult {
         assert!(matches!(&*reply, Err(WebError::TooManyRequests)));
         assert_eq!(reply.storage_credit().bytes(), before);
         drop(pressure);
-        let response = reply.respond_to(&test::TestRequest::get().to_http_request());
+        let response = reply
+            .retain_response()
+            .respond_to(&test::TestRequest::get().to_http_request());
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
             response.headers().get("Retry-After").map(|v| v.as_bytes()),
@@ -254,7 +287,9 @@ async fn submit_error_receiving_and_output_refuse_then_recover() -> TestResult {
     let reply = submit_response(input.map(|()| Err(error)));
     assert!(matches!(&*reply, Err(WebError::InternalError(_))));
     let pressure = occupy(&original)?;
-    let response = reply.respond_to(&test::TestRequest::get().to_http_request());
+    let response = reply
+        .retain_response()
+        .respond_to(&test::TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(response);
     drop(pressure);

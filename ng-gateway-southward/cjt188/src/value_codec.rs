@@ -1,13 +1,17 @@
 //! Exact native-field to SDK projection; unit normalization and explicit timezone stay here.
 
 use crate::types::Cjt188Point;
-use ng_gateway_sdk::sample::time::SourceTimeStatus;
+use ng_gateway_models::{
+    sample::{
+        time::SourceTimeStatus, Freshness, PointSample, QualityValidity, RawQuality,
+        SampleUpdateKind,
+    },
+    value::{data_type::DataType, text::BoundedText, NGValue},
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    sample::{Freshness, PointSample, QualityValidity, RawQuality, SampleUpdateKind},
-    southward::{codec::ValueCodec, types::DataType, RuntimePoint},
+    southward::{codec::ValueCodec, RuntimePoint},
     transform::Transform,
-    value::{text::BoundedText, NGValue},
 };
 use ng_proto_cjt188::{
     record::{Field, FixedUnit, Format, Observation, Value},
@@ -86,7 +90,7 @@ impl From<PreparedWire<'_>> for NGValue {
             PreparedWire::Scalar(value) => value,
             PreparedWire::Text(value) => Self::String(Arc::from(value)),
             PreparedWire::Binary(value) => {
-                Self::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(&value))
+                Self::Binary(ng_gateway_models::value::binary::BinaryValue::from(&value))
             }
         }
     }

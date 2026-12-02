@@ -1,5 +1,6 @@
 //! Original-domain receiving for NetworkManager wire replies and pending settings recovery.
 
+use ng_gateway_domain::error::NGError;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
@@ -33,18 +34,18 @@ impl<T: Type + DeserializeOwned> NativeReply<T> {
     pub(super) fn receive(
         original: &ByteBudget,
         body: &zbus::message::Body,
-    ) -> ng_gateway_error::NGResult<Option<Self>> {
+    ) -> ng_gateway_domain::error::NGResult<Option<Self>> {
         match Self::decode(original, body.data(), body.signature()) {
             Ok(value) => Ok(Some(value)),
             Err(DecodeFailure::Native(_)) => Ok(None),
-            Err(DecodeFailure::Capacity) => {
-                Err(super::input_failure(io::ErrorKind::OutOfMemory.into()))
-            }
+            Err(DecodeFailure::Capacity) => Err(NGError::network_admission(
+                io::ErrorKind::OutOfMemory.into(),
+            )),
         }
     }
 
     /// Validate the exact native type, count through the official seed without a DOM, then decode.
-    fn decode(
+    pub(super) fn decode(
         original: &ByteBudget,
         data: &Data<'_, '_>,
         signature: &Signature,
@@ -260,16 +261,16 @@ impl SettingsReply {
     pub(super) fn receive(
         original: &ByteBudget,
         body: &zbus::message::Body,
-    ) -> ng_gateway_error::NGResult<Option<Self>> {
+    ) -> ng_gateway_domain::error::NGResult<Option<Self>> {
         match Self::decode(original, body.data(), body.signature()) {
             Ok(settings) => Ok(Some(settings)),
             Err(DecodeFailure::Native(error)) => {
                 drop(error);
                 Ok(None)
             }
-            Err(DecodeFailure::Capacity) => {
-                Err(super::input_failure(io::ErrorKind::OutOfMemory.into()))
-            }
+            Err(DecodeFailure::Capacity) => Err(NGError::network_admission(
+                io::ErrorKind::OutOfMemory.into(),
+            )),
         }
     }
 
@@ -310,7 +311,7 @@ impl SettingsReply {
     pub(super) fn receive_reserved(
         receiving: Shared<DataLease>,
         body: &zbus::message::Body,
-    ) -> ng_gateway_error::NGResult<Option<ReservedSettings>> {
+    ) -> ng_gateway_domain::error::NGResult<Option<ReservedSettings>> {
         let mut scope = Scope {
             credit: ByteLease::new(receiving.budget().clone()),
             receiving: Some(&receiving),
@@ -328,7 +329,9 @@ impl SettingsReply {
         })();
         if let Err(error) = prepare {
             return if scope.refused {
-                Err(super::input_failure(io::ErrorKind::OutOfMemory.into()))
+                Err(NGError::network_admission(
+                    io::ErrorKind::OutOfMemory.into(),
+                ))
             } else {
                 drop(error);
                 Ok(None)
@@ -486,8 +489,8 @@ mod native_input_tests {
             .ok_or("reply pressure")?;
         assert!(matches!(
             NativeReply::<OwnedVariant>::receive(&original, &message.body()),
-            Err(ng_gateway_error::NGError::WebError(
-                ng_gateway_error::web::WebError::TooManyRequests
+            Err(ng_gateway_domain::error::NGError::NetworkAdmission(
+                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
             ))
         ));
         drop(pressure);
@@ -679,8 +682,8 @@ mod native_input_tests {
             .ok_or("body pressure fixture")?;
         assert!(matches!(
             SettingsReply::receive(&original, &body),
-            Err(ng_gateway_error::NGError::WebError(
-                ng_gateway_error::web::WebError::TooManyRequests
+            Err(ng_gateway_domain::error::NGError::NetworkAdmission(
+                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
             ))
         ));
         drop(pressure);

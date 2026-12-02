@@ -1,12 +1,12 @@
 //! Only selected sample ownership is exercised; no driver or protocol is started.
 use super::*;
+use ng_gateway_models::{
+    sample::{QualityValidity, RawQuality, TimeQuality},
+    value::{binary::BinaryValue, NGValue},
+};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Buffer, Shared},
-};
-use ng_gateway_sdk::{
-    sample::{QualityValidity, RawQuality, TimeQuality},
-    value::{binary::BinaryValue, NGValue},
 };
 use std::{error::Error, io};
 

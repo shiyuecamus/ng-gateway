@@ -1,100 +1,24 @@
 [package]
-edition = { workspace = true }
 name = "ng-gateway-models"
-publish = { workspace = true }
-version = { workspace = true }
-rust-version = { workspace = true }
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+description = "Shared Gateway values, samples, and clock provenance"
 
-# Local
-[dependencies.ng-gateway-utils]
-workspace = true
-[dependencies.ng-gateway-macros]
-workspace = true
-[dependencies.ng-gateway-error]
-workspace = true
-[dependencies.ng-gateway-sdk]
-version = "=0.0.0-boot"
+[dependencies]
+ng-gateway-error.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono = { version = "0.4.45", default-features = false, features = ["serde", "std"] }
+hex.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_repr.workspace = true
+thiserror.workspace = true
+uuid = { version = "1.28.0", features = ["serde"] }
 
-# Date and Time
-[dependencies.chrono]
-workspace = true
-
-# Actix Web
-[dependencies.actix-web]
-workspace = true
-[dependencies.validator]
-workspace = true
-
-# Asynchronous Runtime
-[dependencies.tokio]
-workspace = true
-[dependencies.tokio-util]
-workspace = true
-
-# ORM
-[dependencies.sea-orm]
-workspace = true
-[dependencies.sea-query]
-workspace = true
-
-
-# Async trait
-[dependencies.async-trait]
-workspace = true
-
-# Casbin
-
-# Downcast
-[dependencies.downcast-rs]
-workspace = true
-
-# System Information
-[dependencies.sysinfo]
-workspace = true
-
-# Lock-free Arc swap (used by runtime-tunable settings wrappers)
-[dependencies.arc-swap]
-workspace = true
-
-# Once Cell
-[dependencies.serde]
-workspace = true
-features = ["rc"]
-[dependencies.serde_json]
-workspace = true
-[dependencies.serde-aux]
-workspace = true
-[dependencies.serde_with]
-workspace = true
-[dependencies.serde_repr]
-workspace = true
-[dependencies.bytes]
-workspace = true
-
-# Configuration Management
-[dependencies.config]
-workspace = true
-
-# UUID
-[dependencies.uuid]
-workspace = true
-
-# Tracing
-[dependencies.tracing]
-workspace = true
-
-[dependencies.thiserror]
-workspace = true
-
-[dependencies.ng-gateway-ui-manifest]
-workspace = true
-
-[dependencies.ng-gateway-runtime]
-workspace = true
-
-[dependencies.rustls-pki-types]
-workspace = true
-
-[dependencies.fallible_collections]
-version = "=0.5.2"
-default-features = false
+[dev-dependencies]
+uuid = { version = "1.28.0", features = ["v4"] }

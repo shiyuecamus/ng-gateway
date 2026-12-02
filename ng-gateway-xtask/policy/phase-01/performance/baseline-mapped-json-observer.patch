@@ -1,0 +1,449 @@
+diff --git a/ng-gateway-northward/kafka/src/handle.rs b/ng-gateway-northward/kafka/src/handle.rs
+index d26d6fcd..00343abf 100644
+--- a/ng-gateway-northward/kafka/src/handle.rs
++++ b/ng-gateway-northward/kafka/src/handle.rs
+@@ -15,7 +15,10 @@ use ng_gateway_sdk::{
+     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+     error::{NorthwardError, NorthwardResult},
+     northward::{
+-        payload::{build_context, encode_uplink_payload, PayloadBuffer, UplinkEventKind},
++        payload::{
++            build_context, encode_uplink_payload, PayloadBuffer, UplinkEventKind,
++            UplinkPayloadConfig,
++        },
+         runtime_api::NorthwardRuntimeApi,
+         supervised::NorthwardHandle,
+         NorthwardData,
+@@ -245,14 +248,33 @@ impl NorthwardHandle for KafkaHandle {
+                 .saturating_sub(routing_bytes)
+                 .saturating_sub(property_bytes),
+         );
+-        encode_uplink_payload(
++        let sample = matches!(&mapping.payload, UplinkPayloadConfig::MappedJson { .. })
++            .then(|| {
++                crate::mapped_allocations::Sample::begin(
++                    self.app_id,
++                    &topic,
++                    ctx.ts.timestamp_millis(),
++                )
++            })
++            .transpose()
++            .map_err(|error| NorthwardError::RuntimeError {
++                reason: format!("Unable to begin mapping observation: {error}"),
++            })?;
++        let encoded = encode_uplink_payload(
+             &mapping.payload,
+             &ctx,
+             data.as_ref(),
+             &self.runtime,
+             &mut payload,
+-        )
+-        .map_err(NorthwardError::from)?;
++        );
++        if let Some(sample) = sample {
++            sample
++                .finish(encoded.is_ok())
++                .map_err(|error| NorthwardError::RuntimeError {
++                    reason: format!("Unable to finish mapping observation: {error}"),
++                })?;
++        }
++        encoded.map_err(NorthwardError::from)?;
+         let payload: Vec<u8> = payload.into();
+ 
+         let ts_ms = ctx.ts.timestamp_millis();
+diff --git a/ng-gateway-northward/kafka/src/lib.rs b/ng-gateway-northward/kafka/src/lib.rs
+index 7d48ea6a..96d1044e 100644
+--- a/ng-gateway-northward/kafka/src/lib.rs
++++ b/ng-gateway-northward/kafka/src/lib.rs
+@@ -9,6 +9,7 @@ mod consumer;
+ mod converter;
+ mod error;
+ mod handle;
++mod mapped_allocations;
+ mod metadata;
+ mod producer;
+ mod session;
+diff --git a/ng-gateway-sdk/src/northward/payload.rs b/ng-gateway-sdk/src/northward/payload.rs
+index bc934647..8bfa5f39 100644
+--- a/ng-gateway-sdk/src/northward/payload.rs
++++ b/ng-gateway-sdk/src/northward/payload.rs
+@@ -1,3 +1,6 @@
++#[path = "payload_observation.rs"]
++mod payload_observation;
++
+ use super::mapping::control::MappingControl;
+ use crate::{
+     northward::{
+@@ -337,8 +340,18 @@ pub fn encode_uplink_payload(
+             output,
+         ),
+         UplinkPayloadConfig::MappedJson { config, limits } => {
+-            let v = encode_mapped_json(ctx, data, config, limits)?;
+-            encode_mapped_output(v, data, output)
++            let mut observation = payload_observation::MappingObservation::new(ctx.app_id, data)
++                .map_err(serde_json::Error::io)?;
++            let mapped = encode_mapped_json(ctx, data, config, limits, &mut observation);
++            let mut measured = payload_observation::Output {
++                writer: output,
++                written: 0,
++            };
++            let result = mapped.and_then(|value| encode_mapped_output(value, data, &mut measured));
++            observation
++                .finish(result.is_ok(), measured.written)
++                .map_err(serde_json::Error::io)?;
++            result
+         }
+     }
+ }
+@@ -348,6 +361,7 @@ fn encode_mapped_json(
+     data: &NorthwardData,
+     cfg: &MappedJsonConfig,
+     limits: &MappingLimits,
++    observation: &mut payload_observation::MappingObservation,
+ ) -> Result<Value, EncodeError> {
+     limits.validate_config(cfg)?;
+     let rules: Vec<MappedRule> = cfg
+@@ -361,7 +375,10 @@ fn encode_mapped_json(
+         rules,
+         limits: limits.clone(),
+     };
+-    let compiled = CompiledMappedJson::compile(&spec, &ctx.control)?;
++    let clock = observation.start.map(|_| std::time::Instant::now());
++    let compiled = CompiledMappedJson::compile(&spec, &ctx.control);
++    observation.compiled(clock);
++    let compiled = compiled?;
+ 
+     let input = build_mapping_input(
+         ctx.plugin_type.as_ref(),
+diff --git a/ng-gateway-northward/kafka/src/mapped_allocations.rs b/ng-gateway-northward/kafka/src/mapped_allocations.rs
+new file mode 100644
+index 00000000..fb7824f3
+--- /dev/null
++++ b/ng-gateway-northward/kafka/src/mapped_allocations.rs
+@@ -0,0 +1,200 @@
++//! Observe allocator requests made by the isolated Kafka image's encoding thread.
++
++use std::{
++    alloc::{GlobalAlloc, Layout, System},
++    cell::Cell,
++    env,
++    fs::{File, OpenOptions},
++    io::{self, Cursor, Write},
++    sync::{
++        atomic::{AtomicU64, Ordering},
++        OnceLock,
++    },
++    time::Instant,
++};
++
++#[derive(Clone, Copy, Default)]
++struct Allocation {
++    calls: u64,
++    bytes: u64,
++}
++
++thread_local! {
++    static ACTIVE: Cell<Option<Allocation>> = const { Cell::new(None) };
++}
++
++static TRACE: OnceLock<io::Result<Option<File>>> = OnceLock::new();
++static START: OnceLock<Instant> = OnceLock::new();
++static SEQUENCE: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) struct Sample {
++    started: Option<Instant>,
++    app: i32,
++    route: u8,
++    timestamp_ms: i64,
++}
++
++impl Sample {
++    /// Start the counter on the original synchronous encoder thread.
++    pub(crate) fn begin(app: i32, topic: &str, timestamp_ms: i64) -> io::Result<Self> {
++        let destination = TRACE.get_or_init(|| {
++            env::var_os("NG_PHASE01_MAPPING_ALLOCATION_TRACE")
++                .map(|path| OpenOptions::new().append(true).open(path))
++                .transpose()
++        });
++        let Some(_) = destination
++            .as_ref()
++            .map_err(|error| io::Error::from(error.kind()))?
++        else {
++            return Ok(Self {
++                started: None,
++                app,
++                route: 0,
++                timestamp_ms,
++            });
++        };
++        let route = if topic.ends_with("-a") {
++            b'a'
++        } else if topic.ends_with("-b") {
++            b'b'
++        } else {
++            return Err(io::Error::other("unknown measured mapping topic"));
++        };
++        START.get_or_init(Instant::now);
++        let started = Instant::now();
++        ACTIVE
++            .try_with(|state| {
++                if state.get().is_some() {
++                    return Err(io::Error::other("mapping allocation scope already active"));
++                }
++                state.set(Some(Allocation::default()));
++                Ok(())
++            })
++            .map_err(io::Error::other)??;
++        Ok(Self {
++            started: Some(started),
++            app,
++            route,
++            timestamp_ms,
++        })
++    }
++
++    /// Retire the counter before formatting or writing the observation.
++    pub(crate) fn finish(self, succeeded: bool) -> io::Result<()> {
++        let Some(started) = self.started else {
++            return Ok(());
++        };
++        let elapsed = started.elapsed().as_nanos();
++        let counts = ACTIVE
++            .try_with(Cell::take)
++            .map_err(io::Error::other)?
++            .ok_or_else(|| {
++                io::Error::other("mapping allocation scope disappeared or overflowed")
++            })?;
++        let origin = START
++            .get()
++            .ok_or_else(|| io::Error::other("mapping observer clock disappeared"))?;
++        let file = TRACE
++            .get()
++            .and_then(|result| result.as_ref().ok())
++            .and_then(Option::as_ref)
++            .ok_or_else(|| io::Error::other("mapping allocation trace disappeared"))?;
++        let index = SEQUENCE.fetch_add(1, Ordering::Relaxed);
++        let mut row = [0u8; 192];
++        let mut writer = Cursor::new(row.as_mut_slice());
++        writeln!(
++            writer,
++            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
++            std::process::id(),
++            index,
++            self.app,
++            started.duration_since(*origin).as_nanos(),
++            elapsed,
++            counts.calls,
++            counts.bytes,
++            u8::from(succeeded),
++            char::from(self.route),
++            self.timestamp_ms
++        )?;
++        let length = writer.position() as usize;
++        let mut output = file;
++        output.write_all(&row[..length])
++    }
++}
++
++struct ObservedAllocator;
++
++impl ObservedAllocator {
++    fn record(pointer: *mut u8, bytes: usize) {
++        if pointer.is_null() || bytes == 0 {
++            return;
++        }
++        let _ = ACTIVE.try_with(|state| {
++            if let Some(previous) = state.get() {
++                state.set(
++                    previous
++                        .calls
++                        .checked_add(1)
++                        .zip(
++                            u64::try_from(bytes)
++                                .ok()
++                                .and_then(|value| previous.bytes.checked_add(value)),
++                        )
++                        .map(|(calls, bytes)| Allocation { calls, bytes }),
++                );
++            }
++        });
++    }
++}
++
++#[global_allocator]
++static ALLOCATOR: ObservedAllocator = ObservedAllocator;
++
++// SAFETY: Every request and retirement continues through the original Darwin System allocator.
++unsafe impl GlobalAlloc for ObservedAllocator {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        // SAFETY: The caller supplies the original valid allocation layout.
++        let result = unsafe { System.alloc(layout) };
++        Self::record(result, layout.size());
++        result
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        // SAFETY: The caller supplies the original valid allocation layout.
++        let result = unsafe { System.alloc_zeroed(layout) };
++        Self::record(result, layout.size());
++        result
++    }
++
++    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, bytes: usize) -> *mut u8 {
++        // SAFETY: The pointer stays with System and retains its exact original layout.
++        let result = unsafe { System.realloc(pointer, layout, bytes) };
++        Self::record(result, bytes);
++        result
++    }
++
++    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
++        // SAFETY: The caller supplies a live System allocation and its original layout.
++        unsafe { System.dealloc(pointer, layout) };
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Allocation, ACTIVE};
++    use std::{hint::black_box, io};
++
++    #[test]
++    fn actual_allocator_counts_within_current_thread() -> io::Result<()> {
++        assert!(ACTIVE.with(|scope| scope.get().is_none()));
++        ACTIVE.with(|scope| scope.set(Some(Allocation::default())));
++        let mut buffer = Vec::<u8>::new();
++        let result = buffer.try_reserve_exact(128);
++        black_box(&mut buffer);
++        let record = ACTIVE.with(|scope| scope.take());
++        result.map_err(io::Error::other)?;
++        let counted = record.ok_or_else(|| io::Error::other("Missing exact allocation witness"))?;
++        assert_eq!((counted.calls, counted.bytes), (1, 128));
++        Ok(())
++    }
++}
+diff --git a/ng-gateway-sdk/src/northward/payload_observation.rs b/ng-gateway-sdk/src/northward/payload_observation.rs
+new file mode 100644
+index 00000000..4db14c4f
+--- /dev/null
++++ b/ng-gateway-sdk/src/northward/payload_observation.rs
+@@ -0,0 +1,120 @@
++//! Capture the measured mapped encoder stages in isolated native benchmark images.
++
++use super::NorthwardData;
++use std::{
++    env,
++    fs::{File, OpenOptions},
++    io::{self, Cursor, Write},
++    sync::{
++        atomic::{AtomicU64, Ordering},
++        OnceLock,
++    },
++    time::Instant,
++};
++
++static DESTINATION: OnceLock<io::Result<Option<File>>> = OnceLock::new();
++static SEQUENCE: AtomicU64 = AtomicU64::new(0);
++
++pub(super) struct MappingObservation {
++    pub(super) start: Option<Instant>,
++    app: i32,
++    points: usize,
++    compilations: u8,
++    compile_ns: u128,
++}
++
++impl MappingObservation {
++    /// Begin before the actual configuration traversal or construction.
++    pub(super) fn new(app: i32, data: &NorthwardData) -> io::Result<Self> {
++        let destination = DESTINATION.get_or_init(|| {
++            env::var_os("NG_PHASE01_MAPPING_OBSERVATION")
++                .map(|path| OpenOptions::new().append(true).open(path))
++                .transpose()
++        });
++        let start = destination
++            .as_ref()
++            .map_err(|error| io::Error::from(error.kind()))?
++            .as_ref()
++            .map(|_| Instant::now());
++        let points = match data {
++            NorthwardData::Telemetry(data) => data.values.len(),
++            NorthwardData::Attributes(data) => {
++                data.client_attributes.len()
++                    + data.shared_attributes.len()
++                    + data.server_attributes.len()
++            }
++            _ => 0,
++        };
++        Ok(Self {
++            start,
++            app,
++            points,
++            compilations: 0,
++            compile_ns: 0,
++        })
++    }
++
++    /// Record the completed real compiler call even when it returned an error.
++    pub(super) fn compiled(&mut self, clock: Option<Instant>) {
++        if let Some(clock) = clock {
++            self.compilations += 1;
++            self.compile_ns += clock.elapsed().as_nanos();
++        }
++    }
++
++    /// Append the raw row after the real encoder finishes.
++    pub(super) fn finish(self, success: bool, written: usize) -> io::Result<()> {
++        let Some(start) = self.start else {
++            return Ok(());
++        };
++        let total_ns = start.elapsed().as_nanos();
++        let Some(destination) = DESTINATION
++            .get()
++            .and_then(|result| result.as_ref().ok())
++            .and_then(Option::as_ref)
++        else {
++            return Err(io::Error::other(
++                "mapping observation destination disappeared",
++            ));
++        };
++        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
++        let mut row = [0u8; 192];
++        let mut cursor = Cursor::new(row.as_mut_slice());
++        writeln!(
++            cursor,
++            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
++            std::process::id(),
++            sequence,
++            self.app,
++            self.points,
++            self.compilations,
++            self.compile_ns,
++            total_ns,
++            if success { written } else { 0 },
++        )?;
++        let length = cursor.position() as usize;
++        let mut file = destination;
++        file.write_all(&row[..length])
++    }
++}
++
++/// Count bytes accepted by the existing bounded output writer.
++pub(super) struct Output<'a, W> {
++    pub(super) writer: &'a mut W,
++    pub(super) written: usize,
++}
++
++impl<W: Write> Write for Output<'_, W> {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        let count = self.writer.write(bytes)?;
++        self.written = self
++            .written
++            .checked_add(count)
++            .ok_or_else(|| io::Error::other("encoder observation size overflow"))?;
++        Ok(count)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        self.writer.flush()
++    }
++}

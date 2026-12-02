@@ -1,37 +1,54 @@
 //! Host registration of immutable, process-resident southward artifacts.
 
 use dashmap::{mapref::entry::Entry, DashMap};
-use ng_gateway_common::log::{
-    control as log_control,
-    driver::{create_sink, ensure_ingest_started},
+use ng_gateway_common::log::{control as log_control, driver::create_sink};
+use ng_gateway_domain::{
+    domain::{
+        driver::DriverArtifactIdentity,
+        native_artifact::{DriverProbeInfo, NativeImageError, PluginKind},
+        system_settings::LogLevel,
+    },
+    enums::common::SourceType,
 };
-use ng_gateway_models::domain::{driver::DriverArtifactIdentity, system_settings::LogLevel};
+use ng_gateway_native::{
+    budget::HostBudgetProvider,
+    capability_manifest::CapabilityManifest,
+    factory::NativeFactory,
+    plugin_identity::resident::{ExpectedImage, NativeImageRegistry},
+};
 use ng_gateway_runtime::allocation::Shared;
-use ng_gateway_sdk::ffi::runtime::Bootstrap;
+#[cfg(test)]
+use ng_gateway_sdk::southward::DriverFactory;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    log::LogSink,
-    plugin_identity::{
-        resident::{ExpectedImage, NativeImageError, NativeImageRegistry},
-        PluginKind,
-    },
-    southward::{probe::DriverProbeInfo, DriverFactory},
+    ffi::abi::NG_STATUS_OK,
 };
-use std::{ffi::c_void, io, path::Path, sync::Arc};
+use std::{num::NonZeroU32, path::Path, sync::Arc};
+use tokio::runtime::Handle;
 
 type SetMaxLevel = unsafe extern "C" fn(u8) -> u32;
 
 /// One factory paired with the verified immutable artifact that created it.
 pub struct SouthwardRegistration {
-    factory: Shared<dyn DriverFactory>,
+    pub(super) factory: RegisteredFactory,
     identity: DriverArtifactIdentity,
     set_max_level: SetMaxLevel,
 }
+
+#[derive(Clone)]
+pub(super) enum RegisteredFactory {
+    Native(Shared<NativeRegistration>),
+    #[cfg(test)]
+    Linked(Shared<dyn DriverFactory>),
+}
+
+pub(super) struct NativeRegistration {
+    pub(super) factory: NativeFactory,
+    pub(super) capabilities: Arc<CapabilityManifest>,
+    _budget: HostBudgetProvider,
+}
+
 impl SouthwardRegistration {
-    /// Borrow the factory retained by the process-owned image runtime.
-    pub fn factory(&self) -> &Shared<dyn DriverFactory> {
-        &self.factory
-    }
     /// Return the actual loaded identity, rather than mutable registry metadata.
     pub fn identity(&self) -> &DriverArtifactIdentity {
         &self.identity
@@ -42,11 +59,11 @@ impl SouthwardRegistration {
         factory: Shared<dyn DriverFactory>,
         identity: DriverArtifactIdentity,
     ) -> Arc<Self> {
-        unsafe extern "C" fn fixture_level(_: u8) -> u32 {
+        extern "C" fn fixture_level(_: u8) -> u32 {
             0
         }
         Arc::new(Self {
-            factory,
+            factory: RegisteredFactory::Linked(factory),
             identity,
             set_max_level: fixture_level,
         })
@@ -61,11 +78,20 @@ pub type SouthwardRegistry = Arc<DashMap<i32, Arc<SouthwardRegistration>>>;
 pub struct SouthwardLoader {
     registry: SouthwardRegistry,
     images: Arc<NativeImageRegistry>,
+    host_runtime: Handle,
 }
 impl SouthwardLoader {
-    /// Construct a loader using the explicit startup residency policy.
-    pub fn new(registry: SouthwardRegistry, images: Arc<NativeImageRegistry>) -> Self {
-        Self { registry, images }
+    /// Bind native registrations to the original host log executor and residency policy.
+    pub fn new(
+        registry: SouthwardRegistry,
+        images: Arc<NativeImageRegistry>,
+        host_runtime: Handle,
+    ) -> Self {
+        Self {
+            registry,
+            images,
+            host_runtime,
+        }
     }
 
     /// Remove discovery only. The process retains image, runtime, factory and callback context.
@@ -99,6 +125,7 @@ impl SouthwardLoader {
         &self,
         path: &Path,
         driver_id: i32,
+        source: SourceType,
         expected: &DriverArtifactIdentity,
     ) -> DriverResult<DriverProbeInfo> {
         expected
@@ -109,15 +136,17 @@ impl SouthwardLoader {
             .registration_mutex(PluginKind::Southward)
             .try_lock_owned()
             .map_err(|_| DriverError::LoadError("native registration is busy".into()))?;
-        let source = ExpectedImage::try_from((expected.checksum.as_str(), expected.size))
+        let expected_image = ExpectedImage::try_from((expected.checksum.as_str(), expected.size))
             .map_err(load_error)?;
         let expected = expected.clone();
         let registry = Arc::clone(&self.registry);
         let images = Arc::clone(&self.images);
+        let host_runtime = self.host_runtime.clone();
         self.images
-            .with_image(path, Some(source), move |image| {
+            .with_image(path, Some(expected_image), move |image| {
                 let publication_guard = publication;
-                let probe = DriverProbeInfo::try_from(image.as_ref())
+                let probe = image
+                    .driver_metadata(source)
                     .map_err(|error| NativeImageError::Identity(error.to_string()))?;
                 let identity = DriverArtifactIdentity {
                     checksum: probe.checksum.clone(),
@@ -141,60 +170,48 @@ impl SouthwardLoader {
                 let registration = images.initialize(
                     image.as_ref(),
                     PluginKind::Southward,
+                    source,
                     driver_id,
-                    |image, resources| {
-                        image.verify_exports(&[
-                            b"ng_driver_set_log_sink",
-                            b"ng_driver_initialize_factory",
-                            b"ng_driver_set_max_level",
-                        ])?;
-                        let library = image.library();
-                        // Read every required symbol before installing a callback or starting a runtime.
-                        let set_sink = *unsafe {
-                            library.get::<unsafe extern "C" fn(LogSink)>(b"ng_driver_set_log_sink")
-                        }
-                        .map_err(symbol_error)?;
-                        let initialize = *unsafe {
-                            library.get::<unsafe extern "C" fn(*const c_void, bool, *mut c_void)>(
-                                b"ng_driver_initialize_factory",
-                            )
-                        }
-                        .map_err(symbol_error)?;
-                        let set_max_level =
-                            *unsafe { library.get::<SetMaxLevel>(b"ng_driver_set_max_level") }
-                                .map_err(symbol_error)?;
-                        ensure_ingest_started();
-                        let context = create_sink(driver_id, probe.driver_type.clone());
-                        let sink = context.sink();
-                        resources.retain_callback(context)?;
-                        unsafe { set_sink(sink) };
-                        let original = Bootstrap::new(
-                            images.allocation_budget().clone(),
-                            images.worker_threads(),
-                        );
-                        let mut result: Option<io::Result<Shared<dyn DriverFactory>>> = None;
-                        // SAFETY: Every symbol, complete image identity and exact SDK cohort
-                        // were verified before these live typed stack values cross the seam.
-                        unsafe {
-                            initialize(
-                                (&original as *const Bootstrap).cast(),
-                                cfg!(debug_assertions),
-                                (&mut result as *mut Option<io::Result<Shared<dyn DriverFactory>>>)
-                                    .cast(),
-                            );
-                        }
-                        let factory = result
+                    |mapped, resources| {
+                        let workers = u32::try_from(images.worker_threads().get())
+                            .ok()
+                            .and_then(NonZeroU32::new)
                             .ok_or_else(|| {
                                 NativeImageError::Initialization(
-                                    "driver initialization did not return a typed result".into(),
+                                    "southward worker count is not representable by the native ABI"
+                                        .into(),
                                 )
-                            })?
-                            .map_err(|error| {
-                                NativeImageError::Initialization(format!(
-                                    "driver original-domain initialization failed ({:?}): {error}",
-                                    error.kind()
-                                ))
                             })?;
+                        let callbacks = mapped.log_callbacks(PluginKind::Southward, source)?;
+                        let set_max_level = callbacks.set_max_level;
+                        let context = create_sink(
+                            driver_id,
+                            probe.driver_type.clone(),
+                            images.allocation_budget(),
+                            &host_runtime,
+                        );
+                        let sink = context.sink();
+                        resources.retain_callback(context)?;
+                        // SAFETY: This retained host context outlives the image's log worker.
+                        if unsafe { (callbacks.set_log_sink)(sink) } != NG_STATUS_OK {
+                            return Err(NativeImageError::Initialization(
+                                "driver rejected the verified log sink".into(),
+                            ));
+                        }
+                        let budget = HostBudgetProvider::new(images.allocation_budget())
+                            .map_err(|error| NativeImageError::Resource(error.kind()))?;
+                        let factory = NativeFactory::create(
+                            Arc::clone(&image),
+                            PluginKind::Southward,
+                            source,
+                            &budget,
+                            workers,
+                            cfg!(debug_assertions),
+                        )
+                        .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
+                        let capabilities = factory
+                            .capability_manifest()
+                            .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
                         let desired = log_control::global()
                             .map_or(u8::from(LogLevel::Info), |runtime| {
                                 runtime.overrides().effective_global_level().into()
@@ -204,8 +221,15 @@ impl SouthwardLoader {
                                 "driver rejected its initial log level".into(),
                             ));
                         }
+                        let factory =
+                            Shared::try_new(images.allocation_budget(), || NativeRegistration {
+                                factory,
+                                capabilities: Arc::new(capabilities),
+                                _budget: budget,
+                            })
+                            .map_err(|error| NativeImageError::Resource(error.kind()))?;
                         Ok(SouthwardRegistration {
-                            factory,
+                            factory: RegisteredFactory::Native(factory),
                             identity: identity.clone(),
                             set_max_level,
                         })
@@ -230,9 +254,6 @@ impl SouthwardLoader {
     }
 }
 
-fn symbol_error(error: libloading::Error) -> NativeImageError {
-    NativeImageError::Initialization(error.to_string())
-}
 fn load_error(error: NativeImageError) -> DriverError {
     DriverError::LoadError(error.to_string())
 }

@@ -8,11 +8,16 @@ use crate::{
     model::ControlPoint,
     session::{ParameterPrepareError, VerifiedControl},
 };
-use ng_gateway_sdk::{
-    control::{ControlContext, ControlOutcome, ControlSendPhase},
-    control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
-    error::{DriverError, DriverResult},
+use ng_gateway_models::{
+    control::{
+        binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+    },
     value::NGValue,
+};
+use ng_gateway_sdk::{
+    control::{ControlContext, ControlOutcome},
+    error::{DriverError, DriverResult},
 };
 use ng_proto_iec61850::mms::{
     codec::{self as mms, Request},
@@ -680,7 +685,7 @@ impl CoWork {
                 self.operation
                     .request_cancel()
                     .map_err(|error| config_error(error.to_string()))?;
-                let prefix = ng_gateway_sdk::value::text::BoundedText::<4096>::prefix(
+                let prefix = ng_gateway_models::value::text::BoundedText::<4096>::prefix(
                     format_args!("{cause}"),
                     1024,
                 )

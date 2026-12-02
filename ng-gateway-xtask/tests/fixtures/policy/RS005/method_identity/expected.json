@@ -1,0 +1,6 @@
+[
+  ["Sample(value).unwrap()", "Sample", "unwrap", "fixture"],
+  ["input.parse::<u8>().unwrap()", "result::Result", "unwrap", "core"],
+  ["input.expect(\"fixture requires a value\")", "option::Option", "expect", "core"],
+  ["input.unwrap_or(32)", "option::Option", "unwrap_or", "core"]
+]

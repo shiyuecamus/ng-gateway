@@ -220,13 +220,11 @@ pub fn is_safe_file_name(name: &str) -> bool {
 }
 
 /// Whether a file name looks like our log file naming convention.
-#[inline]
 pub fn looks_like_log_name(name: &str) -> bool {
     name.contains(".log")
 }
 
 /// Whether a file name is a host log (daily or non-daily).
-#[inline]
 pub fn is_host_log_name(name: &str) -> bool {
     name == "host.log" || name.starts_with("host.log.")
 }
@@ -292,7 +290,7 @@ mod visitor_tests {
     }
 
     #[test]
-    fn visitor_keeps_unicode_display_key_and_actual_native_name() -> Result<(), Box<dyn Error>> {
+    fn preserve_unicode_log_names() -> Result<(), Box<dyn Error>> {
         check_native_name(OsString::from("native-日志.log"))
     }
 

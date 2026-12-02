@@ -1,21 +1,23 @@
 //! Closed native snapshot producers and their actual receiving/handoff owners.
 use super::{ActionSnapshot, ClientIntent, ControlJsonBytes, PointSnapshot};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
+    error::{NGError, NGResult},
     json_bound::map_bound,
     json_copy::{self, CopyError, Source},
 };
+use ng_gateway_models::value::NGValue;
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    value::NGValue,
+    ingress::scalar::JsonScalar,
+    southward::validation::ActionInputStorage,
 };
 use serde::{Serialize, Serializer};
 use serde_json::Value;
-use std::ops::Deref;
+use std::{fmt, io, ops::Deref};
 
 /// Only the three original native serializers may enter the funded byte writer.
 pub(super) enum ControlJson<'a> {
@@ -36,6 +38,56 @@ impl Serialize for ControlJson<'_> {
     }
 }
 
+/// Resolve input directly under the host receipt that will retain device work.
+pub(super) struct ActionStorage<'a>(pub(super) &'a DataLease);
+
+impl ActionInputStorage for ActionStorage<'_> {
+    type Credit = ByteLease;
+    type StagedText = BackingOwner<String, ByteLease>;
+
+    fn reserve(&self, bytes: usize) -> Option<Self::Credit> {
+        self.0.budget().reserve(bytes)
+    }
+
+    fn receive_scalar(
+        &self,
+        decoder: JsonScalar<'_>,
+        output: &mut Self::Credit,
+    ) -> io::Result<Option<NGValue>> {
+        receive_scalar(decoder, self.0.budget(), output)
+    }
+
+    fn format(&self, arguments: fmt::Arguments<'_>) -> io::Result<String> {
+        self.0.format(arguments)
+    }
+
+    fn format_staged(&self, arguments: fmt::Arguments<'_>) -> io::Result<Self::StagedText> {
+        self.0.budget().format(arguments)
+    }
+
+    fn merge(&self, credit: &mut Self::Credit) -> io::Result<()> {
+        self.0.merge(credit)
+    }
+}
+
+fn receive_scalar(
+    decoder: JsonScalar<'_>,
+    original: &ng_gateway_runtime::admission::ByteBudget,
+    output: &mut ByteLease,
+) -> io::Result<Option<NGValue>> {
+    if !output.is_admitted_by(original) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    decoder.receive_with(
+        |peak| {
+            original
+                .reserve(peak)
+                .ok_or(io::ErrorKind::OutOfMemory.into())
+        },
+        |backing, retained| backing.shrink_to(retained) && output.merge(backing),
+    )
+}
+
 /// A typed request value is borrowed; a JSON conversion owns its new backing.
 pub(super) enum PointLogical<'a> {
     /// Original ingress data remains under the real receiving capability.
@@ -44,6 +96,16 @@ pub(super) enum PointLogical<'a> {
     Received(BackingOwner<NGValue, ByteLease>),
 }
 impl PointLogical<'_> {
+    /// Admit the real decoded point before retaining its wire alias.
+    pub(super) fn receive(
+        decoder: JsonScalar<'_>,
+        original: &ng_gateway_runtime::admission::ByteBudget,
+    ) -> io::Result<Option<Self>> {
+        let mut backing = ByteLease::new(original.clone());
+        let value = receive_scalar(decoder, original, &mut backing)?;
+        Ok(value.map(|value| Self::Received(BackingOwner::new(value, backing))))
+    }
+
     /// Borrow the original exact value without another data conversion or copy.
     pub(super) fn value(&self) -> &NGValue {
         match self {

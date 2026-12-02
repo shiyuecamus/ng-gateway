@@ -9,13 +9,14 @@ use ng_driver_opcua::{
         SecurityPolicy,
     },
 };
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::{ConnectionPolicy, SouthwardInitContext},
         supervised::SupervisedDriver,
         transport::noop::NoopSouthwardTransportMeter,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         Driver, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
     supervision::{
@@ -160,9 +161,9 @@ pub async fn build_opcua_channel_runtime(
     let channel_id = runtime_channel.id();
 
     let ctx = SouthwardInitContext {
-        allocation_budget: ng_gateway_runtime::admission::ByteBudget::try_new(256 * 1024 * 1024)
+        allocation_budget: ng_gateway_sdk::admission::ByteBudget::try_new(256 * 1024 * 1024)
             .map_err(|_| DriverError::ServiceUnavailable)?,
-        pending_ingress: ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)
+        pending_ingress: ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)
             .map_err(|_| DriverError::ServiceUnavailable)?,
         prepared: None,
         revocations: Arc::new(ng_gateway_sdk::revocation::Unavailable),
@@ -183,7 +184,7 @@ pub async fn build_opcua_channel_runtime(
         observer_factory: Arc::new(NoopObserverFactory),
     };
 
-    let output_storage = ng_gateway_runtime::allocation::PreparedShared::<
+    let output_storage = ng_gateway_sdk::allocation::PreparedShared::<
         SupervisedDriver<OpcUaConnector>,
     >::try_new(&ctx.allocation_budget)
     .map_err(|error| {
@@ -200,7 +201,7 @@ pub async fn build_opcua_channel_runtime(
         Some(supervisor_ingress),
     );
     let driver: SupervisedDriver<OpcUaConnector> = SupervisedDriver::new(loop_);
-    let driver: ng_gateway_runtime::allocation::Shared<dyn Driver> = output_storage
+    let driver: ng_gateway_sdk::allocation::Shared<dyn Driver> = output_storage
         .initialize(driver)
         .map_err(|error| {
             ng_gateway_sdk::error::DriverError::ExecutionError(format!(

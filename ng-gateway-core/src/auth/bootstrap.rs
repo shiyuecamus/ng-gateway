@@ -1,8 +1,7 @@
 //! Protected installation identity and one-time bootstrap credentials.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ng_gateway_error::auth::AuthError;
-use ng_gateway_models::domain::auth_session::CredentialSnapshot;
+use ng_gateway_domain::{domain::auth_session::CredentialSnapshot, error::auth::AuthError};
 use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -74,7 +73,7 @@ pub(super) fn prepare(
     let bootstrap_file = directory.join("bootstrap-admin.json");
     let bootstrap_update = if let Some(credential) = credential {
         let mut needs_bootstrap =
-            credential.password_hash == ng_gateway_models::authentication::UNINITIALIZED_PASSWORD;
+            credential.password_hash == ng_gateway_domain::authentication::UNINITIALIZED_PASSWORD;
         if !needs_bootstrap {
             let parsed = bcrypt::HashParts::from_str(&credential.password_hash)
                 .map_err(|_| AuthError::Configuration("administrator hash is invalid".into()))?;
@@ -273,7 +272,7 @@ fn io_error(error: std::io::Error) -> AuthError {
 #[cfg(test)]
 mod tests {
     use super::prepare;
-    use ng_gateway_error::auth::AuthError;
+    use ng_gateway_domain::error::auth::AuthError;
     use uuid::Uuid;
 
     #[test]

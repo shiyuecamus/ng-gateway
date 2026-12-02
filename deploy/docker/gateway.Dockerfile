@@ -168,6 +168,38 @@ RUN target="$(rustc -vV | sed -n 's/^host: //p')" && \
       --output /app/gateway-release/libexec --cache-dir /app/target/xsd-runtime/build && \
     /bin/bash deploy/linux/scripts/runtime/verify-builtin.sh --package-only /app/gateway-release
 
+# Build the SDK reference independently so only its two modules enter its release cohort.
+FROM build-base AS sdk-reference-builder
+WORKDIR /app
+COPY . .
+COPY --from=ui-builder /app/ng-gateway-ui/apps/web-antd/dist/ /tmp/ng-ui-dist/
+ENV RUSTFLAGS="-C strip=symbols"
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo xtask stage-ui --dist-dir /tmp/ng-ui-dist --out-dir ng-gateway-web/ui-dist && \
+    cargo xtask verify-ui --dir ng-gateway-web/ui-dist && \
+    cargo xtask build --sdk-reference --profile release --without-ui --no-deploy \
+      --cohort-path-file /tmp/sdk-reference-cohort -- --locked && \
+    IFS= read -r cohort < /tmp/sdk-reference-cohort && \
+    target="$(rustc -vV | sed -n 's/^host: //p')" && \
+    python3 -B scripts/stage-build-cohort.py --sdk-reference \
+      --source "$cohort" --output /app/sdk-reference-release --target "${target}" && \
+    python3 -B scripts/build-xsd-validator.py --target "${target}" \
+      --output /app/sdk-reference-release/libexec --cache-dir /app/target/xsd-runtime/build
+
+FROM ${BASE_IMAGE} AS sdk-reference
+LABEL org.opencontainers.image.title="NG Gateway SDK reference host" \
+      org.opencontainers.image.version="0.2.0"
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates util-linux && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=sdk-reference-builder /app/sdk-reference-release/ ./
+COPY deploy/docker/resources/sdk-reference.toml /app/gateway.toml
+COPY LICENSE /app/LICENSE
+EXPOSE 5678
+CMD ["./bin/ng-gateway-bin", "--config", "/app/gateway.toml"]
+
 # ==============================================================================
 # STAGE 4: Runtime - Create the final minimal image
 # This stage copies the compiled binary and drivers into a minimal base image

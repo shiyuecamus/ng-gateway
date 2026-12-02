@@ -1,6 +1,6 @@
-//! Original networksetup/netsh argument sequences, admitted before any command runs.
+//! Original networksetup argument sequences, admitted before any command runs.
 
-use ng_gateway_models::{domain::network::IpConfig, web::input::RequestInput};
+use ng_gateway_domain::{domain::network::IpConfig, web::input::RequestInput};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::Buffer,
@@ -194,91 +194,8 @@ impl InterfaceCommands {
         Ok(result)
     }
 
-    /// Preserve netsh's native distinction between DHCP and static DNS omission.
-    #[cfg(any(test, target_os = "windows"))]
-    pub(super) fn windows(
-        context: &RequestInput<()>,
-        name: &str,
-        config: &IpConfig,
-    ) -> io::Result<Self> {
-        let original = context.origin().allocation_budget();
-        let dns = match config {
-            IpConfig::Dhcp { dns, .. } => Some(dns.as_deref().unwrap_or_default()),
-            IpConfig::Static { config } => {
-                config.dns.as_deref().filter(|servers| !servers.is_empty())
-            }
-            IpConfig::Disabled => None,
-        };
-        let count = dns
-            .map_or(0, |servers| servers.len().max(1))
-            .checked_add(1)
-            .ok_or(io::ErrorKind::OutOfMemory)?;
-        let mut result = Self::new(context, count)?;
-        let arg_count = match config {
-            IpConfig::Dhcp { .. } => 6,
-            IpConfig::Static { config } => 8 + usize::from(config.gateway.is_some()),
-            IpConfig::Disabled => 5,
-        };
-        let mut args = Arguments::new(original, arg_count)?;
-        args.text(original, "interface")?;
-        if !matches!(config, IpConfig::Disabled) {
-            args.text(original, "ipv4")?;
-        }
-        args.text(original, "set")?;
-        args.text(
-            original,
-            if matches!(config, IpConfig::Disabled) {
-                "interface"
-            } else {
-                "address"
-            },
-        )?;
-        args.formatted(original, format_args!("name={name}"))?;
-        match config {
-            IpConfig::Dhcp { .. } => args.text(original, "source=dhcp")?,
-            IpConfig::Static { config } => {
-                args.text(original, "source=static")?;
-                args.formatted(original, format_args!("address={}", config.ip_address))?;
-                args.formatted(
-                    original,
-                    format_args!("mask={}", Netmask(config.prefix_length)),
-                )?;
-                if let Some(gateway) = config.gateway {
-                    args.formatted(original, format_args!("gateway={gateway}"))?;
-                }
-            }
-            IpConfig::Disabled => args.text(original, "admin=disabled")?,
-        }
-        result.push(args)?;
-        if let Some(servers) = dns {
-            let mut args = Arguments::new(original, if servers.is_empty() { 6 } else { 7 })?;
-            for value in ["interface", "ipv4", "set", "dnsservers"] {
-                args.text(original, value)?;
-            }
-            args.formatted(original, format_args!("name={name}"))?;
-            if let Some(first) = servers.first() {
-                args.formatted(original, format_args!("static={first}"))?;
-                args.text(original, "primary")?;
-            } else {
-                args.text(original, "source=dhcp")?;
-            }
-            result.push(args)?;
-            for address in servers.iter().skip(1) {
-                let mut args = Arguments::new(original, 6)?;
-                for value in ["interface", "ipv4", "add", "dnsservers"] {
-                    args.text(original, value)?;
-                }
-                args.formatted(original, format_args!("name={name}"))?;
-                args.formatted(original, format_args!("address={address}"))?;
-                result.push(args)?;
-            }
-        }
-        context.check()?;
-        Ok(result)
-    }
-
-    /// Only actual macOS/Windows command batches need a copied original context.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    /// A macOS command batch keeps the original context.
+    #[cfg(target_os = "macos")]
     pub(super) fn context(&self) -> RequestInput<()> {
         self.context.context()
     }
@@ -314,7 +231,7 @@ impl InterfaceCommands {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
-    use ng_gateway_models::domain::network::StaticIpConfig;
+    use ng_gateway_domain::domain::network::StaticIpConfig;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -439,152 +356,6 @@ mod native_input_tests {
     }
 
     #[test]
-    fn windows_original_dhcp_dns_order_ignores_search_domains() -> TestResult {
-        let original = ByteBudget::try_new(64 * 1024)?;
-        let context = context(&original)?;
-        for dns in [None, Some(Vec::new())] {
-            let config = IpConfig::Dhcp {
-                dns,
-                search_domains: Some(vec!["ignored".into()]),
-            };
-            assert_eq!(
-                rows(&InterfaceCommands::windows(
-                    &context,
-                    "Ethernet 2",
-                    &config
-                )?),
-                expected(&[
-                    &[
-                        "interface",
-                        "ipv4",
-                        "set",
-                        "address",
-                        "name=Ethernet 2",
-                        "source=dhcp"
-                    ],
-                    &[
-                        "interface",
-                        "ipv4",
-                        "set",
-                        "dnsservers",
-                        "name=Ethernet 2",
-                        "source=dhcp"
-                    ],
-                ])
-            );
-        }
-        let config = IpConfig::Dhcp {
-            dns: Some(vec!["8.8.8.8".parse()?, "1.1.1.1".parse()?]),
-            search_domains: None,
-        };
-        assert_eq!(
-            rows(&InterfaceCommands::windows(&context, "eth", &config)?),
-            expected(&[
-                &[
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "address",
-                    "name=eth",
-                    "source=dhcp"
-                ],
-                &[
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "dnsservers",
-                    "name=eth",
-                    "static=8.8.8.8",
-                    "primary"
-                ],
-                &[
-                    "interface",
-                    "ipv4",
-                    "add",
-                    "dnsservers",
-                    "name=eth",
-                    "address=1.1.1.1"
-                ],
-            ])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn windows_original_static_dns_absence_and_disabled_adapter_semantics() -> TestResult {
-        let original = ByteBudget::try_new(64 * 1024)?;
-        let context = context(&original)?;
-        for dns in [None, Some(Vec::new())] {
-            let mut config = static_config()?;
-            config.dns = dns;
-            assert_eq!(
-                rows(&InterfaceCommands::windows(
-                    &context,
-                    "eth",
-                    &IpConfig::Static { config }
-                )?),
-                expected(&[&[
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "address",
-                    "name=eth",
-                    "source=static",
-                    "address=192.0.2.8",
-                    "mask=255.255.255.0"
-                ],])
-            );
-        }
-        let mut config = static_config()?;
-        config.gateway = Some("192.0.2.1".parse()?);
-        config.dns = Some(vec!["8.8.8.8".parse()?]);
-        assert_eq!(
-            rows(&InterfaceCommands::windows(
-                &context,
-                "eth",
-                &IpConfig::Static { config }
-            )?),
-            expected(&[
-                &[
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "address",
-                    "name=eth",
-                    "source=static",
-                    "address=192.0.2.8",
-                    "mask=255.255.255.0",
-                    "gateway=192.0.2.1"
-                ],
-                &[
-                    "interface",
-                    "ipv4",
-                    "set",
-                    "dnsservers",
-                    "name=eth",
-                    "static=8.8.8.8",
-                    "primary"
-                ],
-            ])
-        );
-        assert_eq!(
-            rows(&InterfaceCommands::windows(
-                &context,
-                "eth",
-                &IpConfig::Disabled
-            )?),
-            expected(&[&[
-                "interface",
-                "set",
-                "interface",
-                "name=eth",
-                "admin=disabled"
-            ],])
-        );
-        Ok(())
-    }
-
-    #[test]
     fn command_arguments_refuse_zero_and_partial_quota_without_unpublished_leaks() -> TestResult {
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
@@ -594,28 +365,26 @@ mod native_input_tests {
             dns: None,
             search_domains: None,
         };
-        for make in [InterfaceCommands::macos, InterfaceCommands::windows] {
-            let complete = make(&context, "name", &config)?;
-            let cost = original.used_bytes() - before;
-            assert!(cost > 1);
-            drop(complete);
-            assert_eq!(original.used_bytes(), before);
-            for spare in [0, cost - 1] {
-                let pressure = original
-                    .reserve(original.limit() - before - spare)
-                    .ok_or("quota fixture")?;
-                let pressured = original.used_bytes();
-                let error = make(&context, "name", &config)
-                    .err()
-                    .ok_or("unfunded command data was published")?;
-                assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
-                assert_eq!(original.used_bytes(), pressured);
-                drop(pressure);
-            }
-            let recovered = make(&context, "name", &config)?;
-            drop(recovered);
-            assert_eq!(original.used_bytes(), before);
+        let complete = InterfaceCommands::macos(&context, "name", &config)?;
+        let cost = original.used_bytes() - before;
+        assert!(cost > 1);
+        drop(complete);
+        assert_eq!(original.used_bytes(), before);
+        for spare in [0, cost - 1] {
+            let pressure = original
+                .reserve(original.limit() - before - spare)
+                .ok_or("quota fixture")?;
+            let pressured = original.used_bytes();
+            let error = InterfaceCommands::macos(&context, "name", &config)
+                .err()
+                .ok_or("unfunded command data was published")?;
+            assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(original.used_bytes(), pressured);
+            drop(pressure);
         }
+        let recovered = InterfaceCommands::macos(&context, "name", &config)?;
+        drop(recovered);
+        assert_eq!(original.used_bytes(), before);
         drop(context);
         assert_eq!(original.used_bytes(), root);
         Ok(())

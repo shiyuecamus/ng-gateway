@@ -5,17 +5,20 @@ use super::{
     PointCollectionStatus,
 };
 use crate::{
+    admission::ByteLease,
     error::{DriverError, DriverResult},
     northward::{
         model::{AttributeData, TelemetryData},
         NorthwardData,
     },
-    sample::{PointSample, SampleUpdateKind},
     southward::types::DataPointType,
+};
+
+use chrono::{DateTime, Utc};
+use ng_gateway_models::{
+    sample::{PointSample, SampleUpdateKind},
     value::NGValue,
 };
-use chrono::{DateTime, Utc};
-use ng_gateway_runtime::admission::ByteLease;
 use std::{alloc::Layout, collections::HashMap, mem, sync::Arc};
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -146,7 +149,7 @@ impl PendingSample<'_> {
             sample
                 .value
                 .as_ref()
-                .map_or(Some(0), NGValue::pending_heap_bytes)
+                .map_or(Some(0), NGValue::retained_heap_bytes)
                 .ok_or_else(DriverError::collection_output_capacity_exhausted)?
         };
         if let Some(source) = &sample.origin.source_id {
@@ -508,7 +511,7 @@ impl CollectionOutput {
             .as_mut()
             .ok_or_else(|| invalid("shared wire value is absent"))?;
         let retained = value
-            .pending_heap_bytes()
+            .retained_heap_bytes()
             .ok_or_else(DriverError::collection_output_capacity_exhausted)?;
         if retained > maximum_working_bytes {
             return Err(invalid("shared wire backing exceeded working admission"));

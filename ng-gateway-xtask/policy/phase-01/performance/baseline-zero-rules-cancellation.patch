@@ -1,0 +1,46 @@
+--- a/ng-gateway-core/src/collector.rs
++++ b/ng-gateway-core/src/collector.rs
+@@ -408,13 +408,16 @@
+                     if concurrency.is_none() {
+                         concurrency = Some(sem.acquire().await?);
+                     }
+-                    driver.collect_data(&group.items, context.clone()).await
++                    let driver_context = context.with_local_cancellation()?;
++                    let release_driver = driver_context.cancellation().clone().cancel_on_drop();
++                    let outcome = driver.collect_data(&group.items, driver_context).await?;
++                    Ok((outcome, release_driver))
+                 })
+                 .await;
+             let local_timeout =
+                 matches!(&result, Err(ng_gateway_sdk::error::DriverError::Timeout(_)));
+             let result = match result {
+-                Ok(outcome) => {
++                Ok((outcome, _release_driver)) => {
+                     retryable = false;
+                     owner
+                         .finish(outcome)
+--- a/ng-gateway-sdk/src/collection.rs
++++ b/ng-gateway-sdk/src/collection.rs
+@@ -79,6 +79,22 @@
+             plan,
+             deadline,
+             cancel,
++        })
++    }
++
++    /// Lend a driver the original plan and deadline with its own cancellation scope.
++    ///
++    /// The host observes its Tokio token in the originating image and cancels this
++    /// scope when the retained driver call retires.
++    pub fn with_local_cancellation(&self) -> DriverResult<Self> {
++        let cancel = Cancellation::scope(None, self.plan.pending_budget.clone()).map_err(|error| {
++            DriverError::ResourceExhausted {
++                resource: error.to_string(),
++            }
++        })?;
++        Ok(Self {
++            cancel,
++            ..self.clone()
+         })
+     }
+ 

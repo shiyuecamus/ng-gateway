@@ -48,6 +48,7 @@ use super::{
     session::OpcuaServerSession,
     write_dispatch::WriteDispatcher,
 };
+use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
@@ -299,7 +300,6 @@ impl Connector for OpcuaServerConnector {
     type Handle = OpcuaServerHandle;
     type Session = OpcuaServerSession;
 
-    #[inline]
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where
         Self: Sized,
@@ -413,12 +413,14 @@ impl Connector for OpcuaServerConnector {
                     });
                 }
                 // The material permit and byte owners remain inside this poll until real work ends.
+                let allocation = native_budget(context.allocation_budget())
+                    .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
                 let certificate = tokio::task::block_in_place(|| {
                     pki::read_public_certificate(
                         &self.pki_dir,
                         &self.cert_summary,
                         self.config.cert_expiry_warn_days,
-                        context.allocation_budget(),
+                        &allocation,
                     )
                 })?;
                 context.respond(certificate.as_ref()).map_err(Into::into)

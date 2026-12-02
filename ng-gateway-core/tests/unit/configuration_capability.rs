@@ -1,16 +1,17 @@
 //! Actual persistent authentication and installed runtime exercise observation fences.
 use super::*;
-use crate::capability::CapabilityOwner;
-use ng_gateway_models::{
+use crate::{capability::CapabilityOwner, lifecycle::StartPolicy};
+use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, IdentityMutation},
     domain::{
-        capability::{Capabilities, CapabilityTarget, Observation},
-        configuration::ConfigurationRevision,
+        app::AppActivation, capability::CapabilityTarget, configuration::ConfigurationRevision,
     },
+    ports::capability::{Capabilities, Observation},
     settings::CapabilitySettings,
 };
+use ng_gateway_models::artifact_platform::BinaryOsType;
 use ng_gateway_runtime::admission::blocking::BlockingWork;
-use ng_gateway_sdk::{bin_inspect::BinaryOsType, capability::Definition};
+use ng_gateway_sdk::capability::Definition;
 
 pub(super) const ID: &str = "ng:southward:fixture:observe";
 pub(super) const DEFINITIONS: &[Definition] = &[Definition {
@@ -50,19 +51,19 @@ async fn actual_owner_first_admission_and_sdk_response_cold64_trace(
         .map(|value| value.parse::<usize>())
         .transpose()?
         .unwrap_or(0);
-    crate::capability::cold_allocation_tests::begin_host(&budget, fail);
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, fail);
     let invocation =
         crate::capability::cold_allocation_tests::in_phase("Host.admission", fixture.invocation())
             .await;
-    let admission = crate::capability::cold_allocation_tests::end_host("admission");
+    let admission = crate::capability::cold_allocation_tests::end_host(window, "admission");
     let invocation = invocation?;
-    crate::capability::cold_allocation_tests::begin_host(&budget, fail);
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, fail);
     let response = crate::capability::cold_allocation_tests::in_phase(
         "Host.execution",
         invocation.execute(bytes::Bytes::from_static(b"null")),
     )
     .await;
-    let execution = crate::capability::cold_allocation_tests::end_host("execution");
+    let execution = crate::capability::cold_allocation_tests::end_host(window, "execution");
     let response = response?;
     eprintln!("ACTUAL_HOST_FIRST_CAPABILITY_COLD64 admission={admission} execution={execution}");
     drop(response);
@@ -81,16 +82,16 @@ async fn actual_policy_query_returns_revision_and_reports_allocation_phases(
         sea_orm::DatabaseBackend::Sqlite,
         "SELECT revision FROM auth_policy_state WHERE id=1",
     );
-    crate::capability::cold_allocation_tests::begin_query_factory(&budget);
+    let window = crate::capability::cold_allocation_tests::begin_query_factory(&budget);
     let query = {
         let _phase = crate::capability::cold_allocation_tests::phase("DB.query-one.factory");
         sea_orm::ConnectionTrait::query_one_raw(&fixture.authentication.db, statement)
     };
     let layout = std::alloc::Layout::for_value(&query);
-    let allocations = crate::capability::cold_allocation_tests::end_query_factory(layout);
-    crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let allocations = crate::capability::cold_allocation_tests::end_query_factory(window, layout);
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
     let row = crate::capability::cold_allocation_tests::in_phase("DB.query-one.poll", query).await;
-    let polled = crate::capability::cold_allocation_tests::end_host("query-poll");
+    let polled = crate::capability::cold_allocation_tests::end_host(window, "query-poll");
     let row = row?.ok_or("actual policy revision row absent")?;
     let revision: i64 = row.try_get("", "revision")?;
     assert!(revision >= 0);
@@ -109,16 +110,17 @@ async fn actual_policy_sqlite_pool_keeps_revision_through_executor_and_connectio
     let fixture = Harness::new().await?;
     let budget = fixture.owner.observed_allocation_budget().clone();
     let pool = fixture.authentication.db.get_sqlite_connection_pool();
-    crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
     let acquiring = {
         let _phase = crate::capability::cold_allocation_tests::phase("SQLx.acquire.factory");
         pool.acquire()
     };
-    let acquire_factory = crate::capability::cold_allocation_tests::end_host("acquire-factory");
-    crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let acquire_factory =
+        crate::capability::cold_allocation_tests::end_host(window, "acquire-factory");
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
     let connection =
         crate::capability::cold_allocation_tests::in_phase("SQLx.acquire.poll", acquiring).await;
-    let acquire_poll = crate::capability::cold_allocation_tests::end_host("acquire-poll");
+    let acquire_poll = crate::capability::cold_allocation_tests::end_host(window, "acquire-poll");
     let mut connection = connection?;
 
     // Empty native arguments have the same prepared-statement semantics as the
@@ -129,17 +131,17 @@ async fn actual_policy_sqlite_pool_keeps_revision_through_executor_and_connectio
         ),
         sea_orm::sqlx::sqlite::SqliteArguments::default(),
     );
-    crate::capability::cold_allocation_tests::begin_query_factory(&budget);
+    let window = crate::capability::cold_allocation_tests::begin_query_factory(&budget);
     let fetch = {
         let _phase = crate::capability::cold_allocation_tests::phase("SQLx.fetch-one.factory");
         sea_orm::sqlx::Executor::fetch_one(&mut *connection, query)
     };
     let layout = std::alloc::Layout::for_value(&fetch);
-    let fetch_match = crate::capability::cold_allocation_tests::end_query_factory(layout);
-    crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let fetch_match = crate::capability::cold_allocation_tests::end_query_factory(window, layout);
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
     let row =
         crate::capability::cold_allocation_tests::in_phase("SQLx.fetch-one.poll", fetch).await;
-    let fetch_poll = crate::capability::cold_allocation_tests::end_host("fetch-one-poll");
+    let fetch_poll = crate::capability::cold_allocation_tests::end_host(window, "fetch-one-poll");
     let row = row?;
     let first_revision: i64 = sea_orm::sqlx::Row::try_get(&row, "revision")?;
     assert!(first_revision >= 0);
@@ -151,39 +153,43 @@ async fn actual_policy_sqlite_pool_keeps_revision_through_executor_and_connectio
         ),
         sea_orm::sqlx::sqlite::SqliteArguments::default(),
     );
-    crate::capability::cold_allocation_tests::begin_query_factory(&budget);
+    let window = crate::capability::cold_allocation_tests::begin_query_factory(&budget);
     let fetch = {
         let _phase = crate::capability::cold_allocation_tests::phase("SQLx.fetch-optional.factory");
         sea_orm::sqlx::Executor::fetch_optional(&mut *connection, query)
     };
     let layout = std::alloc::Layout::for_value(&fetch);
-    let optional_match = crate::capability::cold_allocation_tests::end_query_factory(layout);
-    crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let optional_match =
+        crate::capability::cold_allocation_tests::end_query_factory(window, layout);
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
     let row =
         crate::capability::cold_allocation_tests::in_phase("SQLx.fetch-optional.poll", fetch).await;
-    let optional_poll = crate::capability::cold_allocation_tests::end_host("fetch-optional-poll");
+    let optional_poll =
+        crate::capability::cold_allocation_tests::end_host(window, "fetch-optional-poll");
     let row = row?.ok_or("actual SQLite policy revision row absent")?;
     let optional_revision: i64 = sea_orm::sqlx::Row::try_get(&row, "revision")?;
     assert_eq!(optional_revision, first_revision);
     drop(row);
 
-    crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
     let returning = {
         let _phase = crate::capability::cold_allocation_tests::phase("SQLx.return.factory");
         connection.return_to_pool()
     };
-    let return_factory = crate::capability::cold_allocation_tests::end_host("return-factory");
-    crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let return_factory =
+        crate::capability::cold_allocation_tests::end_host(window, "return-factory");
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
     crate::capability::cold_allocation_tests::in_phase("SQLx.return.poll", returning).await;
-    let return_poll = crate::capability::cold_allocation_tests::end_host("return-poll");
+    let return_poll = crate::capability::cold_allocation_tests::end_host(window, "return-poll");
     drop(connection);
     let connection = pool.acquire().await?;
-    crate::capability::cold_allocation_tests::begin_host(&budget, 0);
+    let window = crate::capability::cold_allocation_tests::begin_host(&budget, 0);
     {
         let _phase = crate::capability::cold_allocation_tests::phase("SQLx.connection.drop");
         drop(connection);
     }
-    let connection_drop = crate::capability::cold_allocation_tests::end_host("connection-drop");
+    let connection_drop =
+        crate::capability::cold_allocation_tests::end_host(window, "connection-drop");
 
     fixture.close().await?;
     eprintln!("ACTUAL_SQLITE_PUBLIC_PHASES acquire_factory64={acquire_factory} acquire_poll64={acquire_poll} fetch_one_factory={fetch_match} fetch_one_poll64={fetch_poll} fetch_optional_factory={optional_match} fetch_optional_poll64={optional_poll} return_factory64={return_factory} return_poll64={return_poll} connection_drop64={connection_drop} diagnostic_only=true");
@@ -204,7 +210,7 @@ fn native_stage_survives_supervisor_teardown() -> Result<(), Box<dyn std::error:
         principal: fixture.principal.clone(),
         received_at: Instant::now(),
     }))?;
-    let budget = publication.context().allocation_budget().clone();
+    let budget = publication.host_budget().clone();
     let (entered, entering) = tokio::sync::oneshot::channel();
     let (release, releasing) = std::sync::mpsc::sync_channel(0);
     let (work, result) = BlockingWork::new(&budget, move || {
@@ -294,7 +300,7 @@ async fn native_work_keeps_original_admission_and_host_shutdown_joins_after_wait
             received_at: Instant::now(),
         })
         .await?;
-    let budget = publication.context().allocation_budget().clone();
+    let budget = publication.host_budget().clone();
     let (started, starting) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::sync_channel(0);
     let (work, result) = BlockingWork::new(&budget, move || {
@@ -367,7 +373,7 @@ async fn completed_native_work_is_reaped_before_the_next_original_count_admissio
             received_at: Instant::now(),
         })
         .await?;
-    let budget = publication.context().allocation_budget().clone();
+    let budget = publication.host_budget().clone();
     let (work, result) = BlockingWork::new(&budget, || || Ok(41_u64))?;
     Arc::clone(&publication).spawn_blocking(work)?.await?;
     assert_eq!(
@@ -424,7 +430,7 @@ async fn native_registration_refuses_foreign_credit_and_recovers_after_unpolled_
             received_at: Instant::now(),
         })
         .await?;
-    let budget = publication.context().allocation_budget().clone();
+    let budget = publication.host_budget().clone();
     let foreign = ng_gateway_runtime::admission::ByteBudget::try_new(budget.limit())
         .expect("test budget admission");
     let (work, refused) = BlockingWork::new(&foreign, || || Ok(()))?;
@@ -493,7 +499,7 @@ async fn native_completed_work_does_not_retain_original_grant_while_host_is_idle
             received_at: Instant::now(),
         })
         .await?;
-    let budget = publication.context().allocation_budget().clone();
+    let budget = publication.host_budget().clone();
     let (work, result) = BlockingWork::new(&budget, || || Ok(43_u64))?;
     Arc::clone(&publication).spawn_blocking(work)?.await?;
     assert_eq!(
@@ -558,7 +564,7 @@ fn native_thread_creation_refusal_retires_inputs_and_reuses_original_admission(
         principal: fixture.principal.clone(),
         received_at: Instant::now(),
     }))?;
-    let budget = publication.context().allocation_budget().clone();
+    let budget = publication.host_budget().clone();
     let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let executed = Arc::new(AtomicBool::new(false));
     for expected in 1..=2 {
@@ -614,9 +620,14 @@ impl Harness {
             Arc::clone(&plugins),
             Arc::new(ng_gateway_common::metrics::NGMetricsHub::new()?),
             Arc::clone(&topology.coordinator.runtime),
-            topology.coordinator.db.clone(),
+            topology
+                .installed
+                .as_ref()
+                .ok_or("missing original topology installation")?
+                .1
+                .app_extensions(),
             tokio::runtime::Handle::current(),
-            ng_gateway_models::settings::ExtensionStoreSettings::default(),
+            ng_gateway_domain::settings::ExtensionStoreSettings::default(),
         )?;
         let owner = CapabilityOwner::new(
             runtime,
@@ -640,7 +651,7 @@ impl Harness {
     }
     async fn invocation(
         &self,
-    ) -> NGResult<Box<dyn ng_gateway_models::domain::capability::CapabilityInvocation>> {
+    ) -> NGResult<Box<dyn ng_gateway_domain::ports::capability::CapabilityInvocation>> {
         self.owner
             .admit(
                 CapabilityTarget::Channel(1),
@@ -827,7 +838,7 @@ async fn live_permission_removal_stops_observation_without_returning_stale_autho
     service
         .mutate_fixture(
             &fixture.principal,
-            IdentityMutation::CreateUser(ng_gateway_models::domain::user::NewUser {
+            IdentityMutation::CreateUser(ng_gateway_domain::domain::user::NewUser {
                 username: "second-admin".into(),
                 password: "Another private password 789".into(),
                 nickname: "second".into(),
@@ -852,7 +863,7 @@ async fn live_permission_removal_stops_observation_without_returning_stale_autho
         )
         .await?;
     let login = service
-        .login_fixture(ng_gateway_models::domain::auth::LoginRequest {
+        .login_fixture(ng_gateway_domain::domain::auth::LoginAttempt {
             request_id: Uuid::new_v4(),
             username: Some("second-admin".into()),
             password: Some("Another private password 789".into()),
@@ -1077,11 +1088,13 @@ struct AppConfig;
 impl ng_gateway_sdk::northward::PluginConfig for AppConfig {}
 struct AppPlugin {
     state: tokio::sync::watch::Sender<Arc<ConnectionState>>,
+    observer: Arc<dyn ng_gateway_sdk::supervision::observer::Observer>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 #[async_trait]
 impl ng_gateway_sdk::northward::Plugin for AppPlugin {
     async fn start(&self) -> ng_gateway_sdk::error::NorthwardResult<()> {
+        self.observer.on_state(&self.state.borrow());
         Ok(())
     }
     async fn stop(&self) -> ng_gateway_sdk::error::NorthwardResult<()> {
@@ -1123,10 +1136,10 @@ impl ng_gateway_sdk::northward::PluginFactory for AppFactory {
         &self,
         context: ng_gateway_sdk::northward::NorthwardInitContext,
     ) -> ng_gateway_sdk::error::NorthwardResult<
-        ng_gateway_runtime::allocation::Shared<dyn ng_gateway_sdk::northward::Plugin>,
+        ng_gateway_sdk::allocation::Shared<dyn ng_gateway_sdk::northward::Plugin>,
     > {
         let output_storage =
-            ng_gateway_runtime::allocation::PreparedShared::try_new(&context.allocation_budget)
+            ng_gateway_sdk::allocation::PreparedShared::try_new(&context.allocation_budget)
                 .map_err(
                     |error| ng_gateway_sdk::error::NorthwardError::RuntimeError {
                         reason: format!("fixture plugin output admission refused: {error}"),
@@ -1134,9 +1147,16 @@ impl ng_gateway_sdk::northward::PluginFactory for AppFactory {
                 )?;
 
         let (state, _) = tokio::sync::watch::channel(ConnectionState::arc_now(Phase::Connected, 1));
+        let observer = context.observer_factory.create_northward(
+            ng_gateway_sdk::supervision::observer::NorthwardObserverLabels {
+                app_id: context.app_id,
+                plugin_kind: Arc::from("capability-fixture"),
+            },
+        );
         Ok(output_storage
             .initialize(AppPlugin {
                 state,
+                observer,
                 calls: Arc::clone(&self.0),
             })
             .map_err(
@@ -1162,7 +1182,7 @@ impl ng_gateway_sdk::northward::PluginFactory for AppFactory {
     }
 }
 struct AppSetup {
-    model: ng_gateway_models::entities::app::Model,
+    activation: AppActivation,
     events: Arc<crate::northward::bus::NorthwardEventsBus>,
     _receiver: ng_gateway_common::metrics::channel::InstrumentedReceiver<
         crate::northward::bus::NorthwardEventEnvelope,
@@ -1180,14 +1200,16 @@ impl Harness {
             || AppFactory(Arc::clone(&calls)),
         )
         .map_err(|error| {
-            ng_gateway_error::NGError::Error(format!("fixture factory admission refused: {error}"))
+            ng_gateway_domain::error::NGError::Error(format!(
+                "fixture factory admission refused: {error}"
+            ))
         })?
         .map(|value| value as &dyn ng_gateway_sdk::northward::PluginFactory);
         self.plugins.insert(
             3,
             crate::northward::loader::NorthwardRegistration::fixture(
                 factory,
-                ng_gateway_sdk::northward::probe::NorthwardProbeInfo {
+                ng_gateway_domain::domain::native_artifact::NorthwardProbeInfo {
                     plugin_type: "observation-fixture".into(),
                     name: "observation-fixture".into(),
                     description: None,
@@ -1199,29 +1221,21 @@ impl Harness {
                     size: 1,
                     checksum: "a".repeat(64),
                     os_type: BinaryOsType::current(),
-                    os_arch: ng_gateway_sdk::bin_inspect::BinaryArch::current(),
+                    os_arch: ng_gateway_models::artifact_platform::BinaryArch::current(),
                 },
             ),
         );
-        let model = ng_gateway_models::entities::app::Model {
+        let activation = AppActivation {
             id: 1,
             plugin_id: 3,
             name: "observation-fixture".into(),
-            description: None,
             config: serde_json::json!({}),
             retry_policy: serde_json::to_value(ng_gateway_sdk::retry::RetryPolicy::default())?,
             queue_policy: serde_json::to_value(
                 ng_gateway_sdk::northward::model::QueuePolicy::default(),
             )?,
-            status: ng_gateway_models::enums::common::Status::Enabled,
-            created_at: None,
-            updated_at: None,
-            desired_revision: 1,
-            applied_revision: None,
-            configuration_state:
-                ng_gateway_models::domain::configuration::ConfigurationState::Pending,
-            activation_error: None,
-            configuration_updated_at: Some(chrono::Utc::now()),
+            status: ng_gateway_domain::enums::common::Status::Enabled,
+            revision: 1,
         };
         let metrics = ng_gateway_common::metrics::NGMetricsHub::new()?;
         let (sender, receiver) = ng_gateway_common::metrics::channel::bounded(
@@ -1231,19 +1245,19 @@ impl Harness {
         )?;
         let events = Arc::new(crate::northward::bus::NorthwardEventsBus::new(
             sender,
-            &ng_gateway_models::settings::Northward::default(),
+            &ng_gateway_domain::settings::Northward::default(),
         )?);
         self.northward
-            .create_and_start_app(
-                &model,
+            .create_app_with_policy(
+                &activation,
                 None,
                 Arc::clone(&events),
                 CancellationToken::new(),
-                1000,
+                StartPolicy::SyncWaitConnected { timeout_ms: 1000 },
             )
             .await?;
         Ok(AppSetup {
-            model,
+            activation,
             events,
             _receiver: receiver,
             calls,
@@ -1344,7 +1358,7 @@ async fn northward_same_revision_replacement_fences_the_exact_admitted_actor(
     fixture
         .northward
         .restart_app(
-            &app.model,
+            &app.activation,
             None,
             Arc::clone(&app.events),
             CancellationToken::new(),
@@ -1446,7 +1460,7 @@ async fn app_replacement_after_native_completion_fences_the_retained_publication
     fixture
         .northward
         .restart_app(
-            &app.model,
+            &app.activation,
             None,
             Arc::clone(&app.events),
             CancellationToken::new(),
@@ -1480,7 +1494,7 @@ async fn local_preview_keeps_original_admission_through_the_final_response_alias
             received_at: Instant::now(),
         })
         .await?;
-    let budget = publication.context().allocation_budget().clone();
+    let budget = publication.host_budget().clone();
     let before = budget.used_bytes();
     assert!(
         before > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
@@ -1501,7 +1515,7 @@ async fn local_preview_keeps_original_admission_through_the_final_response_alias
     let reply = publication
         .context()
         .respond(&serde_json::json!({"certificate":"facts"}))?;
-    let response = ng_gateway_models::domain::capability::ObservationResponse::new(
+    let response = ng_gateway_domain::ports::capability::ObservationResponse::new(
         reply,
         Arc::clone(&publication),
     )?;
@@ -1599,7 +1613,7 @@ async fn local_preview_host_stop_revokes_unfinished_consumers(
             received_at: Instant::now(),
         })
         .await?;
-    let budget = publication.context().allocation_budget().clone();
+    let budget = publication.host_budget().clone();
     fixture.owner.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(1), Arc::clone(&publication).revoked()?).await?;
     assert!(matches!(
@@ -1634,11 +1648,11 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
     service
         .mutate_fixture(
             &fixture.principal,
-            IdentityMutation::CreateRole(ng_gateway_models::domain::role::NewRole {
+            IdentityMutation::CreateRole(ng_gateway_domain::domain::role::NewRole {
                 name: "Preview fixture".into(),
                 code: "PREVIEW_FIXTURE".into(),
                 sort: None,
-                r#type: ng_gateway_models::enums::role::RoleType::Custom,
+                r#type: ng_gateway_domain::enums::role::RoleType::Custom,
                 additional_info: None,
             }),
         )
@@ -1646,7 +1660,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
     service
         .mutate_fixture(
             &fixture.principal,
-            IdentityMutation::CreateUser(ng_gateway_models::domain::user::NewUser {
+            IdentityMutation::CreateUser(ng_gateway_domain::domain::user::NewUser {
                 username: "preview-operator".into(),
                 password: "Preview private password 123".into(),
                 nickname: "Preview operator".into(),
@@ -1672,7 +1686,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
         )
         .await?;
     let login = service
-        .login_fixture(ng_gateway_models::domain::auth::LoginRequest {
+        .login_fixture(ng_gateway_domain::domain::auth::LoginAttempt {
             request_id: Uuid::new_v4(),
             username: Some("preview-operator".into()),
             password: Some("Preview private password 123".into()),
@@ -1687,7 +1701,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
         )
         .await?;
     let login = service
-        .login_fixture(ng_gateway_models::domain::auth::LoginRequest {
+        .login_fixture(ng_gateway_domain::domain::auth::LoginAttempt {
             request_id: Uuid::new_v4(),
             username: Some("preview-operator".into()),
             password: Some("Changed preview password 456".into()),
@@ -1699,7 +1713,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
             .authorize(
                 operator.user_id,
                 operator.credential_generation,
-                &ng_gateway_models::authentication::Permission::AnyRole(
+                &ng_gateway_domain::authentication::Permission::AnyRole(
                     vec!["SYSTEM_ADMIN".into()]
                 )
             )
@@ -1726,7 +1740,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
                 &fixture.principal,
                 IdentityMutation::SetRolePermissions {
                     role_id,
-                    permissions: vec![ng_gateway_models::authentication::RolePermission {
+                    permissions: vec![ng_gateway_domain::authentication::RolePermission {
                         kind: kind.into(),
                         resource: resource.into(),
                         operation: operation.into(),
@@ -1767,7 +1781,7 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
             &fixture.principal,
             IdentityMutation::SetRolePermissions {
                 role_id,
-                permissions: vec![ng_gateway_models::authentication::RolePermission {
+                permissions: vec![ng_gateway_domain::authentication::RolePermission {
                     kind: "resource".into(),
                     resource: "NORTHWARD_APP".into(),
                     operation: "READ".into(),

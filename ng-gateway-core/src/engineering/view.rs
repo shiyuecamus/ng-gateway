@@ -1,10 +1,12 @@
 //! Shared bounded presentation of immutable native engineering evidence.
 
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::domain::engineering::{
-    ArrayDimension, CountReference, CountResolution, DataDeclaration, NativeAccessEntry,
-    NativeAccessSelection, NativeAlternateAccess, NativeObjectName, NativeVariableDefinition,
-    PrimitiveOrigin, PrimitiveType, ReportEvidenceView,
+use ng_gateway_domain::{
+    domain::engineering::{
+        ArrayDimension, CountReference, CountResolution, DataDeclaration, NativeAccessEntry,
+        NativeAccessSelection, NativeAlternateAccess, NativeObjectName, NativeVariableDefinition,
+        PrimitiveOrigin, PrimitiveType, ReportEvidenceView,
+    },
+    error::engineering::EngineeringError,
 };
 use ng_proto_iec61850::{
     engineering::{BasicType, DataNode, MmsScalar, NodeKind, ReportEvidence, ValueType},
@@ -352,7 +354,7 @@ impl PageBudget {
 #[cfg(test)]
 mod native_member_tests {
     use super::PageBudget;
-    use ng_gateway_error::engineering::EngineeringError;
+    use ng_gateway_domain::error::engineering::EngineeringError;
     use ng_proto_iec61850::mms::{
         alternate::{AlternateAccess, Entry, Selection},
         codec::{ObjectName, VariableDefinition},

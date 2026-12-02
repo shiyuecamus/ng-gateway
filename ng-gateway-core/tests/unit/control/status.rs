@@ -1,6 +1,7 @@
-//! Pure local status state and receiving ownership; no database or control work is entered.
+//! Local status and receiving ownership with an unavailable installed control store.
 
-use super::*;
+use super::{tests::closed_control_store, *};
+use ng_gateway_domain::{authentication::Permission, rbac::SYSTEM_ADMIN_ROLE_CODE};
 use std::{error::Error, io, panic::catch_unwind};
 
 /// Readiness, cancellation and permit counters retain their original independent meanings.
@@ -9,7 +10,7 @@ async fn status_preserves_ready_cancel_and_exact_counts_through_live_reduction(
 ) -> Result<(), Box<dyn Error>> {
     let original = ByteBudget::try_new(1024 * 1024)?;
     let coordinator = ControlCoordinator::new(
-        DatabaseConnection::default(),
+        closed_control_store().await?,
         ControlSettings::default(),
         original.clone(),
     )?;
@@ -117,7 +118,7 @@ async fn registry_expansion_checks_the_original_backing_before_policy_commit(
 ) -> Result<(), Box<dyn Error>> {
     let original = ByteBudget::try_new(1024 * 1024)?;
     let coordinator = ControlCoordinator::new(
-        DatabaseConnection::default(),
+        closed_control_store().await?,
         ControlSettings::default(),
         original.clone(),
     )?;
@@ -160,8 +161,6 @@ async fn registry_expansion_checks_the_original_backing_before_policy_commit(
 #[tokio::test]
 async fn credential_lease_keeps_the_same_execution_across_online_quota_revisions(
 ) -> Result<(), Box<dyn Error>> {
-    use ng_gateway_models::{authentication::Permission, rbac::SYSTEM_ADMIN_ROLE_CODE};
-
     let auth = crate::auth::tests::Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = ControlSettings {
@@ -170,7 +169,11 @@ async fn credential_lease_keeps_the_same_execution_across_online_quota_revisions
         ..ControlSettings::default()
     };
     let initial = ControlAdmissionQuotaLimits::from(&settings);
-    let owner = ControlCoordinator::new(auth.db.clone(), settings, auth.original_runtime.clone())?;
+    let owner = ControlCoordinator::new(
+        auth.repository().control_operations(),
+        settings,
+        auth.original_runtime.clone(),
+    )?;
     let permission = Permission::AnyRole(vec![SYSTEM_ADMIN_ROLE_CODE.into()]);
     let first = auth
         .service
@@ -225,7 +228,7 @@ async fn fault_snapshot_keeps_first_scalar_prefix_and_receiving_owner_through_re
     let original = ByteBudget::try_new(1024 * 1024)?;
     let root_only = original.used_bytes();
     let coordinator = ControlCoordinator::new(
-        DatabaseConnection::default(),
+        closed_control_store().await?,
         ControlSettings::default(),
         original.clone(),
     )?;
@@ -292,13 +295,143 @@ async fn fault_snapshot_keeps_first_scalar_prefix_and_receiving_owner_through_re
     Ok(())
 }
 
+/// The hosted read observes credentials only after the original fault can be received.
+#[tokio::test]
+async fn credentials_use_original_credit() -> Result<(), Box<dyn Error>> {
+    let original = ByteBudget::try_new(1024 * 1024)?;
+    let coordinator = ControlCoordinator::new(
+        closed_control_store().await?,
+        ControlSettings::default(),
+        original.clone(),
+    )?;
+    coordinator.ready.store(true, Ordering::Release);
+    let baseline = original.used_bytes();
+
+    let receiving = DataLease::from(ByteLease::new(original.clone()));
+    let ready = coordinator.status_with_credentials(&receiving, || true)?;
+    assert!(ready.available && ready.fault.is_none());
+    assert_eq!(receiving.bytes(), 0);
+    let pressure = original
+        .reserve(original.limit() - original.used_bytes())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    let mut witnessed = false;
+    let refused = coordinator.status_with_credentials(&receiving, || {
+        witnessed = true;
+        false
+    });
+    assert!(witnessed && matches!(refused, Err(NGError::DataAdmission)));
+    assert_eq!(receiving.bytes(), 0);
+    drop(pressure);
+
+    let blocked = coordinator.status_with_credentials(&receiving, || false)?;
+    let message =
+        "An enabled administrator must finish credential setup before new controls can be admitted";
+    assert!(!blocked.available);
+    assert_eq!(blocked.fault.as_deref(), Some(message));
+    assert_eq!(receiving.bytes(), message.len());
+    drop(blocked);
+    assert_eq!(original.used_bytes(), baseline + message.len());
+    drop(receiving);
+    assert_eq!(original.used_bytes(), baseline);
+
+    let receiving = DataLease::from(ByteLease::new(original.clone()));
+    let first = "Original control fault";
+    coordinator.fault.record(first);
+    let pressure = original
+        .reserve(original.limit() - original.used_bytes())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    witnessed = false;
+    let refused = coordinator.status_with_credentials(&receiving, || {
+        witnessed = true;
+        false
+    });
+    assert!(!witnessed && matches!(refused, Err(NGError::DataAdmission)));
+    assert_eq!(receiving.bytes(), 0);
+    drop(pressure);
+
+    let previous = coordinator.status_with_credentials(&receiving, || false)?;
+    assert!(!previous.available);
+    assert_eq!(previous.fault.as_deref(), Some(first));
+    assert_eq!(receiving.bytes(), first.len());
+    coordinator.cancel.cancel();
+    let cancelled = coordinator.status_with_credentials(&receiving, || true)?;
+    assert!(!cancelled.available);
+    assert_eq!(cancelled.fault.as_deref(), Some(first));
+    drop((previous, cancelled));
+    drop(receiving);
+    assert_eq!(original.used_bytes(), baseline);
+    Ok(())
+}
+
+/// The actual status reader retains admitted diagnostic bytes until the last receipt retires.
+#[tokio::test]
+async fn bootstrap_status_copy_refuses_recovers_and_retains_the_last_receipt(
+) -> Result<(), Box<dyn Error>> {
+    let original = ByteBudget::try_new(1024 * 1024)?;
+    let coordinator = ControlCoordinator::new(
+        closed_control_store().await?,
+        ControlSettings {
+            max_pending: 9,
+            ..ControlSettings::default()
+        },
+        original.clone(),
+    )?;
+    coordinator.ready.store(true, Ordering::Release);
+    let _pending = (coordinator.admit()?, coordinator.admit()?);
+    let baseline = original.used_bytes();
+    let receiving = Shared::try_new(&original, || {
+        DataLease::from(ByteLease::new(original.clone()))
+    })?;
+    let alias = receiving.clone();
+    let pressure = original
+        .reserve(original.limit() - original.used_bytes())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    assert!(matches!(
+        coordinator.status_with_credentials(&receiving, || false),
+        Err(NGError::DataAdmission)
+    ));
+    assert_eq!(receiving.bytes(), 0);
+    drop(pressure);
+
+    let status = coordinator.status_with_credentials(&receiving, || false)?;
+    let text = status
+        .fault
+        .as_ref()
+        .ok_or("bootstrap diagnostic missing")?;
+    const BOOTSTRAP: &str =
+        "An enabled administrator must finish credential setup before new controls can be admitted";
+    assert!(!status.available);
+    assert_eq!(text, BOOTSTRAP);
+    assert_eq!(text.capacity(), BOOTSTRAP.len());
+    assert_eq!(receiving.bytes(), text.capacity());
+    assert_eq!(
+        (status.active_operations, status.maximum_active_operations),
+        (2, 9)
+    );
+    assert_eq!(
+        serde_json::to_value(&status)?,
+        serde_json::json!({
+            "available": false,
+            "fault": BOOTSTRAP,
+            "activeOperations": 2,
+            "maximumActiveOperations": 9
+        })
+    );
+    drop(status);
+    drop(receiving);
+    assert!(original.used_bytes() > baseline);
+    drop(alias);
+    assert_eq!(original.used_bytes(), baseline);
+    Ok(())
+}
+
 /// Poison keeps its original diagnostic and readiness semantics without clearing the lock state.
 #[tokio::test]
 async fn poisoned_fault_snapshot_preserves_fixed_text_and_refuses_without_losing_state(
 ) -> Result<(), Box<dyn Error>> {
     let original = ByteBudget::try_new(1024 * 1024)?;
     let coordinator = ControlCoordinator::new(
-        DatabaseConnection::default(),
+        closed_control_store().await?,
         ControlSettings::default(),
         original.clone(),
     )?;

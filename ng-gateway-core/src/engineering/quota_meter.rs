@@ -1,6 +1,6 @@
 //! Observations taken from the original engineering job and model permits.
 
-use ng_gateway_models::domain::resource_quota::{QuotaAmount, QuotaUsage};
+use ng_gateway_domain::domain::resource_quota::{QuotaAmount, QuotaUsage};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};

@@ -4,7 +4,7 @@
 //! instrumentation in the gateway.
 
 use dashmap::{mapref::entry::Entry, DashMap};
-use ng_gateway_error::{NGError, NGResult};
+use ng_gateway_domain::error::{NGError, NGResult};
 use prometheus::{
     opts, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
     Registry,
@@ -36,7 +36,6 @@ pub enum DropReason {
 
 impl DropReason {
     /// Convert to the Prometheus `reason` label value.
-    #[inline]
     pub const fn as_label(self) -> &'static str {
         match self {
             DropReason::Full => "full",
@@ -48,7 +47,6 @@ impl DropReason {
     }
 }
 
-#[inline]
 fn register_collector_into(
     registry: &Registry,
     collector: Box<dyn prometheus::core::Collector>,
@@ -77,25 +75,21 @@ pub struct QueueMetricHandles {
 
 impl QueueMetricHandles {
     /// Set the scrape-time depth gauge.
-    #[inline]
     pub fn set_depth(&self, depth: i64) {
         self.depth.set(depth);
     }
 
     /// Set the fixed capacity gauge.
-    #[inline]
     pub fn set_capacity(&self, capacity: i64) {
         self.capacity.set(capacity);
     }
 
     /// Observe blocked seconds histogram.
-    #[inline]
     pub fn observe_blocked_seconds(&self, seconds: f64) {
         self.blocked_seconds.observe(seconds);
     }
 
     /// Increment a dropped counter by reason.
-    #[inline]
     pub fn inc_dropped(&self, reason: DropReason) {
         match reason {
             DropReason::Full => {

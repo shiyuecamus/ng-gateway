@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::{
     fs::{self, File, TryLockError},
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
 };
 use tempfile::{Builder, NamedTempFile};
@@ -19,11 +19,71 @@ const OBJECTS: &str = "objects";
 const CURRENT: &str = "CURRENT";
 const MANIFEST_LIMIT: usize = 64 * 1024;
 
+/// Each payload has an independent immutable selection within a Cargo profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CohortKind {
+    Full,
+    Host,
+    SdkReference,
+}
+
+impl CohortKind {
+    pub(super) const fn from_flags(host_only: bool, sdk_reference: bool) -> Self {
+        if sdk_reference {
+            Self::SdkReference
+        } else if host_only {
+            Self::Host
+        } else {
+            Self::Full
+        }
+    }
+
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Host => "bin-only",
+            Self::SdkReference => "sdk-reference",
+        }
+    }
+
+    fn validate(self, manifest: &BuildManifest) -> Result<()> {
+        let matches = match self {
+            Self::Full => manifest.artifacts.len() > 1,
+            Self::Host => manifest.artifacts.len() == 1,
+            Self::SdkReference => sdk_reference_images(manifest),
+        };
+        if !matches {
+            bail!(
+                "Build cohort contains the wrong host/module selection for {}",
+                self.directory()
+            );
+        }
+        Ok(())
+    }
+}
+
+fn sdk_reference_images(manifest: &BuildManifest) -> bool {
+    manifest.artifacts.len() == 3
+        && manifest
+            .host_filename()
+            .is_ok_and(|name| name == "ng-gateway-bin")
+        && [".so", ".dylib"].into_iter().any(|suffix| {
+            ["libng_driver_modbus", "libng_plugin_thingsboard"]
+                .into_iter()
+                .all(|stem| {
+                    manifest
+                        .artifacts
+                        .iter()
+                        .any(|artifact| artifact.filename.strip_suffix(suffix) == Some(stem))
+                })
+        })
+}
+
 /// The only producer allowed to use one Cargo target root through build and capture.
 pub(super) struct BuildPublication {
     target: PathBuf,
     store: Dir,
-    _lock: File,
+    lock: File,
 }
 
 /// A verified cohort outside Cargo's mutable profile directory.
@@ -52,22 +112,22 @@ impl BuildPublication {
         Ok(Self {
             target,
             store,
-            _lock: lock,
+            lock,
         })
     }
 
     /// Install the complete object before changing the selected identity.
-    pub(super) fn publish(self, output: BuildOutput, bin_only: bool) -> Result<PublishedBuild> {
+    pub(super) fn publish(self, output: BuildOutput, kind: CohortKind) -> Result<PublishedBuild> {
         let BuildOutput {
             directory,
             manifest,
             images,
         } = output;
-        validate_variant(&manifest, bin_only)?;
+        kind.validate(&manifest)?;
         let profile = directory
             .strip_prefix(&self.target)
             .context("Completed build lies outside its locked Cargo target")?;
-        let slot_path = slot_path(profile, bin_only);
+        let slot_path = profile.join(kind.directory());
         let slot = open_slot(&self.store, &slot_path, true)?;
         let objects = child_dir(&slot, Path::new(OBJECTS), true)?;
         let previous = selection(&slot)?;
@@ -80,7 +140,7 @@ impl BuildPublication {
         let directory = slot_base.join(OBJECTS).join(&id);
         match objects.open_dir_nofollow(&id) {
             Ok(object) => {
-                read_object(&object, &id, bin_only)?;
+                read_object(&object, &id, kind)?;
                 sync_directory(&object)?;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -103,12 +163,16 @@ impl BuildPublication {
                 file.write_all(&bytes)?;
                 seal_file(&file, 0o644)?;
                 drop(file);
-                let stage_file = stage.into_std_file();
                 #[cfg(unix)]
-                stage_file.set_permissions(fs::Permissions::from_mode(0o755))?;
-                #[cfg(unix)]
-                stage_file.sync_all()?;
-                drop(stage_file);
+                {
+                    let stage_file = stage
+                        .open(".")
+                        .context("Cannot reopen the staged build cohort directory")?
+                        .into_std();
+                    seal_file(&stage_file, 0o755)
+                        .context("Cannot seal the staged build cohort directory")?;
+                }
+                drop(stage);
                 objects.rename(name, &objects, &id)?;
             }
             Err(error) => return Err(error).context("Cannot open the build cohort object"),
@@ -135,13 +199,28 @@ impl BuildPublication {
     }
 }
 
+impl Drop for BuildPublication {
+    /// Release the writer lease when publication ends, even if a spawned process
+    /// still holds a duplicate of the open file description.
+    fn drop(&mut self) {
+        if let Err(error) = self.lock.unlock() {
+            // Destructors cannot return diagnostics, and writing one must not unwind.
+            drop(writeln!(
+                io::stderr().lock(),
+                "Failed to release the build publication lock for {} ({error})",
+                self.target.display()
+            ));
+        }
+    }
+}
+
 impl PublishedBuild {
     /// Resolve selection once, then verify and return the immutable object.
     pub(super) fn current(
         target_dir: &Path,
         profile: &str,
         target: Option<&str>,
-        bin_only: bool,
+        kind: CohortKind,
     ) -> Result<Self> {
         if !matches!(profile, "debug" | "release") {
             bail!("Supported build profiles are debug and release");
@@ -156,7 +235,7 @@ impl PublishedBuild {
             relative.push(target);
         }
         relative.push(profile);
-        let slot_path = slot_path(&relative, bin_only);
+        let slot_path = relative.join(kind.directory());
         let target = target_dir
             .canonicalize()
             .context("Missing build target directory; run cargo xtask build first")?;
@@ -169,7 +248,7 @@ impl PublishedBuild {
             selection(&slot)?.context("No selected build cohort; run cargo xtask build first")?;
         let objects = slot.open_dir_nofollow(OBJECTS)?;
         let object = objects.open_dir_nofollow(&id)?;
-        let manifest = read_object(&object, &id, bin_only)?;
+        let manifest = read_object(&object, &id, kind)?;
         Ok(Self {
             directory: target.join(STORE).join(slot_path).join(OBJECTS).join(id),
             manifest,
@@ -203,11 +282,6 @@ impl PublishedBuild {
         })?;
         Ok(())
     }
-}
-
-/// Keep full and host-only selection independent under Cargo's target/profile key.
-fn slot_path(profile: &Path, bin_only: bool) -> PathBuf {
-    profile.join(if bin_only { "bin-only" } else { "full" })
 }
 
 /// Resolve each store component without following symlinks.
@@ -267,24 +341,16 @@ fn selection(slot: &Dir) -> Result<Option<String>> {
 }
 
 /// Verify manifest identity, kind and content from an opened immutable object.
-fn read_object(object: &Dir, id: &str, bin_only: bool) -> Result<BuildManifest> {
+fn read_object(object: &Dir, id: &str, kind: CohortKind) -> Result<BuildManifest> {
     let bytes = control_bytes(object, BuildManifest::FILENAME, MANIFEST_LIMIT)?;
     if hex::encode(Sha256::digest(&bytes)) != id {
         bail!("Build cohort manifest does not match object {id}");
     }
     let manifest: BuildManifest = serde_json::from_slice(&bytes)?;
     manifest.validate()?;
-    validate_variant(&manifest, bin_only)?;
+    kind.validate(&manifest)?;
     manifest.verify_payloads(object)?;
     Ok(manifest)
-}
-
-/// Refuse a manifest that cannot supply the requested build kind.
-fn validate_variant(manifest: &BuildManifest, bin_only: bool) -> Result<()> {
-    if (manifest.artifacts.len() == 1) != bin_only {
-        bail!("Build cohort contains the wrong host/module selection");
-    }
-    Ok(())
 }
 
 /// Persist a newly staged file before its directory becomes visible.
@@ -297,11 +363,106 @@ fn seal_file(file: &File, mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Flush directory entries where directory fsync is supported by std.
+/// Flush directory entries through the retained capability.
 fn sync_directory(directory: &Dir) -> Result<()> {
     #[cfg(unix)]
-    directory.try_clone()?.into_std_file().sync_all()?;
+    directory.open(".")?.sync_all()?;
     #[cfg(not(unix))]
     let _ = directory;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{BuildManifest, BuildOutput, BuildPublication, CohortKind, PublishedBuild};
+    use crate::build_artifacts::ArtifactReceipt;
+    use anyhow::{Context, Result};
+    use cap_std::{ambient_authority, fs::Dir};
+    use std::{ffi::OsStr, fs};
+
+    /// A duplicated OS handle must not extend the lifetime of a retired publisher.
+    #[test]
+    fn retires_publication_lock_despite_duplicated_handle() -> Result<()> {
+        let target = tempfile::tempdir()?;
+        let publisher = BuildPublication::begin(target.path())?;
+        let inherited = publisher.lock.try_clone()?;
+        let conflict = BuildPublication::begin(target.path())
+            .err()
+            .context("An active publisher admitted a second writer")?;
+        assert!(conflict.to_string().contains("Another xtask build owns"));
+        drop(publisher);
+        let successor = BuildPublication::begin(target.path())?;
+        drop(inherited);
+        assert!(BuildPublication::begin(target.path()).is_err());
+        drop(successor);
+        Ok(())
+    }
+
+    /// Only the two published reference module roles may enter this payload.
+    #[test]
+    fn sdk_reference_selects_modbus_and_thingsboard() -> Result<()> {
+        let receipt = |name: &str| ArtifactReceipt {
+            filename: name.into(),
+            sha256: "a".repeat(64),
+        };
+        let mut manifest = BuildManifest {
+            build_id: "b".repeat(64),
+            artifacts: vec![
+                receipt("ng-gateway-bin"),
+                receipt("libng_driver_modbus.so"),
+                receipt("libng_plugin_thingsboard.so"),
+            ],
+        };
+        CohortKind::SdkReference.validate(&manifest)?;
+        assert!(CohortKind::Host.validate(&manifest).is_err());
+        manifest.artifacts[1] = receipt("libng_driver_dnp3.so");
+        assert!(CohortKind::SdkReference.validate(&manifest).is_err());
+        manifest.artifacts[1] = receipt("libng_driver_modbus.dylib");
+        assert!(CohortKind::SdkReference.validate(&manifest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_sdk_reference_cohort() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let target = workspace.path().canonicalize()?;
+        let release = target.join("release");
+        fs::create_dir(&release)?;
+        let inputs = Dir::open_ambient_dir(&release, ambient_authority())?;
+        let names = [
+            "ng-gateway-bin",
+            "libng_driver_modbus.so",
+            "libng_plugin_thingsboard.so",
+        ];
+        for name in names {
+            fs::write(release.join(name), name.as_bytes())?;
+        }
+        let publish = || -> Result<PublishedBuild> {
+            let captured = names
+                .iter()
+                .map(|name| ArtifactReceipt::capture(&inputs, OsStr::new(name)))
+                .collect::<Result<Vec<_>>>()?;
+            let (artifacts, images) = captured.into_iter().unzip();
+            BuildPublication::begin(&target)?.publish(
+                BuildOutput {
+                    directory: release.clone(),
+                    manifest: BuildManifest {
+                        build_id: "a".repeat(64),
+                        artifacts,
+                    },
+                    images,
+                },
+                CohortKind::SdkReference,
+            )
+        };
+
+        let initial = publish()?;
+        let selected = PublishedBuild::current(&target, "release", None, CohortKind::SdkReference)?;
+        assert_eq!(selected.directory, initial.directory);
+        for name in names {
+            assert_eq!(fs::read(selected.directory.join(name))?, name.as_bytes());
+        }
+        assert_eq!(publish()?.directory, initial.directory);
+        Ok(())
+    }
 }

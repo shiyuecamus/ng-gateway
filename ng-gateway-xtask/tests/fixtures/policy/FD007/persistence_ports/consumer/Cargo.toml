@@ -1,0 +1,9 @@
+[package]
+name = "fixture-consumer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fixture-repository = { path = "../repository" }
+fixture-store = { path = "../store" }

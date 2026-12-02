@@ -1,7 +1,7 @@
 use ng_plugin_kafka::config::{KafkaPluginConfig, KafkaSecurityProtocol};
 
 #[test]
-fn test_config_deserialize_minimal_plaintext() {
+fn deserialize_plaintext_config() {
     let raw = serde_json::json!({
         "connection": {
             "bootstrapServers": "127.0.0.1:9092",

@@ -1,9 +1,9 @@
 //! Digest-addressed sources with file-before-catalog durability and owned GC.
 
 use super::{input::Source, validator::Dialect};
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::engineering::AssetInfo,
+    error::engineering::EngineeringError,
     settings::{EngineeringAssetQuotaLimits, EngineeringSettings},
 };
 use ng_gateway_sdk::engineering::AssetDigest;

@@ -1,0 +1,197 @@
+//! Read actual Cargo events and the terminal of the scoped native test build.
+
+use super::{bounded, decode, upstream_pin, Artifact, Envelope};
+use anyhow::{ensure, Context, Result};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+};
+
+#[derive(Deserialize)]
+pub(super) struct Build {
+    pub(super) schema_version: u8,
+    pub(super) phase: String,
+    pub(super) root: PathBuf,
+    pub(super) target: PathBuf,
+    pub(super) profile: String,
+    pub(super) toolchain: String,
+    pub(super) feature_selection: String,
+    pub(super) source_sha256: String,
+    pub(super) cargo_events_sha256: String,
+    pub(super) workspace_tests_sha256: String,
+    pub(super) inputs_sha256: BTreeMap<PathBuf, Option<String>>,
+    pub(super) executables_sha256: BTreeMap<PathBuf, String>,
+    pub(super) command: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct WorkspaceTests {
+    pub(super) schema_version: u8,
+    pub(super) source_sha256: String,
+    pub(super) cargo_terminal_sha256: String,
+    pub(super) build_finished_success: bool,
+    pub(super) command_state: String,
+    pub(super) command_exit_code: i32,
+    pub(super) test_stdout_start_bytes: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct Terminal {
+    pub(super) state: String,
+    pub(super) exit_code: i32,
+    pub(super) cwd: PathBuf,
+    pub(super) target: PathBuf,
+    pub(super) argv: Vec<String>,
+    pub(super) log: Artifact,
+    pub(super) unretired_group_members_after_leader_exit: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CargoUnit {
+    pub(super) package_id: String,
+    pub(super) manifest_path: PathBuf,
+    pub(super) target: CargoTarget,
+    pub(super) profile: CargoProfile,
+    pub(super) features: Vec<String>,
+    pub(super) executable: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CargoTarget {
+    pub(super) name: String,
+    pub(super) kind: Vec<String>,
+    pub(super) src_path: PathBuf,
+    pub(super) edition: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CargoProfile {
+    pub(super) test: bool,
+    pub(super) opt_level: String,
+    pub(super) debug_assertions: bool,
+}
+
+pub(super) fn host(compiler: &str) -> Result<(&str, &str)> {
+    let host = compiler
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .context("Workspace compiler has no host triple")?;
+    let arch = host
+        .split('-')
+        .next()
+        .context("Toolchain host has no architecture")?;
+    let os = if host.ends_with("-apple-darwin") {
+        "macos"
+    } else if host.contains("-linux-") {
+        "linux"
+    } else {
+        anyhow::bail!("Unsupported host in selected native Rust test evidence")
+    };
+    Ok((arch, os))
+}
+
+pub(super) fn units(root: &Path, envelope: &Envelope, build: &Build) -> Result<Facts> {
+    let flags = [
+        "--locked",
+        "--release",
+        "--all-features",
+        "--workspace",
+        "--no-fail-fast",
+    ];
+    ensure!(
+        build.command.get(1).is_some_and(|cmd| cmd == "test")
+            && flags
+                .iter()
+                .all(|flag| build.command.iter().any(|value| value == flag))
+            && !build
+                .command
+                .iter()
+                .any(|value| value == "--no-run" || value == "--target"),
+        "Test macro requires the host workspace Release Cargo test mode"
+    );
+    let terminal: Terminal = decode(root, &envelope.cargo_terminal)?;
+    let workspace: WorkspaceTests = decode(root, &envelope.workspace_tests)?;
+    let events = envelope.cargo_events.verified_path(root)?;
+    ensure!(
+        terminal.cwd == root
+            && terminal.target == build.target
+            && terminal.argv == build.command
+            && terminal
+                .unretired_group_members_after_leader_exit
+                .is_empty()
+            && matches!(terminal.state.as_str(), "PASSED" | "FAILED")
+            && terminal.exit_code >= 0
+            && (terminal.exit_code == 0) == (terminal.state == "PASSED")
+            && workspace.schema_version == 1
+            && workspace.source_sha256 == build.source_sha256
+            && workspace.build_finished_success
+            && workspace.cargo_terminal_sha256 == envelope.cargo_terminal.sha256
+            && workspace.command_state == terminal.state
+            && workspace.command_exit_code == terminal.exit_code
+            && build.workspace_tests_sha256 == envelope.workspace_tests.sha256
+            && build.cargo_events_sha256 == envelope.cargo_events.sha256,
+        "Workspace test producer terminal or source metadata differs"
+    );
+    let raw_events = bounded(&events)?;
+    ensure!(
+        u64::try_from(raw_events.len())? == workspace.test_stdout_start_bytes,
+        "Workspace Cargo events must be the actual stdout build prefix"
+    );
+    let stdout = terminal.log.verified_log(root)?;
+    ensure!(
+        stdout.starts_with(&raw_events),
+        "Workspace event prefix differs from Cargo stdout"
+    );
+    let mut collected = Vec::new();
+    let mut tokio_macros = BTreeSet::new();
+    let mut upstream_pin = upstream_pin::Units::default();
+    let mut success = false;
+    for line in BufReader::new(raw_events.as_slice()).lines() {
+        ensure!(!success, "Workspace test build event was not last");
+        let event: Value = serde_json::from_str(&line?)?;
+        upstream_pin.observe(root, &event);
+        match event["reason"].as_str() {
+            Some("compiler-artifact") if event["profile"]["test"] == true => {
+                collected.push(serde_json::from_value(event)?);
+            }
+            Some("compiler-artifact") if event["target"]["name"] == "tokio_macros" => {
+                let is_proc_macro = event["target"]["kind"]
+                    .as_array()
+                    .is_some_and(|kind| kind.len() == 1 && kind[0] == "proc-macro");
+                if is_proc_macro
+                    && event["package_id"]
+                        .as_str()
+                        .is_some_and(|id| id.contains("#tokio-macros@"))
+                {
+                    let path = event["target"]["src_path"]
+                        .as_str()
+                        .context("Tokio test macro has no Cargo root")?;
+                    tokio_macros.insert(PathBuf::from(path));
+                }
+            }
+            Some("build-finished") => {
+                ensure!(event["success"] == true, "Workspace Cargo build failed");
+                success = true;
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        success && !collected.is_empty(),
+        "No successful real Cargo test artifact events"
+    );
+    Ok(Facts {
+        tests: collected,
+        tokio_macros,
+        upstream_pin,
+    })
+}
+
+pub(super) struct Facts {
+    pub(super) tests: Vec<CargoUnit>,
+    pub(super) tokio_macros: BTreeSet<PathBuf>,
+    pub(super) upstream_pin: upstream_pin::Units,
+}

@@ -14,7 +14,13 @@ mod write;
 use connector::ModbusConnector;
 use converter::ModbusConverter;
 use metadata::build_metadata;
+#[cfg(feature = "phase01-observation")]
+use ng_gateway_sdk::ffi::preparation_observer::ObservedAllocator;
 use ng_gateway_sdk::ng_driver_factory;
+
+#[cfg(feature = "phase01-observation")]
+#[global_allocator]
+static OBSERVED: ObservedAllocator<std::alloc::System> = ObservedAllocator::new(std::alloc::System);
 
 ng_driver_factory!(
     name = "Modbus",

@@ -27,7 +27,6 @@ pub struct ReconnectHandle {
 }
 
 impl ReconnectHandle {
-    #[inline]
     pub(crate) fn new(tx: mpsc::Sender<Arc<str>>) -> Self {
         Self { tx }
     }
@@ -35,7 +34,6 @@ impl ReconnectHandle {
     /// Best-effort reconnect request.
     ///
     /// Returns `true` if the request was enqueued, `false` otherwise.
-    #[inline]
     pub fn try_request_reconnect(&self, reason: impl Into<Arc<str>>) -> bool {
         self.tx.try_send(reason.into()).is_ok()
     }
@@ -71,7 +69,6 @@ pub struct SessionContext {
 
 impl SessionContext {
     /// Create a fatal failure report with a summary string.
-    #[inline]
     pub fn fatal(
         &self,
         phase: FailurePhase,
@@ -167,7 +164,6 @@ pub trait Connector: Send + Sync + 'static {
     ///
     /// # Default
     /// Strict serialization (`serial()`).
-    #[inline]
     fn collector_concurrency_profile_hint(&self) -> CollectorConcurrencyProfile {
         CollectorConcurrencyProfile::serial()
     }
@@ -244,13 +240,11 @@ pub trait Connector: Send + Sync + 'static {
     ) -> FailureKind;
 
     /// Build a UI/alert-friendly summary string for an error.
-    #[inline]
     fn error_summary(&self, err: &<Self::Session as Session>::Error) -> Arc<str> {
         Arc::<str>::from(err.to_string())
     }
 
     /// Optional stable error code for aggregation/alerting.
-    #[inline]
     fn error_code(&self, _err: &<Self::Session as Session>::Error) -> Option<Arc<str>> {
         None
     }

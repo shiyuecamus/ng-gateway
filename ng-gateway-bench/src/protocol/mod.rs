@@ -33,7 +33,7 @@ pub struct ChannelRuntime {
     /// Channel index in the benchmark scenario (0-based).
     pub channel_idx: usize,
     /// The driver instance for this channel.
-    pub driver: ng_gateway_runtime::allocation::Shared<dyn Driver>,
+    pub driver: ng_gateway_sdk::allocation::Shared<dyn Driver>,
     /// Business devices attached to this channel.
     pub devices: Vec<Arc<dyn RuntimeDevice>>,
     /// Points grouped by device id, pre-built as Arc slices for collect calls.
@@ -75,7 +75,7 @@ impl ChannelRuntime {
             },
             ng_gateway_sdk::collection::plan::CollectionPlan::from_items(
                 &self.points_by_device,
-                ng_gateway_runtime::admission::ByteBudget::try_new(16 * 1024 * 1024)
+                ng_gateway_sdk::admission::ByteBudget::try_new(16 * 1024 * 1024)
                     .map_err(|_| ng_gateway_sdk::error::DriverError::ServiceUnavailable)?,
             )?,
             std::time::Instant::now() + std::time::Duration::from_secs(30),

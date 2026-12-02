@@ -1,6 +1,6 @@
 //! One resizable admission owner shared by active and newly queued collections.
 
-use ng_gateway_error::{NGError, NGResult};
+use ng_gateway_domain::error::{NGError, NGResult};
 use ng_gateway_sdk::error::{DriverError, DriverResult};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;

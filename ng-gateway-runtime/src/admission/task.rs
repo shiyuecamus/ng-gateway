@@ -10,8 +10,18 @@ use std::{
 };
 use tokio::{
     runtime::{Handle, PreparedBlockingTask},
-    task::{JoinError, JoinHandle},
+    task::{Id, JoinError, JoinHandle},
 };
+
+/// Identifies the actual task instance retained by a join owner.
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
+pub struct TaskInstanceKey(Id);
+
+impl<T> From<&JoinHandle<T>> for TaskInstanceKey {
+    fn from(task: &JoinHandle<T>) -> Self {
+        Self(task.id())
+    }
+}
 
 /// A host's actual bounded task handles and their physical registry backing.
 ///

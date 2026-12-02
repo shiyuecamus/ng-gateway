@@ -1,11 +1,13 @@
 //! Native AP target identity, physical-radio independence and actual channel-query ownership.
 
 use super::{current::CurrentApFiles, update::Interface};
-use ng_gateway_error::{
-    network::{ApFileFault, ApFileStage},
-    NGResult,
+use ng_gateway_domain::{
+    domain::network::{ApMode, NetworkCapabilities},
+    error::{
+        network::{ApFileFault, ApFileStage},
+        NGResult,
+    },
 };
-use ng_gateway_models::domain::network::{ApMode, NetworkCapabilities};
 use std::io;
 
 /// One selected interface and its actual phy remain borrowed from the same input snapshot.
@@ -35,7 +37,7 @@ impl<'a> ApTarget<'a> {
         let (interface, phy) = match caps.ap_mode {
             ApMode::DedicatedCard => {
                 let suitable =
-                    |value: &&ng_gateway_models::domain::network::WirelessInterfaceCapability| {
+                    |value: &&ng_gateway_domain::domain::network::WirelessInterfaceCapability| {
                         value.name != sta.name
                             && !value.phy.is_empty()
                             && value.phy != sta.phy
@@ -90,6 +92,6 @@ impl<'a> ApTarget<'a> {
 }
 
 /// Inconsistent native identity is an operation failure, never fabricated hardware success.
-fn unusable() -> ng_gateway_error::NGError {
+fn unusable() -> ng_gateway_domain::error::NGError {
     ApFileFault::new(0, ApFileStage::Prepare, &io::ErrorKind::Unsupported.into()).into()
 }

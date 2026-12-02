@@ -3,11 +3,11 @@
 use super::{
     application, state::ConnectionConfig, Connection, Error, OutboundI, Priority, TransportWritten,
 };
-use ng_gateway_runtime::cancellation::Cancellation;
-use ng_proto_iec104::{asdu::Asdu, frame::Apdu};
+use ng_gateway_sdk::cancellation::Cancellation;
 use ng_proto_iec104::{
+    asdu::Asdu,
     command::{Message, Request},
-    frame::{Sequence, MIN_INFORMATION_BYTES},
+    frame::{Apdu, Sequence, MIN_INFORMATION_BYTES},
     interrogation::{Conclusion, Kind, Progress, Target, Transaction},
 };
 use std::{sync::Arc, time::Instant};

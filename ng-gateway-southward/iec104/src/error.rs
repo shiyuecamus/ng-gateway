@@ -5,7 +5,7 @@ use thiserror::Error;
 pub enum Error {
     /// Native cancellation storage refusal and invalid hierarchy remain distinct.
     #[error(transparent)]
-    Cancellation(#[from] ng_gateway_runtime::cancellation::CancellationError),
+    Cancellation(#[from] ng_gateway_sdk::cancellation::CancellationError),
     /// Native owned ASDU conversion retains its original request/application cause.
     #[error(transparent)]
     OwnedAsdu(#[from] ng_proto_iec104::asdu::OwnedError),
@@ -74,7 +74,7 @@ pub enum Error {
 impl From<Error> for ng_gateway_sdk::error::DriverError {
     fn from(error: Error) -> Self {
         match error {
-            Error::Cancellation(ng_gateway_runtime::cancellation::CancellationError::Capacity) => {
+            Error::Cancellation(ng_gateway_sdk::cancellation::CancellationError::Capacity) => {
                 Self::ResourceExhausted {
                     resource: "IEC104 native cancellation storage".into(),
                 }

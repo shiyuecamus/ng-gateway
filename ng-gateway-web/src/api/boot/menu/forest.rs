@@ -1,14 +1,16 @@
 //! Menu-only flat ownership and iterative JSON output; no recursive owned nodes.
+use crate::response::{
+    error::{output_failure, WebError},
+    WebResponse,
+};
 use actix_web::{
     body::BoxBody,
     http::{header, StatusCode},
     HttpRequest, HttpResponse, Responder,
 };
 use bytes::Bytes;
-use ng_gateway_error::web::{output_failure, WebError};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::menu::{MenuInfo, MenuMeta},
-    web::WebResponse,
     DEFAULT_ROOT_TREE_ID,
 };
 use ng_gateway_runtime::{

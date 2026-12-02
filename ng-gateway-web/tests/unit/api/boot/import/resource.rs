@@ -1,12 +1,16 @@
 //! Workbook producer bounds and HTTP worker retirement, independent of a Gateway.
 
 use super::tests::workbook;
-use crate::api::boot::device::fixture::{arrival, web_owner, OwnedSystem};
-use crate::api::boot::import::transport::Service;
+use crate::{
+    api::boot::{
+        device::fixture::{arrival, web_owner, OwnedSystem},
+        import::transport::Service,
+    },
+    response::error::WebError,
+};
 use actix_multipart::Multipart;
 use actix_web::{http::header, test as http_test, FromRequest};
-use ng_gateway_error::web::WebError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{
         driver::TemplateQuery, resource_quota::web_template_transport::WebTemplateQuotaSource,
     },

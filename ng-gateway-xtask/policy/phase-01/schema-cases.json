@@ -1,0 +1,16 @@
+{
+  "phase": "P01",
+  "schema_version": 1,
+  "scope": "current_boot_schema",
+  "cases": [
+    {"id":"fresh-installation","package":"ng-gateway-repository","target":"lib","name":"persistence::installation::tests::fresh_boot_creates_final_schema_and_initial_data","source":"ng-gateway-repository/tests/unit/installation.rs"},
+    {"id":"file-integrity-and-reopen","package":"ng-gateway-repository","target":"lib","name":"persistence::installation::tests::file_backed_boot_reopens_without_reseeding","source":"ng-gateway-repository/tests/unit/installation.rs"},
+    {"id":"legacy-database-rejected","package":"ng-gateway-repository","target":"lib","name":"persistence::installation::tests::prior_database_is_rejected_without_mutation","source":"ng-gateway-repository/tests/unit/installation.rs"},
+    {"id":"foreign-view-rejected","package":"ng-gateway-repository","target":"lib","name":"persistence::installation::tests::foreign_view_only_database_is_rejected_without_adoption","source":"ng-gateway-repository/tests/unit/installation.rs"},
+    {"id":"catalog-drift-rejected","package":"ng-gateway-repository","target":"lib","name":"persistence::installation::tests::schema_drift_is_rejected","source":"ng-gateway-repository/tests/unit/installation.rs"},
+    {"id":"build-drift-rejected","package":"ng-gateway-repository","target":"lib","name":"persistence::installation::tests::a_different_build_identity_is_rejected","source":"ng-gateway-repository/tests/unit/installation.rs"},
+    {"id":"durability-physical-pool","package":"ng-gateway-storage","target":"lib","name":"sql::sqlite::tests::every_pool_connection_has_durable_settings","source":"ng-gateway-storage/src/sql/sqlite.rs"},
+    {"id":"unresolved-fixed-query-plan","package":"ng-gateway-repository","target":"lib","name":"control_operation::list::tests::unresolved_reads_use_both_boot_partial_indexes","source":"ng-gateway-repository/tests/unit/control_operation/list/mod.rs"},
+    {"id":"history-cursor-and-owner-scope","package":"ng-gateway-repository","target":"control_operation","name":"discovery::retained_operations_have_bounded_owner_scoped_history_and_unresolved_discovery","source":"ng-gateway-repository/tests/control_operation/discovery.rs"}
+  ]
+}

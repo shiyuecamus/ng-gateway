@@ -139,6 +139,7 @@ impl Connector for MmsConnector {
                 ctx.prepared
                     .ok_or_else(|| config_error("MMS TLS requires host-compiled resources"))?,
                 &channel,
+                ctx.revocations,
             )?)),
         };
         let handle = Arc::new(MmsHandle::new(
@@ -161,7 +162,7 @@ impl Connector for MmsConnector {
             .checked_add(duration)
             .ok_or_else(|| config_error("Connect deadline overflow"))?;
         let tls = match &self.tls {
-            Some(material) => Some(material.prepare(&ctx.cancel, deadline).await?),
+            Some(material) => Some((material, material.prepare(&ctx.cancel, deadline).await?)),
             None => None,
         };
         let (host, port) = match &self.channel.config.transport {
@@ -177,7 +178,7 @@ impl Connector for MmsConnector {
         let metered = MeteredStream::new(stream, Arc::clone(&self.meter));
         let stream = match &tls {
             None => Stream::Tcp(metered),
-            Some(tls) => {
+            Some((material, tls)) => {
                 let (configuration, authentication) = tls.attempt();
                 let connector = tokio_rustls::TlsConnector::from(configuration);
                 let io = tokio::select! {
@@ -194,7 +195,7 @@ impl Connector for MmsConnector {
                     .1
                     .peer_certificates()
                     .ok_or_else(|| config_error("TLS peer certificate is absent"))?;
-                let security = tls.peer(chain)?;
+                let security = tls.peer(chain, material.revocations())?;
                 security.check(&ctx.cancel, deadline).await?;
                 Stream::Tls {
                     io: Box::new(io),

@@ -14,7 +14,6 @@ mod metrics;
 use actix_web::web;
 
 /// Configure all public root routes.
-#[inline]
 pub fn configure_public_routes(cfg: &mut web::ServiceConfig) {
     cfg.configure(health::configure_health_routes)
         .configure(metrics::configure_metrics_routes)

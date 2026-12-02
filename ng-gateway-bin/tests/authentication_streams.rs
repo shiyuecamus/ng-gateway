@@ -1,10 +1,37 @@
 //! Real binary, HTTP, WebSocket, protected identity files and persistent SQLite.
 //! This runs with the ordinary workspace test gate; no mock gateway or field device is used.
+#[path = "authentication_streams/alarm_history.rs"]
+mod alarm_history;
+#[path = "authentication_streams/app_deletion.rs"]
+mod app_deletion;
+#[path = "authentication_streams/app_queue_change.rs"]
+mod app_queue_change;
+#[cfg(unix)]
+#[path = "authentication_streams/app_queue_enabled.rs"]
+mod app_queue_enabled;
+#[path = "authentication_streams/control_bindings.rs"]
+mod control_bindings;
+#[path = "authentication_streams/entity_duplicates.rs"]
+mod entity_duplicates;
+#[path = "authentication_streams/quota_journal.rs"]
+mod quota_journal;
+
 use futures_util::{SinkExt, StreamExt};
+use ng_gateway_domain::{
+    domain::driver::NewDriver,
+    enums::common::{OsArch, OsType, SourceType},
+    settings::{RuntimeSettings, Sqlite},
+};
+use ng_gateway_repository::installation::SqliteRepository;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease, DataLease},
+    allocation::Shared,
+};
+use ng_gateway_sdk::sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     error::Error,
     fs::File,
@@ -24,6 +51,107 @@ use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_identity_routes_keep_positional_requests_and_private_responses() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let path = gateway
+        .directory
+        .path()
+        .join("data/ng-gateway.db.identity/bootstrap-admin.json");
+    let credential: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let prior = field(&credential, "password")?;
+    let next = "Identity wire test credential 321";
+    let nonce = Uuid::new_v4();
+    let (invalid, _) = gateway
+        .request(
+            Method::POST,
+            "/auth/login",
+            None,
+            Some(json!({"request_id": nonce})),
+        )
+        .await?;
+    assert_eq!(invalid, StatusCode::BAD_REQUEST);
+
+    let initial = gateway
+        .send_request(
+            Method::POST,
+            "/auth/login",
+            None,
+            Some(json!([nonce, "system_admin", prior])),
+        )
+        .await?;
+    assert_eq!(initial.status(), StatusCode::OK);
+    assert_eq!(
+        initial
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let initial = initial.json::<Value>().await?;
+    assert_eq!(initial["data"]["mustChangePassword"], true);
+    assert!(initial["data"]["exp"].as_i64().is_some());
+    let token = field(&initial["data"], "token")?;
+    assert_eq!(
+        gateway
+            .ok(
+                Method::PUT,
+                "/auth/password",
+                token,
+                Some(json!([prior, next]))
+            )
+            .await?,
+        true
+    );
+    assert_eq!(
+        gateway
+            .request(Method::GET, "/user/userinfo", Some(token), None)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let account = gateway.login("system_admin", next, Uuid::new_v4()).await?;
+    assert_eq!(account["mustChangePassword"], false);
+    let token = field(&account, "token")?;
+    let invalid = gateway
+        .request(
+            Method::POST,
+            "/auth/ws-ticket",
+            Some(token),
+            Some(json!({"scope":"metrics"})),
+        )
+        .await?;
+    assert_eq!(invalid.0, StatusCode::BAD_REQUEST);
+    let ticket = gateway
+        .send_request(
+            Method::POST,
+            "/auth/ws-ticket",
+            Some(token),
+            Some(json!(["metrics"])),
+        )
+        .await?;
+    assert_eq!(ticket.status(), StatusCode::OK);
+    assert_eq!(
+        ticket
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let ticket = ticket.json::<Value>().await?;
+    let ticket = &ticket["data"];
+    assert_eq!(field(ticket, "protocol")?, "ng-gateway-boot");
+    assert!(field(ticket, "ticketProtocol")?.starts_with("ng-ticket."));
+    assert!(ticket["expiresInMs"]
+        .as_u64()
+        .is_some_and(|duration| duration > 0));
+    assert!(ticket.get("token").is_none());
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
 
 struct GatewayProcess {
     completed: bool,
@@ -178,6 +306,25 @@ allowed_ws_origins = ["http://console.example"]
         token: Option<&str>,
         body: Option<Value>,
     ) -> TestResult<(StatusCode, Value)> {
+        let response = self.send_request(method, path, token, body).await?;
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        Ok((
+            status,
+            if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes)?
+            },
+        ))
+    }
+    async fn send_request(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> TestResult<reqwest::Response> {
         let mut request = self
             .client
             .request(method, format!("{}/api{path}", self.origin))
@@ -189,17 +336,7 @@ allowed_ws_origins = ["http://console.example"]
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await?;
-        let status = response.status();
-        let bytes = response.bytes().await?;
-        Ok((
-            status,
-            if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes)?
-            },
-        ))
+        Ok(request.send().await?)
     }
     async fn ok(
         &self,
@@ -376,10 +513,17 @@ async fn real_network_parameter_routes_require_current_admin_before_validation()
         (
             Method::PUT,
             Some(json!({
-                "ipConfig": {
-                    "method": "static", "ipAddress": "192.0.2.20", "prefixLength": 0
+                "ip_config": {
+                    "method": "static", "ip_address": "192.0.2.20", "prefix_length": 0
                 }
             })),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::PUT,
+            Some(json!([{
+                "method": "static", "ip_address": "192.0.2.20", "prefix_length": 0
+            }])),
             StatusCode::BAD_REQUEST,
         ),
     ] {
@@ -425,6 +569,771 @@ async fn real_network_parameter_routes_require_current_admin_before_validation()
             gateway.request(method, path, Some(&admin), body).await?.0
         };
         assert_eq!(status, expected);
+    }
+    for retired in [
+        json!({"ipConfig":{"method":"static","ipAddress":"192.0.2.20","prefixLength":24}}),
+        json!({"ip_config":{"method":"disabled","dns":[]}}),
+    ] {
+        assert_eq!(
+            gateway
+                .request(
+                    Method::PUT,
+                    "/network/interfaces/ng-uc20-missing",
+                    Some(&admin),
+                    Some(retired),
+                )
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+/// The installed macOS backend reports real interfaces and capabilities through the boot API.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_network_readback() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let admin = gateway.bootstrap().await?;
+    let interfaces = gateway
+        .ok(Method::GET, "/network/interfaces", &admin, None)
+        .await?;
+    let interfaces = interfaces.as_array().ok_or("missing interface rows")?;
+    assert!(!interfaces
+        .iter()
+        .any(|interface| interface["name"] == "lo0"));
+    let hidden = gateway
+        .send_request(Method::GET, "/network/interfaces/lo0", Some(&admin), None)
+        .await?;
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    drop(hidden);
+
+    if let Some(interface) = interfaces.first() {
+        let path = format!("/network/interfaces/{}", field(interface, "name")?);
+        let detail = gateway.ok(Method::GET, &path, &admin, None).await?;
+        assert_eq!(detail["name"], interface["name"]);
+        assert_eq!(detail["kind"], interface["kind"]);
+        assert!(detail["mtu"].as_u64().is_some_and(|mtu| mtu > 0));
+        let rx_bytes = detail
+            .get("rx_bytes")
+            .ok_or("missing interface byte counter")?;
+        if let Some(value) = rx_bytes.as_str() {
+            assert_eq!(value.parse::<u64>()?.to_string(), value);
+        } else {
+            assert!(rx_bytes.is_null());
+        }
+        assert!(detail.get("rxBytes").is_none());
+    }
+
+    let capabilities = gateway
+        .ok(Method::GET, "/network/capabilities", &admin, None)
+        .await?;
+    assert_eq!(capabilities["platform"], "partial");
+    assert_eq!(capabilities["os"], "macos");
+    assert_eq!(capabilities["arch"], std::env::consts::ARCH);
+    assert_eq!(capabilities["can_configure_interfaces"], true);
+    assert_eq!(capabilities["can_manage_ap"], false);
+    assert_eq!(capabilities["network_manager_available"], false);
+    let wireless = capabilities["wireless_interfaces"]
+        .as_array()
+        .ok_or("missing wireless capability rows")?;
+    assert_eq!(capabilities["can_scan_wifi"], !wireless.is_empty());
+    assert_eq!(
+        capabilities["can_connect_wifi"],
+        capabilities["can_scan_wifi"]
+    );
+
+    let status = gateway
+        .ok(Method::GET, "/network/wifi/status", &admin, None)
+        .await?;
+    assert_eq!(status["connected"], status["ssid"].is_string());
+    let absent = gateway
+        .ok(
+            Method::GET,
+            "/network/wifi/status?interface=lo0",
+            &admin,
+            None,
+        )
+        .await?;
+    assert_eq!(absent["connected"], false);
+    assert_eq!(absent.get("ssid"), Some(&Value::Null));
+    assert_eq!(absent["interface_name"], "lo0");
+
+    eprintln!(
+        "macOS native readback: admitted_interfaces={}, wireless_interfaces={}",
+        interfaces.len(),
+        wireless.len()
+    );
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_gateway_role_page_enforces_window_and_projects_sqlite_rows() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let path = "/role/page";
+    assert_eq!(
+        gateway
+            .send_request(Method::GET, path, None, None)
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let admin = gateway.bootstrap().await?;
+    gateway
+        .ok(
+            Method::POST,
+            "/role",
+            &admin,
+            Some(json!({
+                "name": "Phase 01 Role Observer",
+                "code": "PHASE01_ROLE_OBSERVER",
+                "type": 1,
+            })),
+        )
+        .await?;
+    let defaults = gateway.ok(Method::GET, path, &admin, None).await?;
+    assert_eq!(defaults["page"], 1);
+    assert_eq!(defaults["page_size"], 50);
+    assert!(field(&defaults, "total")?.parse::<u64>()? >= 1);
+
+    let filtered = gateway
+        .ok(
+            Method::GET,
+            "/role/page?code=PHASE01_ROLE_OBSERVER&page_size=500",
+            &admin,
+            None,
+        )
+        .await?;
+    assert_eq!(filtered["total"], "1");
+    assert_eq!(filtered["pages"], 1);
+    assert_eq!(filtered["page_size"], 500);
+    let rows = filtered["records"]
+        .as_array()
+        .ok_or("role page rows are missing")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["code"], "PHASE01_ROLE_OBSERVER");
+    assert_eq!(rows[0]["type"], 1);
+    assert!(rows[0].get("additional_info").is_some());
+    assert!(field(&rows[0], "created_at")?.ends_with('Z'));
+    assert!(rows[0].get("createdAt").is_none());
+
+    for (query, expected) in [
+        ("page=0", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=501", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=bad", StatusCode::BAD_REQUEST),
+        ("pageSize=500", StatusCode::BAD_REQUEST),
+        ("page=1&page=2", StatusCode::BAD_REQUEST),
+    ] {
+        let response = gateway
+            .send_request(Method::GET, &format!("{path}?{query}"), Some(&admin), None)
+            .await?;
+        assert_eq!(response.status(), expected, "{query}");
+        assert!(!response.bytes().await?.is_empty(), "{query}");
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_gateway_user_page_keeps_filtered_identity_and_decimal_count() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let path = "/user/page";
+    assert_eq!(
+        gateway
+            .send_request(Method::GET, path, None, None)
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let admin = gateway.bootstrap().await?;
+    gateway
+        .ok(
+            Method::POST,
+            "/user",
+            &admin,
+            Some(json!({
+                "username": "phase01_user_observer",
+                "nickname": "Phase 01 User Observer",
+                "password": "Independent user fixture only 123",
+                "email": "phase01-observer@example.invalid",
+            })),
+        )
+        .await?;
+    let defaults = gateway.ok(Method::GET, path, &admin, None).await?;
+    assert_eq!(defaults["page"], 1);
+    assert_eq!(defaults["page_size"], 50);
+    assert!(field(&defaults, "total")?.parse::<u64>()? >= 2);
+
+    let filtered = gateway
+        .ok(
+            Method::GET,
+            "/user/page?username=phase01_user_observer&email=example.invalid&page_size=500",
+            &admin,
+            None,
+        )
+        .await?;
+    assert_eq!(filtered["total"], "1");
+    assert_eq!(filtered["pages"], 1);
+    assert_eq!(filtered["page_size"], 500);
+    let rows = filtered["records"]
+        .as_array()
+        .ok_or("user page rows are missing")?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["username"], "phase01_user_observer");
+    assert_eq!(rows[0]["email"], "phase01-observer@example.invalid");
+    assert!(rows[0].get("additional_info").is_some());
+    assert!(field(&rows[0], "created_at")?.ends_with('Z'));
+    assert!(rows[0].get("createdAt").is_none() && rows[0].get("password").is_none());
+    let beyond = gateway
+        .ok(
+            Method::GET,
+            "/user/page?username=phase01_user_observer&page=2&page_size=1",
+            &admin,
+            None,
+        )
+        .await?;
+    assert_eq!(beyond["total"], "1");
+    assert_eq!(beyond["records"], json!([]));
+
+    for (query, expected) in [
+        ("page=0", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=501", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=bad", StatusCode::BAD_REQUEST),
+        ("pageSize=500", StatusCode::BAD_REQUEST),
+        ("username=one&username=two", StatusCode::BAD_REQUEST),
+        ("principal=system_admin", StatusCode::BAD_REQUEST),
+    ] {
+        let response = gateway
+            .send_request(Method::GET, &format!("{path}?{query}"), Some(&admin), None)
+            .await?;
+        assert_eq!(response.status(), expected, "{query}");
+        assert!(!response.bytes().await?.is_empty(), "{query}");
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_gateway_app_sub_page_accepts_exact_scope_and_rejects_inert_filters() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let path = "/northward-sub/page";
+    let tree = "/northward-sub/device-tree";
+    for unauthorized in [path, tree] {
+        assert_eq!(
+            gateway
+                .send_request(Method::GET, unauthorized, None, None)
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let admin = gateway.bootstrap().await?;
+    assert_eq!(
+        gateway.ok(Method::GET, tree, &admin, None).await?,
+        json!([])
+    );
+    let defaults = gateway.ok(Method::GET, path, &admin, None).await?;
+    assert_eq!(defaults["page"], 1);
+    assert_eq!(defaults["page_size"], 50);
+    assert_eq!(defaults["total"], "0");
+
+    let scoped = gateway
+        .ok(
+            Method::GET,
+            "/northward-sub/page?app_id=42&page_size=500",
+            &admin,
+            None,
+        )
+        .await?;
+    assert_eq!(scoped["total"], "0");
+    assert_eq!(scoped["pages"], 0);
+    assert_eq!(scoped["page_size"], 500);
+    assert_eq!(scoped["records"], json!([]));
+
+    for (query, expected) in [
+        ("page=0", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=501", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=bad", StatusCode::BAD_REQUEST),
+        ("app_id=bad", StatusCode::BAD_REQUEST),
+        ("appId=42", StatusCode::BAD_REQUEST),
+        ("pageSize=100", StatusCode::BAD_REQUEST),
+        (
+            "start_time=2099-01-01T00%3A00%3A00Z",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = gateway
+            .send_request(Method::GET, &format!("{path}?{query}"), Some(&admin), None)
+            .await?;
+        assert_eq!(response.status(), expected, "{query}");
+        assert!(!response.bytes().await?.is_empty(), "{query}");
+    }
+    // An authenticated role-page observer still needs the original subscription-read grant.
+    gateway
+        .ok(
+            Method::POST,
+            "/role",
+            &admin,
+            Some(json!({
+                "name": "Subscription tree observer",
+                "code": "SUB_TREE_OBSERVER",
+                "type": 1,
+            })),
+        )
+        .await?;
+    let roles = gateway
+        .ok(
+            Method::GET,
+            "/role/page?code=SUB_TREE_OBSERVER",
+            &admin,
+            None,
+        )
+        .await?;
+    let role_id = roles["records"][0]["id"]
+        .as_i64()
+        .ok_or("tree role missing")?;
+    let role_path = format!("/role/{role_id}/permissions");
+    let role_read = json!({"kind":"scope","resource":"role:read","operation":"access"});
+    gateway
+        .ok(Method::PUT, &role_path, &admin, Some(json!([role_read])))
+        .await?;
+
+    let username = "tree_observer";
+    let first = "Initial subscription observer credential 123";
+    let current = "Current subscription observer credential 456";
+    gateway
+        .ok(
+            Method::POST,
+            "/user",
+            &admin,
+            Some(json!({
+                "username": username, "password": first, "nickname": "Subscription tree observer",
+            })),
+        )
+        .await?;
+    let users = gateway
+        .ok(
+            Method::GET,
+            "/user/page?username=tree_observer",
+            &admin,
+            None,
+        )
+        .await?;
+    let user_id = users["records"][0]["id"]
+        .as_i64()
+        .ok_or("tree observer missing")?;
+    gateway
+        .ok(
+            Method::PUT,
+            &format!("/user/{user_id}/roles"),
+            &admin,
+            Some(json!([role_id])),
+        )
+        .await?;
+    let login = gateway.login(username, first, Uuid::new_v4()).await?;
+    gateway
+        .ok(
+            Method::PUT,
+            "/auth/password",
+            field(&login, "token")?,
+            Some(json!({"oldPassword":first,"newPassword":current})),
+        )
+        .await?;
+    let login = gateway.login(username, current, Uuid::new_v4()).await?;
+    let observer = field(&login, "token")?;
+    assert_eq!(
+        gateway
+            .send_request(Method::GET, tree, Some(observer), None)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let subscription_read =
+        json!({"kind":"scope","resource":"northward-sub:read","operation":"access"});
+    gateway
+        .ok(
+            Method::PUT,
+            &role_path,
+            &admin,
+            Some(json!([role_read, subscription_read])),
+        )
+        .await?;
+    assert_eq!(
+        gateway.ok(Method::GET, tree, observer, None).await?,
+        json!([])
+    );
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_gateway_point_page_uses_typed_filters_and_wire_window() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let path = "/point/page";
+    assert_eq!(
+        gateway
+            .send_request(Method::GET, path, None, None)
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let admin = gateway.bootstrap().await?;
+    let defaults = gateway.ok(Method::GET, path, &admin, None).await?;
+    assert_eq!(defaults["page"], 1);
+    assert_eq!(defaults["page_size"], 50);
+    assert_eq!(defaults["total"], "0");
+    let scoped = gateway.ok(
+        Method::GET, "/point/page?device_id=42&data_type=5&access_mode=2&sort_by=name&sort_order=desc&page_size=500",
+        &admin, None,
+    ).await?;
+    assert_eq!(scoped["total"], "0");
+    assert_eq!(scoped["pages"], 0);
+    assert_eq!(scoped["page_size"], 500);
+    assert_eq!(scoped["records"], json!([]));
+
+    for (query, expected) in [
+        ("page=0", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=501", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=bad", StatusCode::BAD_REQUEST),
+        ("deviceId=42", StatusCode::BAD_REQUEST),
+        ("sort_order=DESC", StatusCode::BAD_REQUEST),
+        ("sortBy=name", StatusCode::BAD_REQUEST),
+        (
+            "start_time=2099-01-01T00%3A00%3A00Z",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = gateway
+            .send_request(Method::GET, &format!("{path}?{query}"), Some(&admin), None)
+            .await?;
+        assert_eq!(response.status(), expected, "{query}");
+        assert!(!response.bytes().await?.is_empty(), "{query}");
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_gateway_device_page_uses_exact_channel_and_numbered_window() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let path = "/device/page";
+    assert_eq!(
+        gateway
+            .send_request(Method::GET, path, None, None)
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let admin = gateway.bootstrap().await?;
+    let defaults = gateway.ok(Method::GET, path, &admin, None).await?;
+    assert_eq!(defaults["page"], 1);
+    assert_eq!(defaults["page_size"], 50);
+    assert_eq!(defaults["total"], "0");
+    let scoped = gateway.ok(Method::GET,
+        "/device/page?channel_id=42&device_name=pump&sort_by=device_name&sort_order=desc&page_size=500",
+        &admin, None).await?;
+    assert_eq!(scoped["page_size"], 500);
+    assert_eq!(scoped["total"], "0");
+    assert_eq!(scoped["records"], json!([]));
+    for (query, expected) in [
+        ("page=0", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=501", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=bad", StatusCode::BAD_REQUEST),
+        ("channelId=42", StatusCode::BAD_REQUEST),
+        ("sort_order=DESC", StatusCode::BAD_REQUEST),
+        (
+            "start_time=2099-01-01T00%3A00%3A00Z",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = gateway
+            .send_request(Method::GET, &format!("{path}?{query}"), Some(&admin), None)
+            .await?;
+        assert_eq!(response.status(), expected, "{query}");
+        assert!(!response.bytes().await?.is_empty(), "{query}");
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_gateway_artifact_pages_keep_enum_grammar_and_numbered_windows() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let admin = gateway.bootstrap().await?;
+    let path = gateway.directory.path().join("data/ng-gateway.db");
+    let sqlite = Sqlite {
+        path: path
+            .to_str()
+            .ok_or("fixture database path is not UTF-8")?
+            .into(),
+        auto_create: false,
+        max_connections: 1,
+        ..Sqlite::default()
+    };
+    let budget = ByteBudget::try_new(RuntimeSettings::default().storage_bytes)?;
+    let repository = SqliteRepository::open(&sqlite, budget.clone(), SDK_BUILD_ID.parse()?).await?;
+    let receiving = Shared::try_new(&budget, || DataLease::from(ByteLease::new(budget.clone())))?;
+    let driver = NewDriver {
+        name: "installed driver fixture".into(),
+        description: Some("retained record".into()),
+        driver_type: "fixture_driver_read".into(),
+        source: SourceType::BuiltIn,
+        version: "1.0.0".into(),
+        boot_contract: SDK_BOOT_CONTRACT.into(),
+        sdk_version: SDK_VERSION.into(),
+        os_type: OsType::Linux,
+        os_arch: OsArch::Arm64,
+        size: 16,
+        path: "driver-read-fixture".into(),
+        checksum: "a".repeat(64),
+        metadata: json!({"revision": 9_007_199_254_740_993_u64}),
+    };
+    let inserted = repository
+        .driver_registrations()
+        .register(driver, &receiving)
+        .await?;
+    let driver_id = inserted.id;
+    drop(inserted);
+    repository.close().await?;
+    let detail_route = format!("/driver/detail/{driver_id}");
+    let reference_route = format!("/driver/referenced/{driver_id}");
+    let remove_route = format!("/driver/{driver_id}");
+    for route in ["/driver/list", &detail_route, &reference_route] {
+        let unauthorized = gateway.send_request(Method::GET, route, None, None).await?;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    }
+    let drivers = gateway
+        .ok(Method::GET, "/driver/list", &admin, None)
+        .await?;
+    let listed = drivers
+        .as_array()
+        .ok_or("driver list is not an array")?
+        .iter()
+        .find(|driver| driver["id"] == driver_id)
+        .ok_or("driver list lost the installed row")?;
+    let detail = gateway.ok(Method::GET, &detail_route, &admin, None).await?;
+    assert_eq!(listed, &detail);
+    assert_eq!(detail["driverType"], "fixture_driver_read");
+    assert_eq!(
+        detail["metadata"]["revision"].as_u64(),
+        Some(9_007_199_254_740_993)
+    );
+    assert_eq!(
+        gateway
+            .ok(Method::GET, &reference_route, &admin, None)
+            .await?,
+        json!(false)
+    );
+    for (method, route, expected, message) in [
+        (
+            Method::GET,
+            "/driver/detail/2147483647",
+            StatusCode::NOT_FOUND,
+            "DRIVER",
+        ),
+        (
+            Method::DELETE,
+            "/driver/2147483647",
+            StatusCode::NOT_FOUND,
+            "DRIVER",
+        ),
+        (
+            Method::DELETE,
+            &remove_route,
+            StatusCode::BAD_REQUEST,
+            "Cannot uninstall built-in driver",
+        ),
+    ] {
+        let (status, body) = gateway.request(method, route, Some(&admin), None).await?;
+        assert_eq!(status, expected);
+        assert!(field(&body, "message")?.contains(message));
+    }
+    assert_eq!(
+        gateway.ok(Method::GET, &detail_route, &admin, None).await?,
+        detail
+    );
+    for resource in ["driver", "plugin"] {
+        let path = format!("/{resource}/page");
+        assert_eq!(
+            gateway
+                .send_request(Method::GET, &path, None, None)
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let defaults = gateway.ok(Method::GET, &path, &admin, None).await?;
+        assert_eq!(defaults["page"], 1);
+        assert_eq!(defaults["page_size"], 50);
+        field(&defaults, "total")?.parse::<u64>()?;
+        let query = format!("{path}?name=absent-fixture&{resource}_type=fixture&source=0&os_type=2&os_arch=1&page_size=500");
+        let scoped = gateway.ok(Method::GET, &query, &admin, None).await?;
+        assert_eq!(scoped["page_size"], 500);
+        assert_eq!(scoped["total"], "0");
+        assert_eq!(scoped["records"], json!([]));
+        for (query, expected) in [
+            ("page=0", StatusCode::UNPROCESSABLE_ENTITY),
+            ("page_size=501", StatusCode::UNPROCESSABLE_ENTITY),
+            ("page_size=bad", StatusCode::BAD_REQUEST),
+            ("source=7", StatusCode::BAD_REQUEST),
+            ("os_type=4", StatusCode::BAD_REQUEST),
+            ("osArch=1", StatusCode::BAD_REQUEST),
+            (
+                "start_time=2099-01-01T00%3A00%3A00Z",
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = gateway
+                .send_request(Method::GET, &format!("{path}?{query}"), Some(&admin), None)
+                .await?;
+            assert_eq!(response.status(), expected, "{path}?{query}");
+            assert!(!response.bytes().await?.is_empty(), "{path}?{query}");
+        }
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_gateway_action_page_uses_exact_device_and_numbered_window() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let path = "/action/page";
+    for route in [
+        path,
+        "/action/list",
+        "/action/detail/42",
+        "/action/by-device/42",
+    ] {
+        assert_eq!(
+            gateway
+                .send_request(Method::GET, route, None, None)
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let admin = gateway.bootstrap().await?;
+    let defaults = gateway.ok(Method::GET, path, &admin, None).await?;
+    assert_eq!(defaults["page"], 1);
+    assert_eq!(defaults["page_size"], 50);
+    assert_eq!(defaults["total"], "0");
+    assert_eq!(
+        gateway
+            .ok(Method::GET, "/action/list", &admin, None)
+            .await?,
+        json!([])
+    );
+    assert_eq!(
+        gateway
+            .ok(Method::GET, "/action/by-device/42", &admin, None)
+            .await?,
+        json!([])
+    );
+    let (status, missing) = gateway
+        .request(Method::GET, "/action/detail/42", Some(&admin), None)
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(field(&missing, "message")?.contains("ACTION"));
+    let scoped = gateway
+        .ok(
+            Method::GET,
+            "/action/page?device_id=42&command=read&sort_by=name&sort_order=desc&page_size=500",
+            &admin,
+            None,
+        )
+        .await?;
+    assert_eq!(scoped["page_size"], 500);
+    assert_eq!(scoped["total"], "0");
+    assert_eq!(scoped["records"], json!([]));
+    for (query, expected) in [
+        ("page=0", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=501", StatusCode::UNPROCESSABLE_ENTITY),
+        ("page_size=bad", StatusCode::BAD_REQUEST),
+        ("deviceId=42", StatusCode::BAD_REQUEST),
+        ("sort_order=DESC", StatusCode::BAD_REQUEST),
+        ("inputs=%5B%5D", StatusCode::BAD_REQUEST),
+    ] {
+        let response = gateway
+            .send_request(Method::GET, &format!("{path}?{query}"), Some(&admin), None)
+            .await?;
+        assert_eq!(response.status(), expected, "{query}");
+        assert!(!response.bytes().await?.is_empty(), "{query}");
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_gateway_channel_and_app_pages_enforce_window_and_query_authority() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let admin = gateway.bootstrap().await?;
+    let path = "/plugin/referenced/42";
+    assert_eq!(
+        gateway
+            .send_request(Method::GET, path, None, None)
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        gateway.ok(Method::GET, path, &admin, None).await?,
+        json!(false)
+    );
+    for (path, filters, invalid_filters) in [
+        (
+            "/channel/page",
+            "name=missing&status=1&sort_by=name&sort_order=desc",
+            ["sortBy=name", "start_time=2026-11-01T00%3A00%3A00Z", "can_activate=true"],
+        ),
+        (
+            "/northward-app/page",
+            "plugin_id=42&status=1&start_time=2026-11-01T00%3A00%3A00Z&end_time=2026-11-02T00%3A00%3A00Z",
+            ["pluginId=42", "start_time=not-a-date", "configuration_state=active"],
+        ),
+    ] {
+        assert_eq!(
+            gateway.send_request(Method::GET, path, None, None).await?.status(),
+            StatusCode::UNAUTHORIZED,
+        );
+        let defaults = gateway.ok(Method::GET, path, &admin, None).await?;
+        assert_eq!(defaults["page"], 1);
+        assert_eq!(defaults["page_size"], 50);
+        assert_eq!(defaults["total"], "0");
+        let scoped = gateway.ok(
+            Method::GET,
+            &format!("{path}?{filters}&page_size=500"),
+            &admin,
+            None,
+        ).await?;
+        assert_eq!(scoped["page_size"], 500);
+        assert_eq!(scoped["total"], "0");
+        assert_eq!(scoped["records"], json!([]));
+        for (query, expected) in [
+            ("page=0", StatusCode::UNPROCESSABLE_ENTITY),
+            ("page_size=501", StatusCode::UNPROCESSABLE_ENTITY),
+            ("page_size=bad", StatusCode::BAD_REQUEST),
+            ("pageSize=100", StatusCode::BAD_REQUEST),
+        ]
+        .into_iter()
+        .chain(invalid_filters.map(|query| (query, StatusCode::BAD_REQUEST)))
+        {
+            let response = gateway
+                .send_request(Method::GET, &format!("{path}?{query}"), Some(&admin), None)
+                .await?;
+            assert_eq!(response.status(), expected, "{path}?{query}");
+            assert!(!response.bytes().await?.is_empty());
+        }
     }
     gateway.stop().await?;
     gateway.completed = true;
@@ -544,6 +1453,29 @@ async fn real_gateway_sessions_tickets_flow_control_revocation_and_restart() -> 
         401,
     );
 
+    let mut legacy = gateway
+        .connect(
+            &gateway.ticket(&admin, "metrics").await?,
+            "metrics",
+            &gateway.origin,
+        )
+        .await?;
+    send(
+        &mut legacy,
+        json!({"type":"subscribe","requestId":"legacy","scope":"global","intervalMs":200}),
+    )
+    .await?;
+    let frame = tokio::time::timeout(Duration::from_secs(4), legacy.next())
+        .await?
+        .ok_or("metrics closed before reporting an input error")??;
+    let Message::Text(response) = frame else {
+        return Err("metrics did not report an input error".into());
+    };
+    let response: Value = serde_json::from_str(&response)?;
+    assert_eq!(response["code"], "invalid_stream_request");
+    assert!(field(&response, "message")?.contains("Invalid metrics request"));
+    closed(&mut legacy).await?;
+
     let ticket = gateway.ticket(&admin, "metrics").await?;
     let mut slow = gateway.connect(&ticket, "metrics", &gateway.origin).await?;
     http_rejected(
@@ -552,7 +1484,7 @@ async fn real_gateway_sessions_tickets_flow_control_revocation_and_restart() -> 
     );
     send(
         &mut slow,
-        json!({"type":"subscribe","requestId":"slow","scope":"global","intervalMs":200}),
+        json!({"type":"subscribe","request_id":"slow","scope":"global","interval_ms":"200"}),
     )
     .await?;
     let first = batch(&mut slow).await?;
@@ -569,7 +1501,7 @@ async fn real_gateway_sessions_tickets_flow_control_revocation_and_restart() -> 
         .await?;
     send(
         &mut active,
-        json!({"type":"subscribe","requestId":"active","scope":"global","intervalMs":200}),
+        json!({"type":"subscribe","request_id":"active","scope":"global","interval_ms":"200"}),
     )
     .await?;
     let first = batch(&mut active).await?;
@@ -748,7 +1680,7 @@ async fn real_permissions_user_disable_and_password_reset_revoke_live_streams() 
         .await?;
     send(
         &mut stream,
-        json!({"type":"subscribe","requestId":"viewer","scope":"global"}),
+        json!({"type":"subscribe","request_id":"viewer","scope":"global"}),
     )
     .await?;
     let first = batch(&mut stream).await?;
@@ -864,19 +1796,36 @@ async fn real_permissions_user_disable_and_password_reset_revoke_live_streams() 
 async fn real_idle_stream_expiry_and_input_limits_cannot_keep_a_session_alive() -> TestResult {
     let mut gateway = GatewayProcess::start(8, 15000, 128).await?;
     let admin = gateway.bootstrap().await?;
-    let mut invalid = gateway
-        .connect(
-            &gateway.ticket(&admin, "monitor").await?,
-            "monitor",
-            &gateway.origin,
-        )
-        .await?;
-    send(
-        &mut invalid,
-        json!({"type":"subscribe","requestId":"over-budget","deviceIds":vec![1;129]}),
-    )
-    .await?;
-    closed(&mut invalid).await?;
+    for (request, reason) in [
+        (
+            json!({"type":"subscribe","requestId":"legacy","deviceIds":[1]}),
+            "Invalid monitor request",
+        ),
+        (
+            json!({"type":"subscribe","request_id":"over-budget","device_ids":vec![1;129]}),
+            "Monitor subscription exceeds its limit",
+        ),
+    ] {
+        let mut invalid = gateway
+            .connect(
+                &gateway.ticket(&admin, "monitor").await?,
+                "monitor",
+                &gateway.origin,
+            )
+            .await?;
+        send(&mut invalid, request).await?;
+        let response = tokio::time::timeout(Duration::from_secs(4), invalid.next())
+            .await?
+            .ok_or("monitor closed before reporting the input error")??;
+        let Message::Text(response) = response else {
+            return Err("monitor did not report a text input error".into());
+        };
+        let response: Value = serde_json::from_str(&response)?;
+        assert_eq!(response["type"], "error");
+        assert_eq!(response["code"], "invalid_stream_request");
+        assert!(field(&response, "message")?.contains(reason));
+        closed(&mut invalid).await?;
+    }
     let mut oversized = gateway
         .connect(
             &gateway.ticket(&admin, "monitor").await?,
@@ -977,6 +1926,39 @@ filesystem_root = {:?}
         .await
         .is_err());
     gateway.child = None;
+    let database = gateway.directory.path().join("data/ng-gateway.db");
+    let canonical_database = database.canonicalize()?;
+    assert!(canonical_database.starts_with(gateway.directory.path().canonicalize()?));
+    let original_database = database.metadata()?;
+    assert!(original_database.is_file() && original_database.len() > 0);
+    let marker = gateway
+        .directory
+        .path()
+        .join("data/ng-gateway.db.identity/installation.json");
+    let original_installation = std::fs::read(&marker)?;
+    assert!(!original_installation.is_empty());
+    std::fs::rename(
+        gateway.directory.path().join("gateway.log"),
+        gateway.directory.path().join("gateway-failed-ui.log"),
+    )?;
+    let configuration = std::fs::read_to_string(&gateway.config)?;
+    assert_eq!(configuration.matches("enabled = true").count(), 1);
+    std::fs::write(
+        &gateway.config,
+        configuration.replacen("enabled = true", "enabled = false", 1),
+    )?;
+    gateway.spawn().await?;
+    assert_eq!(database.canonicalize()?, canonical_database);
+    #[cfg(unix)]
+    {
+        let reopened = database.metadata()?;
+        assert_eq!(
+            (reopened.dev(), reopened.ino()),
+            (original_database.dev(), original_database.ino())
+        );
+    }
+    assert_eq!(std::fs::read(marker)?, original_installation);
+    gateway.stop().await?;
     gateway.completed = true;
     Ok(())
 }
@@ -1223,6 +2205,214 @@ printf '(1) Ethernet\n(Hardware Port: Ethernet, Device: en0)\n'
             "native child was not reaped"
         );
     }
+    gateway.completed = true;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reject_duplicate_role_codes() -> TestResult {
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let alpha = json!({"name":"Original role A","code":"FD002_ROLE_ALPHA","type":1});
+    let beta = json!({"name":"Original role B","code":"FD002_ROLE_BETA","type":1});
+    let (anonymous, _) = gateway
+        .request(Method::POST, "/role", None, Some(alpha.clone()))
+        .await?;
+    assert_eq!(anonymous, StatusCode::UNAUTHORIZED);
+
+    let admin = gateway.bootstrap().await?;
+    assert_eq!(
+        gateway
+            .ok(Method::POST, "/role", &admin, Some(alpha.clone()))
+            .await?,
+        true
+    );
+    assert_eq!(
+        gateway
+            .ok(Method::POST, "/role", &admin, Some(beta))
+            .await?,
+        true
+    );
+    let page_a = "/role/page?code=FD002_ROLE_ALPHA";
+    let page_b = "/role/page?code=FD002_ROLE_BETA";
+    let first_a = gateway.ok(Method::GET, page_a, &admin, None).await?;
+    let first_b = gateway.ok(Method::GET, page_b, &admin, None).await?;
+    assert_eq!(first_a["total"], "1");
+    assert_eq!(first_b["total"], "1");
+    let a_id = first_a["records"][0]["id"]
+        .as_i64()
+        .ok_or("persisted original role A is missing")?;
+    let b_id = first_b["records"][0]["id"]
+        .as_i64()
+        .ok_or("persisted original role B is missing")?;
+
+    assert_eq!(
+        gateway
+            .ok(
+                Method::PUT,
+                "/role",
+                &admin,
+                Some(json!({"id":a_id,"name":"Updated role A","code":"FD002_ROLE_ALPHA","type":1})),
+            )
+            .await?,
+        true
+    );
+    let rejects = [
+        (Method::POST, alpha),
+        (
+            Method::PUT,
+            json!({"id":b_id,"name":"Must not persist","code":"FD002_ROLE_ALPHA","type":1}),
+        ),
+    ];
+    for (method, candidate) in rejects {
+        let (status, error) = gateway
+            .request(method, "/role", Some(&admin), Some(candidate))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error,
+            json!({"error":"Bad Request","message":"BadRequest: `duplicate entity for code`"})
+        );
+    }
+    let after_a = gateway.ok(Method::GET, page_a, &admin, None).await?;
+    let after_b = gateway.ok(Method::GET, page_b, &admin, None).await?;
+    assert_eq!(after_a["total"], "1");
+    assert_eq!(after_b["total"], "1");
+    assert_eq!(after_a["records"][0]["id"], a_id);
+    assert_eq!(after_a["records"][0]["name"], "Updated role A");
+    assert_eq!(after_b["records"][0]["id"], b_id);
+    assert_eq!(after_b["records"][0]["name"], "Original role B");
+    let viewer_name = "role-duplicate-viewer";
+    let initial_password = "Initial role test credential 123";
+    let password = "Changed role test credential 456";
+    gateway
+        .ok(
+            Method::POST,
+            "/user",
+            &admin,
+            Some(json!({
+                "username": viewer_name, "password": initial_password, "nickname": "Role observer"
+            })),
+        )
+        .await?;
+    let users = gateway.ok(Method::GET, "/user/list", &admin, None).await?;
+    let viewer_id = users
+        .as_array()
+        .ok_or("user list is missing")?
+        .iter()
+        .find(|row| row["username"] == viewer_name)
+        .and_then(|row| row["id"].as_i64())
+        .ok_or("role observer is missing")?;
+    gateway
+        .ok(
+            Method::PUT,
+            &format!("/user/{viewer_id}/roles"),
+            &admin,
+            Some(json!([a_id])),
+        )
+        .await?;
+    let login = gateway
+        .login(viewer_name, initial_password, Uuid::new_v4())
+        .await?;
+    gateway
+        .ok(
+            Method::PUT,
+            "/auth/password",
+            field(&login, "token")?,
+            Some(json!({
+                "oldPassword": initial_password, "newPassword": password
+            })),
+        )
+        .await?;
+    let login = gateway.login(viewer_name, password, Uuid::new_v4()).await?;
+    let viewer = field(&login, "token")?;
+    for (method, conflict) in [
+        (
+            Method::POST,
+            json!({"name":"Unprivileged create","code":"FD002_ROLE_ALPHA","type":1}),
+        ),
+        (
+            Method::PUT,
+            json!({"id":b_id,"name":"Unprivileged update","code":"FD002_ROLE_ALPHA","type":1}),
+        ),
+    ] {
+        let (status, _) = gateway
+            .request(method, "/role", Some(viewer), Some(conflict))
+            .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    let built_in = gateway
+        .ok(Method::GET, "/role/page?code=SYSTEM_ADMIN", &admin, None)
+        .await?;
+    let built_in_id = built_in["records"][0]["id"]
+        .as_i64()
+        .ok_or("persisted built-in role is missing")?;
+    let missing_id = i64::from(i32::MAX);
+    for (id, expected_without_duplicate) in [
+        (built_in_id, StatusCode::FORBIDDEN),
+        (missing_id, StatusCode::BAD_REQUEST),
+    ] {
+        let (status, error) = gateway
+            .request(
+                Method::PUT,
+                "/role",
+                Some(&admin),
+                Some(json!({"id":id,"name":"Must not persist","code":"FD002_ROLE_ALPHA","type":1})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error,
+            json!({"error":"Bad Request","message":"BadRequest: `duplicate entity for code`"})
+        );
+        let (status, error) = gateway
+            .request(
+                Method::PUT,
+                "/role",
+                Some(&admin),
+                Some(
+                    json!({"id":id,"name":"Must not persist","code":"FD002_ROLE_UNUSED","type":1}),
+                ),
+            )
+            .await?;
+        assert_eq!(status, expected_without_duplicate);
+        if id == missing_id {
+            assert_eq!(
+                error,
+                json!({"error":"Bad Request","message":"BadRequest: `Invalid authentication request`"})
+            );
+        }
+    }
+
+    assert_eq!(
+        gateway
+            .ok(
+                Method::PUT,
+                "/role/change-status",
+                &admin,
+                Some(json!({"id":b_id,"status":1}))
+            )
+            .await?,
+        true
+    );
+    let (status, error) = gateway
+        .request(
+            Method::POST,
+            "/role",
+            Some(&admin),
+            Some(json!({"name":"Must not persist","code":"FD002_ROLE_BETA","type":1})),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error,
+        json!({"error":"Bad Request","message":"BadRequest: `duplicate entity for code`"})
+    );
+    let disabled = gateway.ok(Method::GET, page_b, &admin, None).await?;
+    assert_eq!(disabled["total"], "1");
+    assert_eq!(disabled["records"][0]["id"], b_id);
+    assert_eq!(disabled["records"][0]["status"], 1);
+    gateway.stop().await?;
     gateway.completed = true;
     Ok(())
 }

@@ -1,12 +1,16 @@
 //! Bounded, process-level alarm sampler facts for external observation.
 
 use super::resource_quotas::{gauge, label};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::domain::resource_alarm::{
-    AppAlarmClock, AppQuotaAlarmNotification, QuotaAlarmNotification, QuotaAlarmResource,
+use ng_gateway_domain::{
+    domain::resource_alarm::{
+        AppAlarmClock, AppQuotaAlarmNotification, QuotaAlarmNotification, QuotaAlarmResource,
+    },
+    error::{NGError, NGResult},
 };
-use prometheus::proto::{MetricFamily, MetricType};
-use prometheus::{IntGauge, IntGaugeVec, Opts, Registry};
+use prometheus::{
+    proto::{MetricFamily, MetricType},
+    IntGauge, IntGaugeVec, Opts, Registry,
+};
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -269,7 +273,7 @@ impl QuotaAlarmMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_models::domain::resource_alarm::{QuotaAlarmMetric, QuotaAlarmSeverity};
+    use ng_gateway_domain::domain::resource_alarm::{QuotaAlarmMetric, QuotaAlarmSeverity};
     use prometheus::TextEncoder;
 
     #[test]

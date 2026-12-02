@@ -4,28 +4,56 @@
 //! coordinator commits desired state, revokes and stops every affected channel,
 //! prepares drivers, installs the complete batch, then awaits real readiness.
 
+#[cfg(test)]
+use super::material_quota::{MaterialQuotaOwner, MaterialWork};
 use super::{
     bus::SouthwardDataBus,
     ingress::ChannelSampleIngress,
-    material_quota::{MaterialQuotaOwner, MaterialWork},
+    loader::RegisteredFactory,
+    native_driver::{NativeDriver, ObservedDriver, RuntimeDriver},
+    native_material::PreparedChannelMaterial,
+    native_models::{
+        self, factory_error, NativeAction, NativeDevice, NativePoint, RuntimeChannelView,
+    },
     observer::{ChannelBoundTransportMeter, SouthwardChannelObserverFactory},
-    ChannelInstance, DeviceInitTriple, DeviceInstance, NGSouthwardManager,
+    ChannelInstance, DeviceInstance, NGSouthwardManager,
 };
-use crate::lifecycle::StartPolicy;
+use crate::{
+    capability::InstalledDefinitions, lifecycle::StartPolicy, native_operation::OperationScope,
+};
+
 use chrono::Utc;
 use dashmap::{mapref::entry::Entry, DashMap};
 use ng_gateway_common::metrics::southward::devices::PreparedDeviceMetrics;
-use ng_gateway_error::{material::MaterialError, NGError, NGResult};
-use ng_gateway_models::entities::channel::Model as ChannelModel;
-use ng_gateway_runtime::allocation::Shared;
+#[cfg(test)]
+use ng_gateway_domain::error::material::MaterialError;
+use ng_gateway_domain::{
+    error::{NGError, NGResult},
+    ports::topology::{ChannelInput, ChannelTopologyInput},
+};
+use ng_gateway_native::{
+    budget::HostBudgetProvider,
+    ethernet_capture::EthernetCaptureProvider,
+    factory::{DriverConfiguration, FactoryError},
+    observer::ObserverProvider,
+    revocation::RevocationProvider,
+    sample_batch::SampleBatchProvider,
+    sample_generation::SampleGenerationProvider,
+    southward_instance::{SouthwardDeviceObjects, SouthwardServices, SouthwardTopology},
+    transport_meter::TransportMeterProvider,
+};
+use ng_gateway_runtime::allocation::{Buffer, Shared};
+#[cfg(test)]
+use ng_gateway_sdk::southward::model::SouthwardInitContext;
 use ng_gateway_sdk::{
     southward::{
-        model::SouthwardInitContext,
         types::{DeviceState, Status},
-        Driver, DriverFactory, RuntimeAction, RuntimeChannel, RuntimeDelta, RuntimeDevice,
-        RuntimePoint,
+        RuntimeAction, RuntimeDelta, RuntimeDevice, RuntimePoint,
     },
-    supervision::state::{ConnectionState, Phase},
+    supervision::{
+        observer::{ObserverFactory, SouthwardObserverLabels},
+        state::{ConnectionState, Phase},
+    },
 };
 use std::{collections::HashSet, sync::Arc};
 
@@ -109,10 +137,11 @@ struct ValidatedDeviceConfiguration {
 
 /// Purely converted configuration. No driver has been created or connected.
 pub(crate) struct ValidatedChannelConfiguration {
-    factory: Shared<dyn DriverFactory>,
-    prepared: Option<ng_gateway_sdk::southward::preparation::Prepared>,
-    artifact: ng_gateway_models::domain::driver::DriverArtifactIdentity,
-    channel: Arc<dyn RuntimeChannel>,
+    factory: RegisteredFactory,
+    scope: OperationScope,
+    prepared: Option<PreparedChannelMaterial>,
+    artifact: ng_gateway_domain::domain::driver::DriverArtifactIdentity,
+    channel: Arc<RuntimeChannelView>,
     devices: Vec<ValidatedDeviceConfiguration>,
 }
 
@@ -120,20 +149,52 @@ impl ValidatedChannelConfiguration {
     /// Attach only resources whose immutable policy exactly matches the converted topology.
     pub(crate) fn attach_materials(
         &mut self,
-        value: Option<ng_gateway_sdk::southward::preparation::Prepared>,
+        value: Option<PreparedChannelMaterial>,
     ) -> NGResult<()> {
-        let required = self
-            .factory
-            .preparation_bytes(self.channel.as_ref())
-            .map_err(driver_error)?;
-        match &value {
-            Some(value) if required > 0 && value.resources().accepts(self.channel.as_ref()) => {}
-            None if required == 0 => {}
-            _ => {
-                return Err(invalid(
-                    "compiled resources do not match committed channel material policy",
-                ))
+        let valid = match &self.factory {
+            RegisteredFactory::Native(registration) => {
+                let material = match &value {
+                    Some(PreparedChannelMaterial::Native(value)) => Some(&**value),
+                    None => None,
+                    #[cfg(test)]
+                    Some(PreparedChannelMaterial::Linked(_)) => {
+                        return Err(invalid(
+                            "compiled channel resources belong to another factory",
+                        ));
+                    }
+                };
+                let required = registration
+                    .factory
+                    .southward_preparation_bytes(self.channel.raw()?, material)
+                    .map_err(factory_error)?;
+                match material {
+                    Some(material) if required > 0 => {
+                        let retained = material.retained_material_bytes().map_err(factory_error)?;
+                        retained > 0 && retained <= required
+                    }
+                    None => required == 0,
+                    _ => false,
+                }
             }
+            #[cfg(test)]
+            RegisteredFactory::Linked(factory) => {
+                let channel = self.channel.linked()?;
+                let required = factory
+                    .preparation_bytes(channel.as_ref())
+                    .map_err(driver_error)?;
+                match &value {
+                    Some(PreparedChannelMaterial::Linked(value)) => {
+                        required > 0 && value.resources().accepts(channel.as_ref())
+                    }
+                    None => required == 0,
+                    _ => false,
+                }
+            }
+        };
+        if !valid {
+            return Err(invalid(
+                "compiled resources do not match committed channel material policy",
+            ));
         }
         self.prepared = value;
         Ok(())
@@ -180,28 +241,50 @@ pub(crate) enum ChannelActivationState {
 }
 
 impl NGSouthwardManager {
-    /// Convert every entity before changing desired or runtime state. Conversion
-    /// failures, identity changes and duplicate bindings reject the whole input.
-    pub(crate) fn validate_channel_configuration(
+    /// Validate the topology staged by an installed configuration writer.
+    pub(crate) fn validate_staged_topology(
         &self,
-        channel: &ChannelModel,
-        topology: &[DeviceInitTriple],
+        topology: ChannelTopologyInput,
     ) -> NGResult<ValidatedChannelConfiguration> {
+        let ChannelTopologyInput {
+            channel:
+                ChannelInput {
+                    channel_id,
+                    driver_id,
+                    status,
+                    model,
+                },
+            devices: configured_devices,
+        } = topology;
         let registration = self
             .southward_registry
-            .get(&channel.driver_id)
+            .get(&driver_id)
             .map(|entry| Arc::clone(entry.value()))
-            .ok_or_else(|| {
-                NGError::DriverError(format!("Unknown driver id: {}", channel.driver_id))
-            })?;
-        let factory = registration.factory().clone();
+            .ok_or_else(|| NGError::DriverError(format!("Unknown driver id: {}", driver_id)))?;
+        let factory = registration.factory.clone();
         let artifact = registration.identity().clone();
-        let runtime_channel = factory
-            .convert_runtime_channel(channel.clone().try_into()?)
-            .map_err(driver_error)?;
-        if runtime_channel.id() != channel.id
-            || runtime_channel.driver_id() != channel.driver_id
-            || runtime_channel.status() != channel.status.into()
+        let original = &self.allocation_budget;
+        let scope = OperationScope::new()?;
+        let source = model?;
+        let runtime_channel = match &factory {
+            RegisteredFactory::Native(registration) => {
+                let (raw, properties) = native_models::convert(
+                    &registration.factory,
+                    original,
+                    DriverConfiguration::Channel(&source),
+                )?;
+                RuntimeChannelView::native(original, raw, properties)?
+            }
+            #[cfg(test)]
+            RegisteredFactory::Linked(factory) => RuntimeChannelView::from_linked(
+                factory
+                    .convert_runtime_channel(source)
+                    .map_err(driver_error)?,
+            ),
+        };
+        if runtime_channel.id() != channel_id
+            || runtime_channel.driver_id() != driver_id
+            || runtime_channel.status() != status
         {
             return Err(invalid(
                 "channel converter changed its identity or enabled status",
@@ -211,19 +294,33 @@ impl NGSouthwardManager {
         let mut point_ids = HashSet::new();
         let mut action_ids = HashSet::new();
         let mut device_names = HashSet::new();
-        let mut devices = Vec::with_capacity(topology.len());
-        for (device, points, actions) in topology {
-            if device.channel_id != channel.id || !device_ids.insert(device.id) {
+        let mut devices = Vec::with_capacity(configured_devices.len());
+        for (device, points, actions) in configured_devices {
+            if device.channel_id != channel_id || !device_ids.insert(device.id) {
                 return Err(invalid(
                     "device belongs to another channel or is duplicated",
                 ));
             }
-            let runtime_device = factory
-                .convert_runtime_device(device.clone().into())
-                .map_err(driver_error)?;
-            if runtime_device.id() != device.id
-                || runtime_device.channel_id() != channel.id
-                || runtime_device.status() != device.status.into()
+            let device_id = device.id;
+            let device_status = device.status;
+            let model = device;
+            let runtime_device: Arc<dyn RuntimeDevice> = match &factory {
+                RegisteredFactory::Native(registration) => {
+                    let (raw, properties) = native_models::convert(
+                        &registration.factory,
+                        original,
+                        DriverConfiguration::Device(&model),
+                    )?;
+                    NativeDevice::new(original, raw, properties)?
+                }
+                #[cfg(test)]
+                RegisteredFactory::Linked(factory) => factory
+                    .convert_runtime_device(model)
+                    .map_err(driver_error)?,
+            };
+            if runtime_device.id() != device_id
+                || runtime_device.channel_id() != channel_id
+                || runtime_device.status() != device_status
             {
                 return Err(invalid("device converter changed its binding"));
             }
@@ -233,17 +330,32 @@ impl NGSouthwardManager {
             let mut point_keys = HashSet::new();
             let mut runtime_points = Vec::with_capacity(points.len());
             for point in points {
-                if point.device_id != device.id || !point_ids.insert(point.id) {
+                if point.device_id != device_id || !point_ids.insert(point.id) {
                     return Err(invalid("point belongs to another device or is duplicated"));
                 }
-                let runtime_point = factory
-                    .convert_runtime_point(point.clone().into())
-                    .map_err(driver_error)?;
-                if runtime_point.id() != point.id || runtime_point.device_id() != device.id {
+                let point_id = point.id;
+                let data_type = point.data_type;
+                let access_mode = point.access_mode;
+                let model = point;
+                let runtime_point: Arc<dyn RuntimePoint> = match &factory {
+                    RegisteredFactory::Native(registration) => {
+                        let (raw, properties) = native_models::convert(
+                            &registration.factory,
+                            original,
+                            DriverConfiguration::Point(&model),
+                        )?;
+                        NativePoint::new(original, raw, properties)?
+                    }
+                    #[cfg(test)]
+                    RegisteredFactory::Linked(factory) => {
+                        factory.convert_runtime_point(model).map_err(driver_error)?
+                    }
+                };
+                if runtime_point.id() != point_id || runtime_point.device_id() != device_id {
                     return Err(invalid("point converter changed its binding"));
                 }
-                if runtime_point.data_type() != point.data_type.into()
-                    || runtime_point.access_mode() != point.access_mode.into()
+                if runtime_point.data_type() != data_type
+                    || runtime_point.access_mode() != access_mode
                 {
                     return Err(invalid(
                         "point converter changed its declared type or access mode",
@@ -251,9 +363,9 @@ impl NGSouthwardManager {
                 }
                 if matches!(
                     runtime_point.logical_data_type(),
-                    ng_gateway_sdk::southward::types::DataType::Int64
-                        | ng_gateway_sdk::southward::types::DataType::UInt64
-                        | ng_gateway_sdk::southward::types::DataType::Int128
+                    ng_gateway_models::value::data_type::DataType::Int64
+                        | ng_gateway_models::value::data_type::DataType::UInt64
+                        | ng_gateway_models::value::data_type::DataType::Int128
                 ) && (runtime_point.min_value().is_some() || runtime_point.max_value().is_some())
                 {
                     return Err(invalid(
@@ -267,32 +379,45 @@ impl NGSouthwardManager {
             }
             let mut runtime_actions = Vec::with_capacity(actions.len());
             for action in actions {
-                if action.device_id != device.id || !action_ids.insert(action.id) {
+                if action.device_id != device_id || !action_ids.insert(action.id) {
                     return Err(invalid("action belongs to another device or is duplicated"));
                 }
-                let runtime_action = factory
-                    .convert_runtime_action(action.clone().into())
-                    .map_err(driver_error)?;
-                if runtime_action.id() != action.id || runtime_action.device_id() != device.id {
+                let action_id = action.id;
+                let model = action;
+                let runtime_action: Arc<dyn RuntimeAction> = match &factory {
+                    RegisteredFactory::Native(registration) => {
+                        let (raw, properties) = native_models::convert(
+                            &registration.factory,
+                            original,
+                            DriverConfiguration::Action(&model),
+                        )?;
+                        NativeAction::new(original, raw, properties)?
+                    }
+                    #[cfg(test)]
+                    RegisteredFactory::Linked(factory) => factory
+                        .convert_runtime_action(model)
+                        .map_err(driver_error)?,
+                };
+                if runtime_action.id() != action_id || runtime_action.device_id() != device_id {
                     return Err(invalid("action converter changed its binding"));
                 }
                 for parameter in runtime_action.input_parameters() {
                     if matches!(
                         parameter.logical_data_type(),
-                        ng_gateway_sdk::southward::types::DataType::Int64
-                            | ng_gateway_sdk::southward::types::DataType::UInt64
-                            | ng_gateway_sdk::southward::types::DataType::Int128
+                        ng_gateway_models::value::data_type::DataType::Int64
+                            | ng_gateway_models::value::data_type::DataType::UInt64
+                            | ng_gateway_models::value::data_type::DataType::Int128
                     ) && (parameter.min_value().is_some() || parameter.max_value().is_some())
                     {
                         return Err(invalid("Wide integer action parameters cannot use floating-point min/max bounds"));
                     }
                     if matches!(
                         parameter.logical_data_type(),
-                        ng_gateway_sdk::southward::types::DataType::Int64
-                            | ng_gateway_sdk::southward::types::DataType::UInt64
-                            | ng_gateway_sdk::southward::types::DataType::Int128
+                        ng_gateway_models::value::data_type::DataType::Int64
+                            | ng_gateway_models::value::data_type::DataType::UInt64
+                            | ng_gateway_models::value::data_type::DataType::Int128
                     ) && parameter.default_value().is_some_and(|value| {
-                        ng_gateway_sdk::value::NGValue::try_from_json_scalar(
+                        ng_gateway_models::value::NGValue::try_from_json_scalar(
                             parameter.logical_data_type(),
                             value,
                         )
@@ -313,6 +438,7 @@ impl NGSouthwardManager {
         }
         Ok(ValidatedChannelConfiguration {
             factory,
+            scope,
             prepared: None,
             artifact,
             channel: runtime_channel,
@@ -323,94 +449,143 @@ impl NGSouthwardManager {
     /// Compile exact resources before any configuration SQL writer opens a transaction.
     pub(crate) async fn prepare_channel_materials(
         &self,
-        channel: &ChannelModel,
+        channel: ChannelInput,
         deadline: std::time::Instant,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> NGResult<Option<ng_gateway_sdk::southward::preparation::Prepared>> {
+    ) -> NGResult<Option<PreparedChannelMaterial>> {
         let validated = self
-            .validate_channel_configuration(channel, &[])
+            .validate_staged_topology(ChannelTopologyInput {
+                channel,
+                devices: Vec::new(),
+            })
             .map_err(|error| invalid(&error.to_string()))?;
-        let bytes = validated
-            .factory
-            .preparation_bytes(validated.channel.as_ref())
-            .map_err(material_error)?;
-        if bytes == 0 {
-            return Ok(None);
+        match &validated.factory {
+            RegisteredFactory::Native(registration) => {
+                self.prepare_native_material(
+                    registration,
+                    &validated.scope,
+                    &validated.channel,
+                    deadline,
+                    cancel,
+                )
+                .await
+            }
+            #[cfg(test)]
+            RegisteredFactory::Linked(factory) => {
+                let channel = Arc::clone(validated.channel.linked()?);
+                let bytes = factory
+                    .preparation_bytes(channel.as_ref())
+                    .map_err(material_error)?;
+                if bytes == 0 {
+                    return Ok(None);
+                }
+                let _compiling = MaterialQuotaOwner::reserve_work(
+                    &self.runtime.material_quota,
+                    MaterialWork::Compile,
+                )?;
+                let mut reservation =
+                    MaterialQuotaOwner::reserve_bytes(&self.runtime.material_quota, bytes)?;
+                let context = ng_gateway_sdk::southward::preparation::Context {
+                    originals: Arc::clone(&self.runtime.originals),
+                    channel,
+                    revocations: Arc::clone(&self.runtime.revocations),
+                    deadline,
+                    cancel,
+                };
+                context.check().map_err(material_error)?;
+                let resource = factory
+                    .prepare_configuration(context.clone())
+                    .await
+                    .map_err(material_error)?
+                    .ok_or_else(|| {
+                        invalid(
+                            "material compiler returned no resources for a positive reservation",
+                        )
+                    })?;
+                context.check().map_err(material_error)?;
+                if !resource.accepts(context.channel.as_ref()) {
+                    return Err(invalid("material compiler changed its channel policy"));
+                }
+                let retained_bytes = resource.retained_bytes();
+                if retained_bytes == 0 || retained_bytes > bytes {
+                    return Err(invalid(
+                        "material compiler exceeded its reserved resource envelope",
+                    ));
+                }
+                let retained = reservation
+                    .split(retained_bytes)
+                    .ok_or_else(|| invalid("material byte reservation cannot be retained"))?;
+                drop(reservation);
+                Ok(Some(PreparedChannelMaterial::Linked(
+                    ng_gateway_sdk::southward::preparation::Prepared::new(
+                        resource,
+                        Arc::new(retained),
+                    ),
+                )))
+            }
         }
-        let _compiling =
-            MaterialQuotaOwner::reserve_work(&self.runtime.material_quota, MaterialWork::Compile)?;
-        let mut reservation =
-            MaterialQuotaOwner::reserve_bytes(&self.runtime.material_quota, bytes)?;
-        let context = ng_gateway_sdk::southward::preparation::Context {
-            originals: Arc::clone(&self.runtime.originals),
-            channel: Arc::clone(&validated.channel),
-            revocations: Arc::clone(&self.runtime.revocations),
-            deadline,
-            cancel,
-        };
-        context.check().map_err(material_error)?;
-        let resource = validated
-            .factory
-            .prepare_configuration(context.clone())
-            .await
-            .map_err(material_error)?
-            .ok_or_else(|| {
-                invalid("material compiler returned no resources for a positive reservation")
-            })?;
-        context.check().map_err(material_error)?;
-        if !resource.accepts(validated.channel.as_ref()) {
-            return Err(invalid("material compiler changed its channel policy"));
-        }
-        let retained_bytes = resource.retained_bytes();
-        if retained_bytes == 0 || retained_bytes > bytes {
-            return Err(invalid(
-                "material compiler exceeded its reserved resource envelope",
-            ));
-        }
-        let retained = reservation
-            .split(retained_bytes)
-            .ok_or_else(|| invalid("material byte reservation cannot be retained"))?;
-        // Completion releases excess staging; immutable state retains the actual
-        // original-byte envelope and its bounded future verification allowance.
-        drop(reservation);
-        Ok(Some(ng_gateway_sdk::southward::preparation::Prepared::new(
-            resource,
-            Arc::new(retained),
-        )))
     }
 
-    /// Retain compiled crypto state while checking exact originals immediately before SQL.
+    /// Retain compiled state while checking exact originals immediately before SQL.
     pub(crate) async fn verify_channel_materials(
         &self,
-        channel: &ChannelModel,
-        value: &ng_gateway_sdk::southward::preparation::Prepared,
+        channel: ChannelInput,
+        value: &PreparedChannelMaterial,
         deadline: std::time::Instant,
         cancel: tokio_util::sync::CancellationToken,
     ) -> NGResult<()> {
         let validated = self
-            .validate_channel_configuration(channel, &[])
+            .validate_staged_topology(ChannelTopologyInput {
+                channel,
+                devices: Vec::new(),
+            })
             .map_err(|error| invalid(&error.to_string()))?;
-        if !value.resources().accepts(validated.channel.as_ref()) {
-            return Err(invalid(
-                "compiled resources do not match reviewed material policy",
-            ));
-        }
-        let _checking =
-            MaterialQuotaOwner::reserve_work(&self.runtime.material_quota, MaterialWork::Verify)?;
-        validated
-            .factory
-            .verify_configuration(
-                Arc::clone(value.resources()),
-                ng_gateway_sdk::southward::preparation::Context {
-                    originals: Arc::clone(&self.runtime.originals),
-                    channel: validated.channel,
-                    revocations: Arc::clone(&self.runtime.revocations),
+        match (&validated.factory, value) {
+            (
+                RegisteredFactory::Native(registration),
+                PreparedChannelMaterial::Native(material),
+            ) => {
+                self.verify_native_material(
+                    registration,
+                    &validated.scope,
+                    &validated.channel,
+                    material.clone(),
                     deadline,
                     cancel,
-                },
-            )
-            .await
-            .map_err(material_error)
+                )
+                .await
+            }
+            #[cfg(test)]
+            (RegisteredFactory::Linked(factory), PreparedChannelMaterial::Linked(material)) => {
+                let channel = Arc::clone(validated.channel.linked()?);
+                if !material.resources().accepts(channel.as_ref()) {
+                    return Err(invalid(
+                        "compiled resources do not match reviewed material policy",
+                    ));
+                }
+                let _checking = MaterialQuotaOwner::reserve_work(
+                    &self.runtime.material_quota,
+                    MaterialWork::Verify,
+                )?;
+                factory
+                    .verify_configuration(
+                        Arc::clone(material.resources()),
+                        ng_gateway_sdk::southward::preparation::Context {
+                            originals: Arc::clone(&self.runtime.originals),
+                            channel,
+                            revocations: Arc::clone(&self.runtime.revocations),
+                            deadline,
+                            cancel,
+                        },
+                    )
+                    .await
+                    .map_err(material_error)
+            }
+            #[cfg(test)]
+            _ => Err(invalid(
+                "compiled channel resources belong to another factory",
+            )),
+        }
     }
 
     /// Construct a driver only after the caller committed desired state and
@@ -445,7 +620,7 @@ impl NGSouthwardManager {
             .register_southward_channel_metrics(channel_id, Arc::clone(&driver_label))?;
         let device_metrics = PreparedDeviceMetrics::new(
             validated.devices.iter().map(|device| device.device.id()),
-            self.runtime.pending_ingress_budget.clone(),
+            self.runtime.pending_ingress.host().clone(),
         )?;
         let ingress = ChannelSampleIngress::new(
             &self.runtime,
@@ -454,47 +629,184 @@ impl NGSouthwardManager {
             channel_id,
         )
         .map_err(ingress_error)?;
-        let ctx = SouthwardInitContext {
-            allocation_budget: self.allocation_budget.clone(),
-            pending_ingress: self.runtime.pending_ingress_budget.clone(),
-            prepared: validated.prepared,
-            revocations: Arc::clone(&self.runtime.revocations),
-            ethernet_captures: Arc::clone(&self.runtime.ethernet_captures),
-            devices: validated
-                .devices
-                .iter()
-                .map(|device| Arc::clone(&device.device))
-                .collect(),
-            points_by_device: validated
-                .devices
-                .iter()
-                .map(|device| (device.device.id(), device.points.clone()))
-                .collect(),
-            runtime_channel: Arc::clone(&validated.channel),
-            ingress: Arc::clone(&ingress) as Arc<dyn ng_gateway_sdk::ingress::SampleIngress>,
+        let observers = SouthwardChannelObserverFactory::new(
             channel_id,
-            transport_meter: Arc::new(ChannelBoundTransportMeter::new(Arc::clone(&prom))),
-            observer_factory: Arc::new(SouthwardChannelObserverFactory::new(
-                channel_id,
-                Arc::clone(&prom),
-                Arc::clone(&self.metrics_hub),
-                Arc::clone(&ingress),
-            )),
-        };
-        let driver: ng_gateway_runtime::allocation::Shared<dyn Driver> =
-            match validated.factory.create_driver(ctx).await {
-                Ok(driver) => driver,
-                Err(error) => {
-                    self.unregister_candidate_metrics(channel_id, &driver_label);
-                    return Err(driver_error(error));
+            Arc::clone(&prom),
+            Arc::clone(&self.metrics_hub),
+            Arc::clone(&ingress),
+        );
+        let installed: NGResult<(RuntimeDriver, InstalledDefinitions)> = async {
+            match &validated.factory {
+                RegisteredFactory::Native(registration) => {
+                    let original = &self.allocation_budget;
+                    let pending = self.runtime.pending_ingress.clone();
+                    let (state, connection) = tokio::sync::watch::channel(
+                        ConnectionState::arc_now(Phase::Disconnected, 0),
+                    );
+                    let observer = Arc::new(ObservedDriver {
+                        observer: observers.create_southward(SouthwardObserverLabels {
+                            channel_id,
+                            driver_kind: Arc::from(validated.artifact.driver_type.as_str()),
+                        }),
+                        state,
+                    });
+                    let services = SouthwardServices {
+                        pending_ingress: HostBudgetProvider::new(pending.host())?,
+                        revocations: RevocationProvider::new(
+                            original,
+                            self.host_runtime.clone(),
+                            Arc::clone(&self.runtime.revocations),
+                        )?,
+                        ethernet: EthernetCaptureProvider::new(
+                            original,
+                            Arc::clone(&self.runtime.ethernet_captures),
+                        )?,
+                        generations: SampleGenerationProvider::new(
+                            original,
+                            Arc::clone(&ingress) as _,
+                        )?,
+                        samples: SampleBatchProvider::new(
+                            original,
+                            pending,
+                            Arc::clone(&ingress) as _,
+                        )?,
+                        transport: TransportMeterProvider::new(
+                            original,
+                            Arc::new(ChannelBoundTransportMeter::new(Arc::clone(&prom))),
+                        )?,
+                        observer: ObserverProvider::new(original, observer)?,
+                    };
+                    let services = Shared::try_new(original, || services)?;
+                    let mut devices = Buffer::try_with_capacity(original, validated.devices.len())?;
+                    for device in &validated.devices {
+                        let converted =
+                            device
+                                .device
+                                .downcast_ref::<NativeDevice>()
+                                .ok_or_else(|| {
+                                    invalid(
+                                        "driver device belongs to another runtime representation",
+                                    )
+                                })?;
+                        let mut points = Buffer::try_with_capacity(original, device.points.len())?;
+                        for point in &device.points {
+                            let point = point.downcast_ref::<NativePoint>().ok_or_else(|| {
+                                invalid("driver point belongs to another runtime representation")
+                            })?;
+                            points.try_push_with(|| point.model.raw.clone())?;
+                        }
+                        devices.try_push_with(|| SouthwardDeviceObjects {
+                            device: converted.model.raw.clone(),
+                            points,
+                        })?;
+                    }
+                    let topology = SouthwardTopology {
+                        channel: validated.channel.raw()?.clone(),
+                        devices,
+                    };
+                    let prepared = match validated.prepared {
+                        Some(PreparedChannelMaterial::Native(material)) => Some(material),
+                        None => None,
+                        #[cfg(test)]
+                        Some(PreparedChannelMaterial::Linked(_)) => {
+                            return Err(invalid(
+                                "driver material belongs to another runtime representation",
+                            ))
+                        }
+                    };
+                    let operation = registration
+                        .factory
+                        .create_southward_instance(
+                            validated.scope.key()?,
+                            topology,
+                            services,
+                            prepared,
+                        )
+                        .map_err(factory_error)?;
+                    let outcome = operation.outcome().await;
+                    if outcome.detail_admission_failed {
+                        return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory).into());
+                    }
+                    if outcome.status != ng_gateway_sdk::ffi::abi::NG_STATUS_OK {
+                        if let Some(reason) = outcome
+                            .detail
+                            .as_deref()
+                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                        {
+                            return Err(NGError::DriverError(reason.into()));
+                        }
+                        return Err(factory_error(FactoryError::Status(outcome.status)));
+                    }
+                    let object = outcome
+                        .object
+                        .ok_or_else(|| invalid("native factory returned no installed channel"))?;
+                    Ok((
+                        NativeDriver::admit(original, object, validated.scope, connection)?,
+                        InstalledDefinitions::Native(Arc::clone(&registration.capabilities)),
+                    ))
                 }
-            };
+                #[cfg(test)]
+                RegisteredFactory::Linked(factory) => {
+                    let prepared = match validated.prepared {
+                        Some(PreparedChannelMaterial::Linked(material)) => Some(material),
+                        None => None,
+                        Some(PreparedChannelMaterial::Native(_)) => {
+                            return Err(invalid(
+                                "driver material belongs to another runtime representation",
+                            ))
+                        }
+                    };
+                    let ctx = SouthwardInitContext {
+                        allocation_budget:
+                            ng_gateway_native::budget::HostBudgetProvider::retained_sdk(
+                                &self.allocation_budget,
+                            )?,
+                        pending_ingress: self.runtime.pending_ingress.sdk().clone(),
+                        prepared,
+                        revocations: Arc::clone(&self.runtime.revocations),
+                        ethernet_captures: Arc::clone(&self.runtime.ethernet_captures),
+                        devices: validated
+                            .devices
+                            .iter()
+                            .map(|device| Arc::clone(&device.device))
+                            .collect(),
+                        points_by_device: validated
+                            .devices
+                            .iter()
+                            .map(|device| (device.device.id(), device.points.clone()))
+                            .collect(),
+                        runtime_channel: Arc::clone(validated.channel.linked()?),
+                        ingress: Arc::clone(&ingress)
+                            as Arc<dyn ng_gateway_sdk::ingress::SampleIngress>,
+                        channel_id,
+                        transport_meter: Arc::new(ChannelBoundTransportMeter::new(Arc::clone(
+                            &prom,
+                        ))),
+                        observer_factory: Arc::new(observers),
+                    };
+                    let driver = factory.create_driver(ctx).await.map_err(driver_error)?;
+                    Ok((
+                        RuntimeDriver::Linked(driver),
+                        InstalledDefinitions::Linked(factory.capabilities()),
+                    ))
+                }
+            }
+        }
+        .await;
+        let (driver, definitions) = match installed {
+            Ok(installed) => installed,
+            Err(error) => {
+                self.unregister_candidate_metrics(channel_id, &driver_label);
+                return Err(error);
+            }
+        };
         let now = Utc::now();
         let instance = ChannelInstance {
             configuration_revision: desired_revision,
             ingress,
             driver,
-            driver_factory: validated.factory,
+            definitions,
+            boot_certificate: None,
             driver_artifact: validated.artifact,
             status: validated.channel.status(),
             config: validated.channel,
@@ -630,7 +942,7 @@ impl NGSouthwardManager {
                     .remove_if(device.config.device_name(), |_, id| *id == device_id);
                 if let Some(points) = self.runtime.index.remove_device_points(device_id) {
                     for point in points.iter() {
-                        self.runtime.index.remove_point_entry_by_id(point.id());
+                        self.runtime.index.remove_point_by_id(point.id());
                     }
                     let _ = self
                         .runtime
@@ -843,7 +1155,7 @@ impl NGSouthwardManager {
                 Ok(()) => {
                     self.runtime.candidates.remove_if(&channel_id, |_, state| {
                         matches!(state, ChannelCandidateState::Owned { instance, quarantined: true }
-                            if ng_gateway_runtime::allocation::Shared::ptr_eq(&instance.driver, &candidate.driver))
+                            if instance.driver.same_instance(&candidate.driver))
                     });
                     self.unregister_candidate_metrics(channel_id, &candidate.driver_label);
                 }
@@ -900,7 +1212,7 @@ impl NGSouthwardManager {
                     .remove_if(old.config.device_name(), |_, id| *id == device_id);
                 if let Some(points) = self.runtime.index.remove_device_points(device_id) {
                     for point in points.iter() {
-                        self.runtime.index.remove_point_entry_by_id(point.id());
+                        self.runtime.index.remove_point_by_id(point.id());
                     }
                     removals.push(RuntimeDelta::PointsChanged {
                         device: Arc::clone(&old.config),
@@ -1087,6 +1399,7 @@ async fn stop_candidate(
 fn invalid(message: &str) -> NGError {
     NGError::ConfigurationError(message.to_string())
 }
+#[cfg(test)]
 fn material_error(error: ng_gateway_sdk::error::DriverError) -> NGError {
     let error = match error {
         ng_gateway_sdk::error::DriverError::ConfigurationError(message)

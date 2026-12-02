@@ -1,21 +1,17 @@
 //! Real boot SQLite, independent native bookkeeping, and original Web input ownership.
 use crate::ingress::owner::{Origin, Owner};
-use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_domain::{ports::menu::MenuReader, settings::Sqlite, web::input::RequestInput};
+use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
-    admission::{native::NativeJoinScope, ByteBudget, ByteLease},
+    admission::{ByteBudget, ByteLease},
     allocation::Shared,
     cancellation::Authority,
     execution::{RuntimeContext, RuntimeOwner},
 };
-use sea_orm::{
-    sqlx::{
-        self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions,
-    },
-    DatabaseConnection, SqlxSqliteConnector,
-};
-use std::{io, time::Instant};
+use ng_gateway_test_support::sqlite::InstalledSqlite;
+use sea_orm::{sqlx, DatabaseConnection};
+use std::{io, mem::size_of, sync::Arc, time::Instant};
+use tempfile::TempDir;
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 tokio::task_local! {static TEST_EXECUTION:RuntimeContext;}
 pub(super) struct OwnedSystem {
@@ -54,6 +50,28 @@ pub(super) fn receiving(owner: &Shared<Owner>) -> io::Result<RequestInput<()>> {
     let budget = business.allocation_budget().clone();
     RequestInput::new(business, || Ok(((), ByteLease::new(budget))))
 }
+/// Materialize the real ID input only after reserving its exact Vec capacity.
+pub(super) fn role_ids(owner: &Shared<Owner>, ids: &[i32]) -> io::Result<RequestInput<Vec<i32>>> {
+    let receiving = receiving(owner)?;
+    let original = receiving.origin().allocation_budget().clone();
+    receiving.derive(|| {
+        let bytes = ids
+            .len()
+            .checked_mul(size_of::<i32>())
+            .ok_or(io::ErrorKind::OutOfMemory)?;
+        let credit = original.reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(ids.len())
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        if values.capacity() != ids.len() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        values.extend_from_slice(ids);
+        Ok((values, credit))
+    })
+}
+
 pub(super) struct RoleSeed<'a> {
     pub(super) id: i32,
     pub(super) name: &'a str,
@@ -115,30 +133,58 @@ impl<'a> MenuSeed<'a> {
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) rows: ByteBudget,
-    native: NativeJoinScope,
+    pub(super) reader: Arc<dyn MenuReader>,
+    repository: SqliteRepository,
+    _directory: TempDir,
 }
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
         let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let native = TEST_EXECUTION
-            .with(|execution| NativeJoinScope::new(execution.handle(), &native_budget, 2))?;
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
-            .admitted_on(&native)
-            .row_data_budget(&rows)
-            .max_value_bytes(8 * 1024 * 1024)
-            .max_result_rows(4096)
-            .max_result_bytes(8 * 1024 * 1024)
-            .foreign_keys(true)
-            .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
-        Ok(Self { db, rows, native })
+        let directory = TempDir::new()?;
+        let path = directory.path().join("gateway.db");
+        let config = Sqlite {
+            path: path
+                .to_str()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "temporary SQLite path must be UTF-8",
+                    )
+                })?
+                .into(),
+            max_connections: 1,
+            max_value_bytes: 8 * 1024 * 1024,
+            max_result_rows: 4096,
+            max_result_bytes: 8 * 1024 * 1024,
+            result_storage_bytes: rows.limit(),
+            ..Sqlite::default()
+        };
+        let (repository, db) =
+            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+        let reader = repository.menu_reader();
+        let pool = db.get_sqlite_connection_pool();
+        let initial = pool.acquire().await?;
+        // Meter the installed pool's next physical connection in the test's row domain.
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .row_data_budget(&rows);
+        pool.set_connect_options(options);
+        initial.close().await?;
+        let baseline = rows.used_bytes();
+        let row = sqlx::query("SELECT 1").fetch_one(pool).await?;
+        assert!(rows.used_bytes() > baseline);
+        drop(row);
+        assert_eq!(rows.used_bytes(), baseline);
+        Ok(Self {
+            db,
+            rows,
+            reader,
+            repository,
+            _directory: directory,
+        })
     }
     pub(super) async fn seed_menu(&self, row: MenuSeed<'_>) -> TestResult {
         sqlx::query("INSERT INTO main.menu(id,parent_id,name,type,path,component,sort,title,icon,affix_tab,keep_alive,hide_in_menu,hide_children_in_menu,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(row.id).bind(row.parent).bind(row.name).bind(row.kind).bind(row.path).bind(row.component).bind(row.sort).bind(row.title).bind(row.icon).bind(row.affix).bind(row.keep).bind(row.hidden).bind(row.hide_children).bind(row.status).execute(self.db.get_sqlite_connection_pool()).await?;
@@ -185,11 +231,13 @@ impl Fixture {
             .await
     }
     pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
-        let database = db.close().await;
-        let joined = native.shutdown().await;
-        database?;
-        joined?;
+        let Self {
+            _directory,
+            rows,
+            repository,
+            ..
+        } = self;
+        repository.close().await?;
         assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
         Ok(())
     }

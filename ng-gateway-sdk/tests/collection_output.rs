@@ -1,17 +1,17 @@
-use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::collection::plan::{CollectionPlan, CollectionPointSpec};
+use ng_gateway_models::{sample::PointSample, value::NGValue};
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     collection::{
-        output::CollectionOutput, CollectionContext, CollectionIdentity, CollectionPoint,
-        PointCollectionStatus,
+        output::CollectionOutput,
+        plan::{CollectionPlan, CollectionPointSpec},
+        CollectionContext, CollectionIdentity, CollectionPoint, PointCollectionStatus,
     },
     error::DriverError,
     ingress::IngressGeneration,
     northward::NorthwardData,
-    sample::PointSample,
     southward::types::DataPointType,
-    value::NGValue,
 };
+
 use std::{
     alloc::Layout,
     error::Error,
@@ -712,7 +712,7 @@ fn canonical_binary_transfers_exact_vec_and_aliases_at_full_credit() -> Result<(
         .expect("test budget admission");
     let context = aliases(budget.clone())?;
     let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
-    let backing = ng_gateway_sdk::value::binary::BinaryValue::heap_bytes_for_len(64)
+    let backing = ng_gateway_models::value::binary::BinaryValue::heap_bytes_for_len(64)
         .ok_or("binary layout overflow")?;
     let arena = std::mem::size_of::<NGValue>();
     let occupied = budget
@@ -785,7 +785,7 @@ fn canonical_binary_shrinks_spare_vec_capacity_under_the_original_growth_peak(
     let context = context(budget.clone())?;
     let mut output = CollectionOutput::new(&context, std::iter::once((10, "device")), 0)?;
     let fixed = output.admitted_bytes();
-    let final_bytes = ng_gateway_sdk::value::binary::BinaryValue::heap_bytes_for_len(4)
+    let final_bytes = ng_gateway_models::value::binary::BinaryValue::heap_bytes_for_len(4)
         .ok_or("binary layout overflow")?;
     output.project(7, 65536 + final_bytes, |point| {
         let mut bytes = Vec::new();

@@ -1,6 +1,8 @@
 //! Native file-transfer facts borrow bounded segments; decoding never accesses a filesystem or grants transfer permission.
-use crate::asdu::{Address, Elements, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES};
-use crate::time::Full;
+use crate::{
+    asdu::{Address, Elements, FixedPayload, Identifier, TypeId, IDENTIFIER_BYTES},
+    time::Full,
+};
 use bitfield_struct::bitfield;
 
 /// File layout validation preserves lengths and original fields instead of truncating or defaulting them.

@@ -2,12 +2,11 @@
 
 use super::{CapabilityOwner, Context, NativePublication};
 use async_trait::async_trait;
-use ng_gateway_error::{auth::AuthError, NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     authentication::AuthenticatedSessionLease,
-    domain::capability::{
-        preview::CertificatePreviewContract, Observation, ObservationPublication,
-    },
+    domain::capability::preview::CertificatePreviewContract,
+    error::{auth::AuthError, NGError, NGResult},
+    ports::capability::{Observation, ObservationPublication},
 };
 use std::{
     sync::{
@@ -95,6 +94,9 @@ impl ObservationPublication for Publication {
     fn context(&self) -> &Context {
         &self.context
     }
+    fn host_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+        &self.owner.bytes
+    }
     fn check(&self) -> NGResult<()> {
         self.check_lifetime()?;
         if *self.policy.borrow() != self.verified_revision.load(Ordering::Acquire) {
@@ -127,10 +129,10 @@ impl ObservationPublication for Publication {
     }
     fn revoked(
         self: Arc<Self>,
-    ) -> ng_gateway_error::NGResult<
+    ) -> ng_gateway_domain::error::NGResult<
         ng_gateway_runtime::admission::future::AdmittedFuture<'static, ()>,
     > {
-        let budget = self.context().allocation_budget().clone();
+        let budget = self.host_budget().clone();
         ng_gateway_runtime::admission::future::AdmittedFuture::new(&budget, move || async move {
             if self.check().is_err() {
                 return;
@@ -144,7 +146,9 @@ impl ObservationPublication for Publication {
             }
         })
         .ok_or_else(|| {
-            ng_gateway_error::NGError::ResourceExhausted("publication revocation future".into())
+            ng_gateway_domain::error::NGError::ResourceExhausted(
+                "publication revocation future".into(),
+            )
         })
     }
 }

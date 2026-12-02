@@ -2,7 +2,7 @@
 //!
 //! This module implements the host-side log sink for dynamically loaded `cdylib` northward
 //! plugins:
-//! - FFI callback functions that **only copy + enqueue** (never block)
+//! - FFI callbacks admit the payload before copying it into the host queue
 //! - A background ingest loop that parses JSON/JSONL and re-emits as host `tracing` events
 //!
 //! # Notes
@@ -10,41 +10,64 @@
 //!   Therefore we rely on `app_id` propagated through spans by the plugin-side bridge.
 //! - Queue capacity is governed by unified `logging.control.ingest_queue_capacity`.
 
-use crate::log::control;
+use super::{control, ingress::Ingress};
 use dashmap::DashMap;
-use ng_gateway_sdk::log::{fields as log_fields, LogSink};
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
+use ng_gateway_sdk::{ffi::abi::NgLogSink, log::fields as log_fields};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::VecDeque,
     ffi::c_void,
+    num::NonZeroUsize,
     slice,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{Arc, OnceLock},
 };
-use tokio::sync::Notify;
-use tracing::{Instrument, Span};
+use tokio::runtime::Handle;
+use tracing::Span;
 
 /// Host-side sink handle that keeps the callback context alive.
 pub struct HostPluginLogSinkHandle {
-    ctx: Box<HostPluginSinkContext>,
+    ctx: Arc<HostPluginSinkContext>,
 }
 
 impl HostPluginLogSinkHandle {
-    pub fn sink(&self) -> LogSink {
-        LogSink {
-            user_data: (&*self.ctx) as *const HostPluginSinkContext as *mut c_void,
-            emit_json: host_emit_json,
-            emit_batch_json: Some(host_emit_batch_json),
-            flush: None,
+    fn new(
+        plugin_id: i32,
+        plugin_type: String,
+        original: &ByteBudget,
+        bridge: Arc<HostBridge>,
+    ) -> Self {
+        Self {
+            ctx: Arc::new(HostPluginSinkContext {
+                original: original.clone(),
+                bridge,
+                source: HostLogSource {
+                    plugin_id,
+                    plugin_type: Arc::from(plugin_type),
+                    span_cache: Arc::new(DashMap::new()),
+                },
+            }),
+        }
+    }
+
+    pub fn sink(&self) -> NgLogSink {
+        NgLogSink {
+            // NativeImageRegistry retains this Arc while the image may invoke the callback.
+            user_data: Arc::as_ptr(&self.ctx).cast_mut().cast(),
+            emit_json: Some(host_emit),
+            emit_batch_json: Some(host_emit),
         }
     }
 }
 
-#[derive(Clone)]
 struct HostPluginSinkContext {
+    original: ByteBudget,
+    bridge: Arc<HostBridge>,
+    source: HostLogSource,
+}
+
+#[derive(Clone)]
+struct HostLogSource {
     plugin_id: i32,
     /// Immutable type verified before this context is exposed to the native image.
     plugin_type: Arc<str>,
@@ -52,101 +75,94 @@ struct HostPluginSinkContext {
     span_cache: Arc<DashMap<i32, Span>>,
 }
 
-struct HostIngestItem {
-    ctx: HostPluginSinkContext,
-    bytes: Vec<u8>,
+pub(super) struct HostIngestItem {
+    ctx: HostLogSource,
+    bytes: Buffer<u8>,
 }
 
-struct HostBridge {
-    queue: Mutex<VecDeque<HostIngestItem>>,
-    notify: Notify,
-    started: AtomicBool,
-}
+pub(super) type HostBridge = Ingress<HostIngestItem>;
 
 static HOST_BRIDGE: OnceLock<Arc<HostBridge>> = OnceLock::new();
 
-#[inline]
-fn current_queue_capacity() -> usize {
-    control::global()
-        .map(|rt| rt.settings().ingest_queue_capacity)
-        .unwrap_or(10_000)
-        .max(1)
+fn current_queue_capacity() -> NonZeroUsize {
+    let capacity = control::global().map_or(10_000, |rt| rt.settings().ingest_queue_capacity);
+    NonZeroUsize::new(capacity).unwrap_or(NonZeroUsize::MIN)
 }
 
-fn host_bridge() -> Arc<HostBridge> {
+pub(super) fn host_bridge() -> Arc<HostBridge> {
+    Arc::clone(HOST_BRIDGE.get_or_init(|| Arc::new(HostBridge::default())))
+}
+
+/// Read cumulative host payload admission failures without starting the ingest bridge.
+pub(crate) fn payload_refused_total() -> u64 {
     HOST_BRIDGE
-        .get_or_init(|| {
-            Arc::new(HostBridge {
-                queue: Mutex::new(VecDeque::new()),
-                notify: Notify::new(),
-                started: AtomicBool::new(false),
-            })
-        })
-        .clone()
+        .get()
+        .map_or(0, |bridge| bridge.payload_refused_total())
 }
 
-/// Ensure the host ingest loop is started (idempotent).
-///
-/// # Important
-/// Must be called from within a Tokio runtime context.
-pub fn ensure_ingest_started() {
+/// Read cumulative FIFO backing admission failures without starting the ingest bridge.
+pub(crate) fn queue_refused_total() -> u64 {
+    HOST_BRIDGE
+        .get()
+        .map_or(0, |bridge| bridge.queue_refused_total())
+}
+
+/// Start the role worker and prepare its context after the image has been verified.
+/// A retired role exposes a valid sink whose callback admission stays closed.
+pub fn create_sink(
+    plugin_id: i32,
+    plugin_type: String,
+    original: &ByteBudget,
+    executor: &Handle,
+) -> HostPluginLogSinkHandle {
     let bridge = host_bridge();
-    if bridge.started.swap(true, Ordering::SeqCst) {
+    bridge.ensure_started(
+        executor,
+        HostIngestItem::ingest,
+        "Plugin log ingress worker started",
+    );
+    HostPluginLogSinkHandle::new(plugin_id, plugin_type, original, bridge)
+}
+
+unsafe extern "C" fn host_emit(user_data: *mut c_void, ptr: *const u8, length: u64) {
+    let Ok(len) = usize::try_from(length) else {
+        return;
+    };
+    if user_data.is_null() || ptr.is_null() || len == 0 || len > isize::MAX as usize {
         return;
     }
-    let b = Arc::clone(&bridge);
-    tokio::spawn(async move { host_ingest_loop(b).await }.in_current_span());
-}
-
-/// Create a host log sink handle for a specific plugin library.
-pub fn create_sink(plugin_id: i32, plugin_type: String) -> HostPluginLogSinkHandle {
-    let _ = host_bridge();
-    HostPluginLogSinkHandle {
-        ctx: Box::new(HostPluginSinkContext {
-            plugin_id,
-            plugin_type: Arc::from(plugin_type),
-            span_cache: Arc::new(DashMap::new()),
-        }),
-    }
-}
-
-extern "C" fn host_emit_json(user_data: *mut c_void, ptr: *const u8, len: usize) {
-    host_enqueue(user_data, ptr, len);
-}
-
-extern "C" fn host_emit_batch_json(user_data: *mut c_void, ptr: *const u8, len: usize) {
-    host_enqueue(user_data, ptr, len);
-}
-
-fn host_enqueue(user_data: *mut c_void, ptr: *const u8, len: usize) {
-    if user_data.is_null() || ptr.is_null() || len == 0 {
-        return;
-    }
+    // SAFETY: The process owner retains this context, and the plugin keeps its bytes through this call.
     let ctx = unsafe { &*(user_data as *const HostPluginSinkContext) };
+    let Some(admission) = ctx.bridge.try_enter() else {
+        return;
+    };
+    let Ok(mut payload) = Buffer::try_with_capacity(&ctx.original, len) else {
+        admission.refuse_payload();
+        return;
+    };
+    // SAFETY: The image lends the entire initialized input until this call returns.
     let bytes = unsafe { slice::from_raw_parts(ptr, len) };
-
-    let mut payload = Vec::with_capacity(len.min(1024 * 1024));
-    payload.extend_from_slice(bytes);
-
-    let cap = current_queue_capacity();
-    let bridge = host_bridge();
-    let mut q = bridge.queue.lock().unwrap_or_else(|e| e.into_inner());
-    q.push_back(HostIngestItem {
-        ctx: ctx.clone(),
-        bytes: payload,
-    });
-    while q.len() > cap {
-        q.pop_front();
+    for &byte in bytes {
+        if payload.try_push_with(|| byte).is_err() {
+            return;
+        }
     }
-    drop(q);
-    bridge.notify.notify_one();
+
+    let _ = admission.enqueue(
+        &ctx.original,
+        current_queue_capacity(),
+        HostIngestItem {
+            ctx: ctx.source.clone(),
+            bytes: payload,
+        },
+    );
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HostWireSpan {
-    #[allow(unused)]
-    name: String,
+    #[serde(rename = "name")]
+    _name: String,
     #[serde(default)]
     app_id: Option<i32>,
     #[serde(default)]
@@ -156,8 +172,8 @@ struct HostWireSpan {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HostWireEvent {
-    #[allow(unused)]
-    ts: i64,
+    #[serde(rename = "ts")]
+    _ts: i64,
     level_u8: u8,
     target: String,
     message: String,
@@ -167,46 +183,27 @@ struct HostWireEvent {
     span: Option<HostWireSpan>,
 }
 
-async fn host_ingest_loop(bridge: Arc<HostBridge>) {
-    loop {
-        bridge.notify.notified().await;
-
-        let mut items: Vec<HostIngestItem> = Vec::new();
-        {
-            let mut q = bridge.queue.lock().unwrap_or_else(|e| e.into_inner());
-            while let Some(it) = q.pop_front() {
-                items.push(it);
-                if items.len() >= 1024 {
-                    break;
-                }
+impl HostIngestItem {
+    fn ingest(self) {
+        for mut line in self.bytes.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                continue;
             }
-        }
-
-        for item in items.into_iter() {
-            ingest_one_payload(&item.ctx, &item.bytes);
+            if let Some(b'\r') = line.last() {
+                line = &line[..line.len().saturating_sub(1)];
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_slice::<HostWireEvent>(line) else {
+                continue;
+            };
+            reemit_as_tracing(&self.ctx, ev);
         }
     }
 }
 
-fn ingest_one_payload(ctx: &HostPluginSinkContext, bytes: &[u8]) {
-    for mut line in bytes.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(b'\r') = line.last() {
-            line = &line[..line.len().saturating_sub(1)];
-        }
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_slice::<HostWireEvent>(line) else {
-            continue;
-        };
-        reemit_as_tracing(ctx, ev);
-    }
-}
-
-fn reemit_as_tracing(ctx: &HostPluginSinkContext, ev: HostWireEvent) {
+fn reemit_as_tracing(ctx: &HostLogSource, ev: HostWireEvent) {
     let Some(level) = parse_level_u8(ev.level_u8) else {
         return;
     };
@@ -259,7 +256,7 @@ fn reemit_as_tracing(ctx: &HostPluginSinkContext, ev: HostWireEvent) {
     emit_plugin_event(level, &ev, ctx);
 }
 
-fn emit_plugin_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostPluginSinkContext) {
+fn emit_plugin_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostLogSource) {
     match level {
         tracing::Level::ERROR => tracing::error!(
             target: log_fields::TARGET_PLUGIN,
@@ -309,7 +306,6 @@ fn emit_plugin_event(level: tracing::Level, ev: &HostWireEvent, ctx: &HostPlugin
     }
 }
 
-#[inline]
 fn parse_level_u8(v: u8) -> Option<tracing::Level> {
     match v {
         0 => Some(tracing::Level::ERROR),
@@ -323,13 +319,200 @@ fn parse_level_u8(v: u8) -> Option<tracing::Level> {
 
 #[cfg(test)]
 mod tests {
-    use super::HostWireEvent;
+    use super::{HostBridge, HostIngestItem, HostPluginLogSinkHandle, HostWireEvent};
+    use ng_gateway_runtime::admission::ByteBudget;
+    use std::{io, sync::Arc};
 
     #[test]
-    fn plugin_log_rejects_legacy_string_level() {
+    fn refusal_keeps_queued_credit() -> io::Result<()> {
+        let original = ByteBudget::try_new(4096)?;
+        let baseline = original.used_bytes();
+        let bridge = Arc::new(HostBridge::default());
+        let owner =
+            HostPluginLogSinkHandle::new(19, "fixture".into(), &original, Arc::clone(&bridge));
+        let sink = owner.sink();
+        let retained = Box::new(owner);
+        assert_eq!(
+            Arc::as_ptr(&retained.ctx)
+                .cast_mut()
+                .cast::<std::ffi::c_void>(),
+            sink.user_data
+        );
+        let event = sink
+            .emit_json
+            .ok_or_else(|| io::Error::other("missing event callback"))?;
+        let batch = sink
+            .emit_batch_json
+            .ok_or_else(|| io::Error::other("missing batch callback"))?;
+        let first = br#"{"ts":1,"levelU8":2,"target":"fixture","message":"first"}"#;
+        let second = b"{\"ts\":2,\"levelU8\":2,\"target\":\"fixture\",\"message\":\"second\"}\n";
+
+        let emit = |as_batch: bool, bytes: &[u8]| {
+            let callback = if as_batch { batch } else { event };
+            // SAFETY: The sink owner and initialized input live through the synchronous call.
+            unsafe { callback(sink.user_data, bytes.as_ptr(), bytes.len() as u64) };
+        };
+
+        // Leave room for the payload only. Its backing must retire when the FIFO refuses.
+        let payload_only = original
+            .reserve(original.limit() - original.used_bytes() - first.len())
+            .ok_or_else(|| io::Error::other("could not reserve backing fixture credit"))?;
+        let held = original.used_bytes();
+        emit(false, first);
+        assert_eq!(original.used_bytes(), held);
+        assert_eq!(bridge.payload_refused_total(), 0);
+        assert_eq!(bridge.queue_refused_total(), 1);
+        drop(payload_only);
+
+        emit(false, first);
+        let backing = bridge.with_test_queue(|queue| queue.backing_bytes());
+        assert!(backing > 0);
+        assert_eq!(original.used_bytes(), baseline + backing + first.len());
+        assert_eq!(bridge.payload_refused_total(), 0);
+        let occupied = original
+            .reserve(original.limit() - original.used_bytes())
+            .ok_or_else(|| io::Error::other("could not occupy remaining original credit"))?;
+        emit(true, second);
+        assert_eq!(bridge.payload_refused_total(), 1);
+        let pending = bridge
+            .with_test_queue(|queue| {
+                assert_eq!(queue.len(), 1);
+                queue.pop_front()
+            })
+            .ok_or_else(|| io::Error::other("lost oldest log"))?;
+        assert_eq!(&*pending.bytes, first);
+        assert_eq!(original.used_bytes(), original.limit());
+        drop(occupied);
+        assert_eq!(original.used_bytes(), baseline + backing + first.len());
+
+        emit(true, second);
+        assert_eq!(bridge.payload_refused_total(), 1);
+        let recovered = bridge
+            .with_test_queue(|queue| {
+                assert_eq!(queue.len(), 1);
+                queue.pop_front()
+            })
+            .ok_or_else(|| io::Error::other("missing admitted retry"))?;
+        assert_eq!(&*recovered.bytes, second);
+        assert_eq!(
+            original.used_bytes(),
+            baseline + backing + first.len() + second.len()
+        );
+        drop(pending);
+        assert_eq!(original.used_bytes(), baseline + backing + second.len());
+        drop(recovered);
+        assert_eq!(original.used_bytes(), baseline + backing);
+
+        let occupied = original
+            .reserve(original.limit() - original.used_bytes())
+            .ok_or_else(|| io::Error::other("could not occupy original credit"))?;
+        bridge.set_test_payload_refusals(u64::MAX - 1);
+        emit(true, second);
+        emit(true, second);
+        assert_eq!(bridge.payload_refused_total(), u64::MAX);
+        drop(occupied);
+        bridge.set_test_payload_refusals(1);
+        emit(false, first);
+        let occupied = original
+            .reserve(original.limit() - original.used_bytes())
+            .ok_or_else(|| io::Error::other("could not occupy credit before close"))?;
+        bridge.close();
+        emit(false, second);
+        emit(true, second);
+        assert_eq!(bridge.payload_refused_total(), 1);
+        assert_eq!(bridge.queue_refused_total(), 1);
+        assert_eq!(original.used_bytes(), original.limit());
+        let preclose = bridge
+            .with_test_queue(|queue| {
+                assert_eq!(queue.len(), 1);
+                queue.pop_front()
+            })
+            .ok_or_else(|| io::Error::other("lost admitted payload during close"))?;
+        assert_eq!(&*preclose.bytes, first);
+        drop((preclose, occupied));
+        assert_eq!(original.used_bytes(), baseline + backing);
+        drop(retained);
+        drop(bridge);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_batches_release_credit() -> io::Result<()> {
+        let original = ByteBudget::try_new(4 * 1024 * 1024)?;
+        let baseline = original.used_bytes();
+        let bridge = Arc::new(HostBridge::default());
+        let source =
+            HostPluginLogSinkHandle::new(19, "fixture".into(), &original, Arc::clone(&bridge));
+        let payload = br#"{"ts":1,"levelU8":2,"target":"fixture","message":"queued"}"#;
+        let batch = 2050;
+        let cap = std::num::NonZeroUsize::new(batch).ok_or(io::ErrorKind::InvalidInput)?;
+        for _ in 0..batch {
+            bridge
+                .try_enter()
+                .ok_or(io::ErrorKind::BrokenPipe)?
+                .enqueue(
+                    &original,
+                    cap,
+                    HostIngestItem {
+                        ctx: source.ctx.source.clone(),
+                        bytes: super::Buffer::try_new(&original, payload.len(), |i| payload[i])?,
+                    },
+                )?;
+        }
+        let backing = bridge.with_test_queue(|queue| queue.backing_bytes());
+        assert_eq!(
+            original.used_bytes(),
+            baseline + backing + batch * payload.len()
+        );
+        assert!(bridge.ensure_started(
+            &tokio::runtime::Handle::current(),
+            HostIngestItem::ingest,
+            "Plugin log ingress worker started"
+        ));
+        let retired = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while original.used_bytes() != baseline + backing {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let remaining = bridge.with_test_queue(|queue| queue.len());
+        if retired.is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "{remaining} queued payloads still retain {} bytes after a single wake",
+                    original.used_bytes().saturating_sub(baseline + backing)
+                ),
+            ));
+        }
+        assert_eq!(remaining, 0);
+        bridge.close();
+        let joined = tokio::time::timeout(std::time::Duration::from_secs(2), bridge.join())
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        assert!(joined);
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_log_numeric_level() {
         let old = r#"{"ts":1,"level":"INFO","target":"plugin","message":"old"}"#;
         let mixed = r#"{"ts":1,"level":"INFO","levelU8":2,"target":"plugin","message":"old"}"#;
         assert!(serde_json::from_str::<HostWireEvent>(old).is_err());
         assert!(serde_json::from_str::<HostWireEvent>(mixed).is_err());
+    }
+
+    #[test]
+    fn wire_requires_metadata() {
+        let valid =
+            r#"{"ts":1,"levelU8":2,"target":"plugin","message":"message","span":{"name":"span"}}"#;
+        assert!(serde_json::from_str::<HostWireEvent>(valid).is_ok());
+        for token in [r#""ts":1,"#, r#""name":"span""#] {
+            let missing = valid.replace(token, "");
+            assert!(serde_json::from_str::<HostWireEvent>(&missing).is_err());
+        }
     }
 }

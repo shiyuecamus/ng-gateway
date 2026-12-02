@@ -4,8 +4,8 @@ use crate::{
     config::{config_error, identifier, Limits},
     handle::MmsHandle,
 };
+use ng_gateway_models::artifact_platform::BinaryOsType;
 use ng_gateway_sdk::{
-    bin_inspect::BinaryOsType,
     capability::{Context, Definition, Reply},
     error::{DriverError, DriverResult},
 };

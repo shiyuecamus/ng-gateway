@@ -1,6 +1,8 @@
 //! Inert event/creator codecs only; authority creation and verification are never invoked.
-use super::fixture::{Fixture, TestResult};
-use super::*;
+use super::{
+    fixture::{Fixture, TestResult},
+    *,
+};
 use ng_gateway_runtime::admission::ByteBudget;
 use sea_orm::ConnectionTrait;
 use std::{io, mem::discriminant};

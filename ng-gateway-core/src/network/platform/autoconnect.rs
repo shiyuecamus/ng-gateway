@@ -405,7 +405,7 @@ impl AutoconnectJournal {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
-    use ng_gateway_error::{web::WebError, NGError};
+    use ng_gateway_domain::error::{network::NetworkAdmissionError, NGError};
     use std::{
         collections::HashMap,
         error::Error,
@@ -553,7 +553,9 @@ mod native_input_tests {
         let receiving = Shared::map(profile.clone(), |profile| &profile.receiving);
         assert!(matches!(
             SettingsReply::receive_reserved(receiving, &fresh),
-            Err(NGError::WebError(WebError::TooManyRequests))
+            Err(NGError::NetworkAdmission(NetworkAdmissionError::Capacity(
+                _
+            )))
         ));
         assert!(profile.pending());
         assert_eq!(original.used_bytes(), used);

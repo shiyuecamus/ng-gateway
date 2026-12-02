@@ -1,22 +1,38 @@
 //! Real host NSD admission, namespace provenance, cache/reader ownership and restart evidence.
 
 use super::{EngineeringService, Job};
-use ng_gateway_error::{engineering::EngineeringError, NGError};
-use ng_gateway_models::{
+use ng_engineering_iec61850::{
+    standard::{StandardOriginal, StandardOwnerInput, StandardOwners},
+    Documentary,
+};
+use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
-    domain::engineering::{AssetSource, Engineering},
+    domain::engineering::AssetSource,
+    error::{engineering::EngineeringError, NGError},
+    ports::engineering::Engineering,
     settings::EngineeringSettings,
 };
-use ng_gateway_repository::engineering_asset::EngineeringAssetRepository;
-use ng_gateway_sdk::engineering::{
-    Compiled, NsdIdentity, NsdRole, Originals, Provenance, ReadContext,
+use ng_gateway_native::{
+    budget::HostBudgetProvider, engineering_model::EngineeringModelInputProvider,
 };
+use ng_gateway_sdk::{
+    engineering::{
+        declarations::{
+            DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
+        },
+        model_input::ModelBounds,
+        Compiled, NsdIdentity, NsdRole, Originals, Provenance, ReadContext,
+    },
+    error::DriverError,
+    ffi::{budget::HostBudget, engineering_model::NativeEngineeringModelInputs},
+};
+
 use ng_proto_iec61850::{
     engineering::Model,
     nsd::{self, Document, Kind, Role},
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-use std::{env, error::Error, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{env, error::Error, fs, num::NonZeroU64, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{runtime::Handle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +42,118 @@ const ORIGINAL: &[u8] = br#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" id="Exa
 
 const SERVICE: &[u8] = br#"<ServiceNS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="Mapping" version="2003" revision="A" release="4"><ServiceTypeRealizations><ServiceTypeRealization titleID="MappedAddressTitle" name="MappedAddress" realize="AbstractAddress"><SubDataAttribute name="Addr" type="Octet6"/></ServiceTypeRealization></ServiceTypeRealizations></ServiceNS>"#;
 const APPLICATION: &[u8] = br#"<ApplicableServiceNS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" version="2" date="2025-04-28T12:00:00Z"><ServiceNsUsage id="Mapping" version="2003"><AppliesTo id="Core" version="2007" revision="B" release="6"/></ServiceNsUsage></ApplicableServiceNS>"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_model_inputs_keep_namespace_roles_and_original_bytes() -> Result<(), Box<dyn Error>>
+{
+    let directory = tempfile::tempdir()?;
+    let auth = crate::auth::tests::Fixture::new().await?;
+    let principal = auth.ready().await?;
+    let settings = EngineeringSettings {
+        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        asset_dir: directory.path().join("assets"),
+        ..EngineeringSettings::default()
+    };
+    let service = EngineeringService::new(
+        settings.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
+        Handle::current(),
+        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
+    )
+    .await?;
+    let original = &auth.original_runtime;
+    let provider = EngineeringModelInputProvider::new(
+        original,
+        Handle::current(),
+        NonZeroU64::MIN,
+        Arc::clone(&service) as Arc<dyn Originals>,
+    )?;
+    let general = HostBudgetProvider::new(original)?;
+    // SAFETY: The actual original host budget remains published for this retain.
+    let native_budget = ng_gateway_sdk::admission::ByteBudget::from_host(unsafe {
+        HostBudget::from_abi(general.callbacks())
+    }?)?;
+    // SAFETY: The actual verified source owner remains published until retained.
+    let native =
+        unsafe { NativeEngineeringModelInputs::from_abi(provider.callbacks(), &native_budget) }
+            .map_err(|code| format!("native NSD verifier refused status {code}"))?;
+    let context = || ReadContext {
+        deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
+        cancel: CancellationToken::new(),
+        max_bytes: settings.max_input_bytes,
+        max_model_bytes: settings.max_model_bytes,
+    };
+    let available = service.outputs.available_permits();
+    let mut aliases = Vec::new();
+    for (role, schema, bytes) in [
+        (NsdRole::Data, "2016", ORIGINAL),
+        (NsdRole::Service, "2017B6", SERVICE),
+        (NsdRole::Applicability, "2017B6", APPLICATION),
+    ] {
+        let info = service
+            .import_nsd(role, bytes.to_vec(), principal.clone())
+            .await?;
+        let source = native.read(info.digest, context()).await?;
+        assert_eq!(source.source.digest, info.digest);
+        assert_eq!(source.source.bytes.as_ref(), bytes);
+        assert!(matches!(
+            source.source.provenance(), Provenance::Nsd { schema: actual, identity }
+                if actual == schema && identity.role() == role
+        ));
+        let ModelBounds::Nsd(limits) = source.bounds else {
+            return Err("missing original NSD parser limits".into());
+        };
+        assert_eq!(limits.max_input_bytes, bytes.len() as u64);
+        assert_eq!(limits.max_work, settings.max_source_work as u64);
+        assert_eq!(limits.max_bytes, settings.max_model_bytes as u64);
+        let mut checkpoints = 0;
+        let graph = ng_engineering_iec61850::nsd_input::compile(&source, &mut || {
+            checkpoints += 1;
+            Ok(())
+        })?;
+        assert!(checkpoints > 0);
+        assert_eq!(
+            graph.identity().role(),
+            ng_engineering_iec61850::nsd_input::role(role)
+        );
+        assert_eq!(graph.format().identifier(), schema);
+        assert_eq!(
+            graph.identity().component().is_none(),
+            role == NsdRole::Applicability
+        );
+        assert!(ng_engineering_iec61850::scl_input::compile(&source).is_err());
+        assert!(matches!(
+            ng_engineering_iec61850::nsd_input::compile(&source, &mut || Err(
+                nsd::Error::Cancelled
+            )),
+            Err(DriverError::ServiceUnavailable)
+        ));
+        aliases.push((source.source.bytes.clone(), bytes));
+        let path = settings.asset_dir.join(format!("{}.source", info.digest));
+        fs::write(path, vec![0; bytes.len()])?;
+        assert!(matches!(
+            native.read(info.digest, context()).await,
+            Err(DriverError::ValidationError(_))
+        ));
+    }
+    let retained = ORIGINAL.len() + SERVICE.len() + APPLICATION.len();
+    drop(native);
+    drop(provider);
+    drop(general);
+    drop(native_budget);
+    service.shutdown().await?;
+    assert_eq!(service.outputs.available_permits(), available - retained);
+    for (alias, bytes) in &aliases {
+        assert_eq!(alias.as_ref(), *bytes);
+    }
+    drop(aliases);
+    assert_eq!(service.outputs.available_permits(), available);
+    auth.service.stop().await?;
+    println!("OBSERVED_NATIVE_NSD_MODEL_INPUTS\t{retained}\tdata-2016\tservice-2017B6\tapplicability-2017B6\tno-role-substitution\tcancellation-and-corruption-refused\tlast-original-alias-retired");
+    Ok(())
+}
 
 /// Cached data/service/application graphs require exact bytes and metadata with live read authority.
 #[tokio::test]
@@ -41,7 +169,8 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -99,7 +228,7 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
 
         let mut forged = info.clone();
         if let AssetSource::Nsd { encoding, .. } = &mut forged.source {
-            *encoding = ng_gateway_models::domain::engineering::XmlEncoding::Utf16Le;
+            *encoding = ng_gateway_domain::domain::engineering::XmlEncoding::Utf16Le;
         }
         assert!(matches!(
             service
@@ -218,7 +347,8 @@ async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -235,17 +365,17 @@ async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
             .import_nsd(role, bytes.to_vec(), principal.clone())
             .await?;
         assert_eq!(service.original(info.digest).await?.bytes.as_ref(), bytes);
-        let model = Originals::model(
-            service.as_ref(),
-            info.digest,
-            ReadContext {
-                deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
-                cancel: CancellationToken::new(),
-                max_bytes: settings.max_input_bytes,
-                max_model_bytes: settings.max_model_bytes,
-            },
-        )
-        .await?;
+        let model = service
+            .inspect_model(
+                info.digest,
+                ReadContext {
+                    deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
+                    cancel: CancellationToken::new(),
+                    max_bytes: settings.max_input_bytes,
+                    max_model_bytes: settings.max_model_bytes,
+                },
+            )
+            .await?;
         let doc = model
             .graph
             .as_ref()
@@ -295,12 +425,13 @@ async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
         .import_nsd(NsdRole::Data, invalid.into_bytes(), principal.clone())
         .await
         .is_err());
-    assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?.0, 2);
+    assert_eq!(auth.asset_reader().usage().await?.0, 2);
     service.shutdown().await?;
     drop(service);
     let service = EngineeringService::new(
         settings,
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -329,7 +460,8 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -343,7 +475,7 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
         .import_nsd(NsdRole::Service, APPLICATION.to_vec(), principal.clone())
         .await
         .is_err());
-    assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?.0, 0);
+    assert_eq!(auth.asset_reader().usage().await?.0, 0);
     let mut imported = Vec::new();
     for (role, bytes) in [
         (NsdRole::Service, SERVICE),
@@ -361,7 +493,7 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
             max_bytes: settings.max_input_bytes,
             max_model_bytes: settings.max_model_bytes,
         };
-        let model = Originals::model(service.as_ref(), info.digest, context.clone()).await?;
+        let model = service.inspect_model(info.digest, context.clone()).await?;
         assert!(
             matches!(&model.provenance, Provenance::Nsd { schema, identity } if schema == "2017B6" && identity.role() == role)
         );
@@ -409,7 +541,8 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
     drop(service);
     let restored = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -417,17 +550,17 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
     .await?;
     for (role, bytes, info) in imported {
         assert_eq!(restored.original(info.digest).await?.bytes.as_ref(), bytes);
-        let replay = Originals::model(
-            restored.as_ref(),
-            info.digest,
-            ReadContext {
-                deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
-                cancel: CancellationToken::new(),
-                max_bytes: settings.max_input_bytes,
-                max_model_bytes: settings.max_model_bytes,
-            },
-        )
-        .await?;
+        let replay = restored
+            .inspect_model(
+                info.digest,
+                ReadContext {
+                    deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
+                    cancel: CancellationToken::new(),
+                    max_bytes: settings.max_input_bytes,
+                    max_model_bytes: settings.max_model_bytes,
+                },
+            )
+            .await?;
         assert!(
             matches!(&replay.provenance, Provenance::Nsd { identity, .. } if identity.role() == role)
         );
@@ -453,7 +586,8 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -481,8 +615,8 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
         max_bytes: settings.max_input_bytes,
         max_model_bytes: settings.max_model_bytes,
     };
-    let first = Originals::model(service.as_ref(), info.digest, context.clone()).await?;
-    let second = Originals::model(service.as_ref(), info.digest, context.clone()).await?;
+    let first = service.inspect_model(info.digest, context.clone()).await?;
+    let second = service.inspect_model(info.digest, context.clone()).await?;
     assert!(Arc::ptr_eq(&first.graph, &second.graph));
     assert!(
         matches!(&first.provenance, Provenance::Nsd { schema, identity: NsdIdentity::Data { namespace_type: None, namespace, release:3, .. }, .. } if schema == "2016" && namespace == "ExampleNamespace")
@@ -517,7 +651,7 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
             release: 4,
             publication_stage: "IS".into(),
         },
-        encoding: ng_gateway_models::domain::engineering::XmlEncoding::Utf8,
+        encoding: ng_gateway_domain::domain::engineering::XmlEncoding::Utf8,
     };
     assert!(auth
         .db
@@ -563,7 +697,8 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
     }
     let restored = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -571,15 +706,15 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
     .await?;
     assert!(restored.status().nsd_import_available);
     assert!(!orphan.exists());
-    let graph = Originals::model(
-        restored.as_ref(),
-        info.digest,
-        ReadContext {
-            deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
-            ..context
-        },
-    )
-    .await?;
+    let graph = restored
+        .inspect_model(
+            info.digest,
+            ReadContext {
+                deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
+                ..context
+            },
+        )
+        .await?;
     assert!(graph
         .graph
         .as_ref()
@@ -609,7 +744,8 @@ async fn nsd_schema_rejection_and_write_authority_are_checked_before_publication
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -637,7 +773,7 @@ async fn nsd_schema_rejection_and_write_authority_are_checked_before_publication
         .import_nsd(NsdRole::Data, ORIGINAL.to_vec(), stale)
         .await
         .is_err());
-    assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?.0, 0);
+    assert_eq!(auth.asset_reader().usage().await?.0, 0);
     assert_eq!(
         service.models.available_permits(),
         settings.model_pool_bytes
@@ -661,7 +797,8 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -677,7 +814,7 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
         .import_nsd(NsdRole::Data, invalid.into_bytes(), principal.clone())
         .await
         .is_err());
-    assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?.0, 0);
+    assert_eq!(auth.asset_reader().usage().await?.0, 0);
     let info = service
         .import_nsd(NsdRole::Data, original.clone(), principal)
         .await?;
@@ -690,7 +827,7 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
         max_bytes: settings.max_input_bytes,
         max_model_bytes: settings.max_model_bytes,
     };
-    let model = Originals::model(service.as_ref(), info.digest, context.clone()).await?;
+    let model = service.inspect_model(info.digest, context.clone()).await?;
     assert!(
         matches!(&model.provenance, Provenance::Nsd { schema, identity: NsdIdentity::Data { namespace_type: Some(kind), release: 3, .. }, .. } if schema == "2017B5" && kind == "private")
     );
@@ -728,7 +865,8 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
     drop(service);
     let restored = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -738,15 +876,15 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
         restored.original(info.digest).await?.bytes.as_ref(),
         original
     );
-    let replay = Originals::model(
-        restored.as_ref(),
-        info.digest,
-        ReadContext {
-            deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
-            ..context
-        },
-    )
-    .await?;
+    let replay = restored
+        .inspect_model(
+            info.digest,
+            ReadContext {
+                deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
+                ..context
+            },
+        )
+        .await?;
     assert!(
         matches!(&replay.provenance, Provenance::Nsd { schema, identity: NsdIdentity::Data { namespace_type: Some(kind), release: 3, .. }, .. } if schema == "2017B5" && kind == "private")
     );
@@ -760,13 +898,6 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
 #[ignore = "requires independently downloaded unmodified IEC code-component originals"]
 async fn official_namespace_assets_validate_with_the_real_host_and_close_declared_imports(
 ) -> Result<(), Box<dyn Error>> {
-    use ng_engineering_iec61850::{
-        standard::{StandardOriginal, StandardOwnerInput, StandardOwners},
-        Documentary,
-    };
-    use ng_gateway_sdk::engineering::declarations::{
-        DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
-    };
     let root = PathBuf::from(env::var("NG_IEC61850_NSD_COMPONENT_DIR")?);
     let directory = tempfile::tempdir()?;
     let auth = crate::auth::tests::Fixture::new().await?;
@@ -778,7 +909,8 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
     };
     let tight = EngineeringService::new(
         tight_settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -793,7 +925,7 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
         matches!(rejected, Err(NGError::Engineering(EngineeringError::InvalidInput(ref message)))
         if message.contains("NSD semantic work exceeds limit"))
     );
-    assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?.0, 0);
+    assert_eq!(auth.asset_reader().usage().await?.0, 0);
     assert_eq!(tight.models.available_permits(), before);
     let refused = tight.quota_snapshot()?;
     assert_eq!(
@@ -811,7 +943,7 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
     tight
         .import_nsd(NsdRole::Data, small, principal.clone())
         .await?;
-    assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?.0, 1);
+    assert_eq!(auth.asset_reader().usage().await?.0, 1);
     tight.shutdown().await?;
     drop(tight);
     // Official large namespaces use an explicit validated work profile. The
@@ -823,7 +955,8 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
     settings.validate()?;
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -842,17 +975,17 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
             .await?;
         assert_eq!(service.original(info.digest).await?.bytes.as_ref(), bytes);
         originals.push(
-            Originals::model(
-                service.as_ref(),
-                info.digest,
-                ReadContext {
-                    deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
-                    cancel: CancellationToken::new(),
-                    max_bytes: settings.max_input_bytes,
-                    max_model_bytes: settings.max_model_bytes,
-                },
-            )
-            .await?,
+            service
+                .inspect_model(
+                    info.digest,
+                    ReadContext {
+                        deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
+                        cancel: CancellationToken::new(),
+                        max_bytes: settings.max_input_bytes,
+                        max_model_bytes: settings.max_model_bytes,
+                    },
+                )
+                .await?,
         );
     }
     let third = fs::read(root.join("IEC_61850-7-4.NSD.2007B3.light/IEC_61850-7-4_2007B3.nsd"))?;
@@ -910,17 +1043,17 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
             .await?;
         assert_eq!(service.original(info.digest).await?.bytes.as_ref(), bytes);
         current.push(
-            Originals::model(
-                service.as_ref(),
-                info.digest,
-                ReadContext {
-                    deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
-                    cancel: CancellationToken::new(),
-                    max_bytes: settings.max_input_bytes,
-                    max_model_bytes: settings.max_model_bytes,
-                },
-            )
-            .await?,
+            service
+                .inspect_model(
+                    info.digest,
+                    ReadContext {
+                        deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
+                        cancel: CancellationToken::new(),
+                        max_bytes: settings.max_input_bytes,
+                        max_model_bytes: settings.max_model_bytes,
+                    },
+                )
+                .await?,
         );
     }
     let mut views = Vec::new();
@@ -968,17 +1101,17 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
             matches!(&info.source, AssetSource::Nsd { schema, identity: NsdIdentity::Data { release: 6, .. }, .. } if schema == "2017B6")
         );
         service_graph_owners.push(
-            Originals::model(
-                service.as_ref(),
-                info.digest,
-                ReadContext {
-                    deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
-                    cancel: CancellationToken::new(),
-                    max_bytes: settings.max_input_bytes,
-                    max_model_bytes: settings.max_model_bytes,
-                },
-            )
-            .await?,
+            service
+                .inspect_model(
+                    info.digest,
+                    ReadContext {
+                        deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
+                        cancel: CancellationToken::new(),
+                        max_bytes: settings.max_input_bytes,
+                        max_model_bytes: settings.max_model_bytes,
+                    },
+                )
+                .await?,
         );
     }
     for (role, name) in [
@@ -994,17 +1127,17 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
             matches!(&info.source, AssetSource::Nsd { schema, identity, .. } if schema == "2017B6" && identity.role() == role)
         );
         service_graph_owners.push(
-            Originals::model(
-                service.as_ref(),
-                info.digest,
-                ReadContext {
-                    deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
-                    cancel: CancellationToken::new(),
-                    max_bytes: settings.max_input_bytes,
-                    max_model_bytes: settings.max_model_bytes,
-                },
-            )
-            .await?,
+            service
+                .inspect_model(
+                    info.digest,
+                    ReadContext {
+                        deadline: (Instant::now() + Duration::from_secs(5)).into_std(),
+                        cancel: CancellationToken::new(),
+                        max_bytes: settings.max_input_bytes,
+                        max_model_bytes: settings.max_model_bytes,
+                    },
+                )
+                .await?,
         );
     }
     let documents = service_graph_owners
@@ -1258,7 +1391,7 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
         ));
     }
     assert!(matches!(support.source, AssetSource::Document { .. }));
-    assert_eq!(EngineeringAssetRepository::usage(&auth.db).await?.0, 14);
+    assert_eq!(auth.asset_reader().usage().await?.0, 14);
     drop(qualified);
     drop(service_graph_owners);
     drop(current);

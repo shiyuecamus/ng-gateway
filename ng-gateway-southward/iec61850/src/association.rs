@@ -6,8 +6,10 @@ use crate::{
     tls::Security,
 };
 use bytes::Bytes;
-use ng_gateway_sdk::error::{DriverError, DriverResult};
-use ng_gateway_sdk::southward::types::CollectionType;
+use ng_gateway_sdk::{
+    error::{DriverError, DriverResult},
+    southward::types::CollectionType,
+};
 use ng_proto_iec61850::{
     acse::{codec as acse, machine as acse_state},
     asn1::{DecodeBudget, EmbeddedValue, Limits as BudgetLimits, ObjectIdentifier},

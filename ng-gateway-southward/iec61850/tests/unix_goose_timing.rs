@@ -5,16 +5,17 @@ use ng_driver_iec61850::goose::{
     group, receiver,
     runtime::Runtime,
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_models::sample::Freshness;
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     ingress::{IngressGeneration, SampleIngress},
-    sample::Freshness,
     southward::{
         transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
         RuntimeDevice, RuntimePoint,
     },
     transform::Transform,
 };
+
 use ng_proto_iec61850::{
     asn1::{retention::Limits as RetentionLimits, Limits as DecodeLimits},
     goose::{

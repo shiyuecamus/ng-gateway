@@ -1,0 +1,11 @@
+[
+  ["domain::Projection::next_cursor", "return", ["Cursor", "Row"]],
+  ["domain::Public", "field:nested", ["Row"]],
+  ["domain::Public::has_private_row", "return", []],
+  ["domain::Public::public_rows", "return", ["Row"]],
+  ["domain::Read::Number", "field:0", []],
+  ["domain::Read::Storage", "field:row", ["Row"]],
+  ["domain::Rows", "alias", ["Row"]],
+  ["domain::plain_id", "parameter:0", []],
+  ["domain::plain_id", "return", []]
+]

@@ -66,27 +66,37 @@ unsafe impl GlobalAlloc for ObservedAllocator {
             return ptr::null_mut();
         }
         let pointer = unsafe { System.alloc(layout) };
-        if observe {
-            assert_eq!(ACTIVE.swap(pointer as usize, Ordering::Release), 0);
+        if observe && !pointer.is_null() {
+            // Unexpected additional allocations are counted and diagnosed outside GlobalAlloc.
+            let _ =
+                ACTIVE.compare_exchange(0, pointer as usize, Ordering::Release, Ordering::Relaxed);
         }
         pointer
     }
 
     /// Observe exact original credit on both sides of the real physical free.
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        if ACTIVE.load(Ordering::Acquire) == pointer as usize {
-            let original = ORIGINAL.load(Ordering::Acquire);
-            // SAFETY: The pinned root is live before this free. Payload cases
-            // retain it independently; root cases never read it after free.
+        let observed = ACTIVE
+            .compare_exchange(pointer as usize, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        let original = if observed {
+            ORIGINAL.load(Ordering::Acquire)
+        } else {
+            ptr::null_mut()
+        };
+        // SAFETY: Observed payloads retain the root through the free. A root observation
+        // reads its pinned counter only before the underlying allocation is freed.
+        if !original.is_null() {
             BEFORE_FREE.store(unsafe { &*original }.used_bytes(), Ordering::Relaxed);
-            unsafe { System.dealloc(pointer, layout) };
-            if !ROOT_ALLOCATION.load(Ordering::Acquire) {
+        }
+        // SAFETY: Preserve the caller's exact System allocation/layout pair.
+        unsafe { System.dealloc(pointer, layout) };
+        if observed {
+            if !original.is_null() && !ROOT_ALLOCATION.load(Ordering::Acquire) {
+                // SAFETY: The fixture retains the independent payload root.
                 AFTER_FREE.store(unsafe { &*original }.used_bytes(), Ordering::Relaxed);
             }
-            ACTIVE.store(0, Ordering::Release);
             FREES.fetch_add(1, Ordering::Relaxed);
-        } else {
-            unsafe { System.dealloc(pointer, layout) };
         }
     }
 }
@@ -94,6 +104,19 @@ unsafe impl GlobalAlloc for ObservedAllocator {
 #[global_allocator]
 /// Allocator instrumentation confined to this integration-test binary.
 static ALLOCATOR: ObservedAllocator = ObservedAllocator;
+
+/// Clear borrowed observation state on every return or unwind.
+struct ProbeReset;
+
+impl Drop for ProbeReset {
+    fn drop(&mut self) {
+        let _ = OBSERVE.try_with(|flag| flag.set(false));
+        let _ = REFUSE.try_with(|flag| flag.set(false));
+        ACTIVE.store(0, Ordering::Release);
+        ORIGINAL.store(ptr::null_mut(), Ordering::Release);
+        ROOT_ALLOCATION.store(false, Ordering::Release);
+    }
+}
 
 /// Arm observation after all fixture setup allocations have completed.
 fn begin(budget: &ByteBudget) {
@@ -103,8 +126,12 @@ fn begin(budget: &ByteBudget) {
     );
     assert_eq!(ACTIVE.load(Ordering::Acquire), 0);
     ORIGINAL.store(
-        std::ptr::from_ref::<ng_gateway_runtime::admission::ByteBudgetState>(budget.as_ref())
-            .cast_mut(),
+        std::ptr::from_ref::<ng_gateway_runtime::admission::ByteBudgetState>(
+            budget
+                .local_state()
+                .expect("allocation observation requires a local budget"),
+        )
+        .cast_mut(),
         Ordering::Release,
     );
     for counter in [
@@ -143,6 +170,7 @@ fn verify_free(budget: &ByteBudget, case: &str, bytes: usize) {
 
 /// Observe the actual adopted root, its budget identity and its last physical owner.
 fn root_refusal_identity_and_last_free() -> io::Result<()> {
+    let _reset = ProbeReset;
     let root = ByteBudget::control_bytes()?;
     ATTEMPTS.store(0, Ordering::Relaxed);
     OBSERVE.with(|flag| flag.set(true));
@@ -166,7 +194,15 @@ fn root_refusal_identity_and_last_free() -> io::Result<()> {
     let admitted = ByteBudget::try_new(root + 64);
     OBSERVE.with(|flag| flag.set(false));
     let budget = admitted?;
-    ORIGINAL.store(ptr::from_ref(budget.as_ref()).cast_mut(), Ordering::Release);
+    ORIGINAL.store(
+        ptr::from_ref(
+            budget
+                .local_state()
+                .expect("allocation observation requires a local budget"),
+        )
+        .cast_mut(),
+        Ordering::Release,
+    );
     assert_eq!(BYTES.load(Ordering::Relaxed), root);
     assert_eq!(budget.used_bytes(), root);
     OBSERVE.with(|flag| flag.set(true));
@@ -249,6 +285,7 @@ impl Drop for ZeroBody {
 fn run_physical_cases() -> Result<(), Box<dyn std::error::Error>> {
     let root = ByteBudget::control_bytes()?;
     let budget = ByteBudget::try_new(root + 4096)?;
+    let _reset = ProbeReset;
     let factory = AtomicBool::new(false);
     begin(&budget);
     REFUSE.with(|flag| flag.set(true));
@@ -351,6 +388,29 @@ mod tests {
         root_refusal_identity_and_last_free()?;
         run_physical_cases()?;
         factory_unwind_frees_prepared_frame_before_original_credit();
+        observer_keeps_first_allocation()?;
+        Ok(())
+    }
+
+    /// Additional physical allocations cannot replace the first observed address.
+    fn observer_keeps_first_allocation() -> io::Result<()> {
+        let root = ByteBudget::control_bytes()?;
+        let budget = ByteBudget::try_new(root + 4096)?;
+        let _reset = ProbeReset;
+        begin(&budget);
+        let first =
+            AdmittedFuture::new(&budget, || ready([1u8; 64])).ok_or(io::ErrorKind::OutOfMemory)?;
+        let second =
+            AdmittedFuture::new(&budget, || ready([2u8; 64])).ok_or(io::ErrorKind::OutOfMemory)?;
+        OBSERVE.with(|flag| flag.set(false));
+        assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 2);
+        assert_ne!(ACTIVE.load(Ordering::Acquire), 0);
+        drop(second);
+        assert_eq!(FREES.load(Ordering::Relaxed), 0);
+        drop(first);
+        assert_eq!(FREES.load(Ordering::Relaxed), 1);
+        assert_eq!(ACTIVE.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used_bytes(), root);
         Ok(())
     }
 
@@ -359,6 +419,7 @@ mod tests {
         let root28 = ByteBudget::control_bytes().expect("test root layout");
         let budget = ByteBudget::try_new(root28.checked_add(4096).expect("test quota total"))
             .expect("test budget admission");
+        let _reset = ProbeReset;
         begin(&budget);
         let result = catch_unwind(AssertUnwindSafe(|| {
             AdmittedFuture::<[u8; 64]>::new(&budget, || -> std::future::Ready<[u8; 64]> {

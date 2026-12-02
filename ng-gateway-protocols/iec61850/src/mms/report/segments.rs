@@ -5,8 +5,7 @@
 //! change report may interleave an older GI and must win per member later.
 
 use super::{binding, Limits as ReportLimits, Report, ReportedOptions};
-use crate::error::ProtocolError;
-use crate::mms::owner::UnconfirmedFrame;
+use crate::{error::ProtocolError, mms::owner::UnconfirmedFrame};
 use bytes::Bytes;
 use std::{mem::size_of, sync::Arc};
 
@@ -208,7 +207,9 @@ impl Assembler {
         self.invalidated = Some(reason);
     }
 
-    fn time(&mut self, now_ms: u64) -> Result<Option<Invalidation>, ProtocolError> {
+    /// The runtime calls this at the earliest pending deadline even if no new
+    /// frame arrives. Expiry is sticky until a new, verified RCB owner is built.
+    pub fn expire(&mut self, now_ms: u64) -> Result<Option<Invalidation>, ProtocolError> {
         if now_ms < self.last_now_ms {
             return Err(ProtocolError::NonMonotonicTime);
         }
@@ -221,12 +222,6 @@ impl Assembler {
             self.invalidate(Invalidation::Expired);
         }
         Ok(self.invalidated)
-    }
-
-    /// The runtime calls this at the earliest pending deadline even if no new
-    /// frame arrives. Expiry is sticky until a new, verified RCB owner is built.
-    pub fn expire(&mut self, now_ms: u64) -> Result<Option<Invalidation>, ProtocolError> {
-        self.time(now_ms)
     }
 
     fn charge(&self, bytes: usize) -> bool {
@@ -253,7 +248,7 @@ impl Assembler {
         frame: UnconfirmedFrame<'wire>,
         now_ms: u64,
     ) -> Result<Outcome<'owner, 'wire>, ProtocolError> {
-        if let Some(reason) = self.time(now_ms)? {
+        if let Some(reason) = self.expire(now_ms)? {
             return Ok(Outcome::ResyncRequired(reason));
         }
         if association != self.association {

@@ -1,35 +1,97 @@
 //! Channel read receiving stages shared by page, list, detail and metadata validation.
-use ng_gateway_models::json_bound::value_bound_from_slice;
-
-use crate::ingress::{
-    decode::{Failure, Scope},
-    input_error,
+use super::super::{page_projection, topology};
+use crate::{
+    ingress::{
+        decode::{Failure, Scope},
+        input_error,
+    },
+    response::{error::WebError, WebResponse, WebResult},
 };
-use ng_gateway_error::{storage::StorageError, web::WebError, WebResult};
-use ng_gateway_models::{
+use async_trait::async_trait;
+use ng_gateway_contracts::management::{
+    channel::{
+        ChannelConfigurationView, ChannelConnectionPolicyView, ChannelPageRecord, ChannelPageView,
+        ChannelPublicationView, Sha256Digest,
+    },
+    connection::DecimalU64,
+};
+use ng_gateway_domain::{
     domain::{
-        channel::ChannelInfo, common::PageResult, configuration::ConfigurationView,
+        channel::ChannelInfo, configuration::ConfigurationView,
         engineering_publication::EngineeringPublicationRecord,
     },
-    entities::channel_configuration::Model as ConfigurationModel,
-    web::{
-        input::{InputParts, InputRetention, RequestInput},
-        WebResponse,
+    enums::common::EntityType,
+    error::storage::StorageError,
+    ports::{
+        channel_read::{ChannelRead, ChannelReadReceiver, ChannelRows, ConfigurationFields},
+        topology::{TopologyPageBounds, TopologyReadError, TopologyReader},
     },
+    web::input::{InputParts, InputRetention, RequestInput},
     SouthwardManager,
 };
-use ng_gateway_repository::channel::read::{ChannelJson, ChannelSnapshot, ReadError};
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
-use serde_json::Value;
-use std::{fmt::Write as _, io};
+use std::{fmt::Write as _, io, ops::ControlFlow};
 
-/// Preserve storage errors while exposing receiving quota and invalid-page outcomes distinctly.
-pub(in crate::api::boot) fn failure(error: ReadError) -> WebError {
-    match error {
-        ReadError::Storage(error) => error.into(),
-        ReadError::Capacity => WebError::TooManyRequests,
-        ReadError::InvalidPage => WebError::BadRequest(error.to_string()),
+/// Initial store errors can keep their original retained response path.
+pub(in crate::api::boot) enum ReadFailure {
+    Selection(TopologyReadError),
+    Receiving(WebError),
+    Missing,
+}
+
+impl From<ReadFailure> for WebError {
+    fn from(error: ReadFailure) -> Self {
+        match error {
+            ReadFailure::Selection(error) => topology::failure(error),
+            ReadFailure::Receiving(error) => error,
+            ReadFailure::Missing => WebError::NotFound(EntityType::Channel.to_string()),
+        }
     }
+}
+
+pub(in crate::api::boot) struct StoredChannels {
+    page: Option<TopologyPageBounds>,
+    records: RequestInput<Vec<ChannelInfo>>,
+}
+
+struct StoreReceiver<'a> {
+    retention: &'a InputRetention,
+    result: Option<WebResult<StoredChannels>>,
+}
+
+#[async_trait(?Send)]
+impl ChannelReadReceiver for StoreReceiver<'_> {
+    async fn receive(&mut self, rows: &mut dyn ChannelRows) {
+        let page = rows.pagination();
+        self.result = Some(
+            records(rows, self.retention.clone().wrap(()))
+                .await
+                .map(|records| StoredChannels { page, records }),
+        );
+    }
+}
+
+/// Consume every persisted stage before the original native snapshot returns to its owner.
+pub(in crate::api::boot) async fn load(
+    reader: &dyn TopologyReader,
+    selection: ChannelRead,
+    retention: &InputRetention,
+) -> Result<StoredChannels, ReadFailure> {
+    let mut receiver = StoreReceiver {
+        retention,
+        result: None,
+    };
+    let present = reader
+        .read_channels(selection, retention, &mut receiver)
+        .await
+        .map_err(ReadFailure::Selection)?;
+    if !present {
+        return Err(ReadFailure::Missing);
+    }
+    receiver
+        .result
+        .unwrap_or_else(|| Err(StorageError::StorageUnavailable.into()))
+        .map_err(ReadFailure::Receiving)
 }
 
 fn capacity(_: Failure) -> WebError {
@@ -40,30 +102,8 @@ fn text(scope: &mut Scope, value: &str) -> WebResult<String> {
     scope.string::<Failure>(value).map_err(capacity)
 }
 
-/// Measure without a DOM, admit its peak, then use the original full-slice Value decoder.
-fn json(
-    scope: &mut Scope,
-    original: &ByteBudget,
-    bytes: &[u8],
-    column: ChannelJson,
-) -> WebResult<Value> {
-    let work = bytes
-        .len()
-        .checked_mul(10)
-        .and_then(|value| value.checked_add(4096))
-        .ok_or(WebError::TooManyRequests)?;
-    let _working = original.reserve(work).ok_or(WebError::TooManyRequests)?;
-    let bound = value_bound_from_slice(bytes, 0).map_err(|error| column.decode_error(error))?;
-    scope.reserve::<Failure>(bound.peak).map_err(capacity)?;
-    let value = serde_json::from_slice(bytes).map_err(|error| column.decode_error(error))?;
-    scope
-        .release::<Failure>(bound.peak - bound.retained)
-        .map_err(capacity)?;
-    Ok(value)
-}
-
 fn channels(
-    snapshot: &ChannelSnapshot,
+    snapshot: &dyn ChannelRows,
     receiving: &RequestInput<()>,
 ) -> WebResult<RequestInput<Vec<ChannelInfo>>> {
     let original = receiving.origin().allocation_budget();
@@ -72,45 +112,55 @@ fn channels(
         let mut scope = Scope::new(original);
         let decoded = (|| -> WebResult<Vec<ChannelInfo>> {
             let mut records = Vec::new();
-            for row in snapshot.rows() {
-                // Old FromQueryResult first constructs Value, then validates ConnectionPolicy.
-                let policy = {
-                    let mut temporary = Scope::new(original);
-                    let value = json(
-                        &mut temporary,
-                        original,
-                        row.policy_json().map_err(failure)?,
-                        ChannelJson::ConnectionPolicy,
-                    )?;
-                    row.policy(value)?
-                };
-                let fields = row.fields().map_err(failure)?;
-                let name = text(&mut scope, fields.name)?;
-                let driver_type = text(&mut scope, fields.driver_type)?;
-                let driver_config = json(
-                    &mut scope,
-                    original,
-                    row.driver_json().map_err(failure)?,
-                    ChannelJson::DriverConfig,
-                )?;
-                let channel = ChannelInfo {
-                    can_activate: false,
-                    configuration: None,
-                    engineering_publication: None,
-                    id: fields.id,
-                    name,
-                    driver_id: fields.driver_id,
-                    driver_type,
-                    collection_type: fields.collection_type,
-                    period: fields.period,
-                    report_type: fields.report_type,
-                    status: fields.status,
-                    connection_policy: policy,
-                    driver_config,
-                    connection_state: None,
-                    runtime_driver_type: None,
-                };
-                scope.push(&mut records, channel).map_err(capacity)?;
+            let mut error = None;
+            snapshot.visit_channels(&mut |row| {
+                let received = (|| -> WebResult<()> {
+                    // Keep the temporary JSON owner through typed policy validation.
+                    let policy = {
+                        let mut temporary = Scope::new(original);
+                        row.connection_policy(&mut |bytes| {
+                            topology::driver_config(bytes, original, &mut temporary)
+                        })
+                        .map_err(topology::failure)?
+                    };
+                    let fields = row.fields().map_err(topology::failure)?;
+                    let name = text(&mut scope, fields.name)?;
+                    let driver_type = text(&mut scope, fields.driver_type)?;
+                    let driver_config = row
+                        .driver_config(&mut |bytes| {
+                            topology::driver_config(bytes, original, &mut scope)
+                        })
+                        .map_err(topology::failure)?;
+                    let channel = ChannelInfo {
+                        can_activate: false,
+                        configuration: None,
+                        engineering_publication: None,
+                        id: fields.id,
+                        name,
+                        driver_id: fields.driver_id,
+                        driver_type,
+                        collection_type: fields.collection_type,
+                        period: fields.period,
+                        report_type: fields.report_type,
+                        status: fields.status,
+                        connection_policy: policy,
+                        driver_config,
+                        connection_state: None,
+                        runtime_driver_type: None,
+                    };
+                    scope.push(&mut records, channel).map_err(capacity)?;
+                    Ok(())
+                })();
+                match received {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(cause) => {
+                        error = Some(cause);
+                        ControlFlow::Break(())
+                    }
+                }
+            });
+            if let Some(error) = error {
+                return Err(error);
             }
             Ok(records)
         })();
@@ -188,32 +238,32 @@ fn push<T>(values: &mut Buffer<T>, original: &ByteBudget, value: T) -> WebResult
 }
 
 /// Keep the original stage ordering: channels, all configurations, publications, final match.
-async fn records(
-    mut snapshot: ChannelSnapshot,
+pub(super) async fn records(
+    snapshot: &mut dyn ChannelRows,
     receiving: RequestInput<()>,
 ) -> WebResult<RequestInput<Vec<ChannelInfo>>> {
-    let input = channels(&snapshot, &receiving)?;
+    let input = channels(snapshot, &receiving)?;
     let mut parts = input.into_parts();
     let original = parts.retention.origin().allocation_budget().clone();
-    snapshot.finish_channels().map_err(failure)?;
+    snapshot.finish_channels().map_err(topology::failure)?;
 
     // Temporary arrays own independent exact backing leases; only payload moves to the DTO.
     let mut configuration_scope = Scope::new(&original);
-    let mut models: Buffer<Option<ConfigurationModel>> = Buffer::default();
+    let mut models: Buffer<Option<ConfigurationFields<String>>> = Buffer::default();
     while snapshot
         .next_configurations()
         .await
-        .map_err(|error| failure(error.configuration_phase()))?
+        .map_err(topology::failure)?
     {
-        for row in snapshot.configurations() {
-            let fields = row
-                .fields()
-                .map_err(|error| failure(error.configuration_phase()))?;
+        let mut index = 0;
+        while let Some(fields) = snapshot.configuration_at(index) {
+            let fields = fields.map_err(topology::failure)?;
+            index += 1;
             let last_error = fields
                 .last_error
                 .map(|value| text(&mut configuration_scope, value))
                 .transpose()?;
-            let model = ConfigurationModel {
+            let model = ConfigurationFields {
                 channel_id: fields.channel_id,
                 desired_revision: fields.desired_revision,
                 applied_revision: fields.applied_revision,
@@ -226,9 +276,9 @@ async fn records(
     }
     // Do not validate an early batch before a later batch's SQL or field decoding.
     for model in models.iter().flatten() {
-        model
-            .validate()
-            .map_err(|error| failure(ReadError::configuration(error)))?;
+        snapshot
+            .validate_configuration(model)
+            .map_err(topology::failure)?;
     }
     let mut configurations: Buffer<(i32, Option<ConfigurationView>)> = Buffer::default();
     for model in models.iter_mut() {
@@ -264,12 +314,12 @@ async fn records(
     while snapshot
         .next_publications()
         .await
-        .map_err(|error| failure(error.publication_phase()))?
+        .map_err(topology::failure)?
     {
-        for row in snapshot.publications() {
-            let fields = row
-                .fields()
-                .map_err(|error| failure(error.publication_phase()))?;
+        let mut index = 0;
+        while let Some(fields) = snapshot.publication_at(index) {
+            let fields = fields.map_err(topology::failure)?;
+            index += 1;
             let desired_revision = revision(&mut publication_scope, fields.desired_revision)?;
             let base_revision = fields
                 .base_revision
@@ -378,7 +428,6 @@ async fn records(
     }
     drop(configurations);
     drop(publications);
-    drop(snapshot);
     drop(receiving);
     let InputParts { value, retention } = parts;
     Ok(retention.wrap(value))
@@ -400,21 +449,66 @@ fn enrich(
     Ok(())
 }
 
+/// Move fully validated channel data to the numbered wire projection.
+fn page_record(channel: ChannelInfo) -> ChannelPageRecord {
+    ChannelPageRecord {
+        can_activate: channel.can_activate,
+        configuration: channel.configuration.map(|value| ChannelConfigurationView {
+            channel_id: value.channel_id,
+            desired_revision: value.desired_revision,
+            applied_revision: value.applied_revision,
+            state: page_projection::configuration_state(value.state),
+            last_error: value.last_error,
+            updated_at: value.updated_at,
+        }),
+        engineering_publication: channel.engineering_publication.map(|value| {
+            ChannelPublicationView {
+                channel_id: value.channel_id,
+                desired_revision: value.desired_revision,
+                base_revision: value.base_revision,
+                source_digest: Sha256Digest(value.source_digest.into()),
+                preview_digest: Sha256Digest(value.preview_digest.into()),
+                published_by: value.published_by,
+                created_at: value.created_at,
+            }
+        }),
+        id: channel.id,
+        name: channel.name,
+        driver_id: channel.driver_id,
+        driver_type: channel.driver_type,
+        collection_type: channel.collection_type as i16,
+        period: channel.period,
+        report_type: channel.report_type as i16,
+        status: channel.status as i16,
+        connection_policy: ChannelConnectionPolicyView {
+            connect_timeout_ms: DecimalU64(channel.connection_policy.connect_timeout_ms),
+            read_timeout_ms: DecimalU64(channel.connection_policy.read_timeout_ms),
+            write_timeout_ms: DecimalU64(channel.connection_policy.write_timeout_ms),
+            backoff: page_projection::retry_policy(channel.connection_policy.backoff),
+        },
+        driver_config: channel.driver_config,
+        connection_state: channel
+            .connection_state
+            .map(page_projection::connection_state),
+        runtime_driver_type: channel.runtime_driver_type,
+    }
+}
+
 /// Finish the page shape after every persisted field and enrichment phase has succeeded.
-pub(super) async fn receive_page(
-    snapshot: ChannelSnapshot,
-    receiving: RequestInput<()>,
+pub(super) fn receive_page(
+    snapshot: StoredChannels,
     manager: &dyn SouthwardManager,
     can_activate: bool,
-) -> WebResult<RequestInput<WebResult<WebResponse<PageResult<ChannelInfo>>>>> {
-    let page = snapshot.pagination().ok_or_else(|| {
+) -> WebResult<RequestInput<WebResult<WebResponse<ChannelPageView>>>> {
+    let page = snapshot.page.ok_or_else(|| {
         WebError::InternalError("channel page snapshot omitted pagination".into())
     })?;
-    let mut parts = records(snapshot, receiving).await?.into_parts();
+    let mut parts = snapshot.records.into_parts();
     enrich(&mut parts.value, &parts.retention, manager, can_activate)?;
     let InputParts { value, retention } = parts;
-    Ok(retention.wrap(Ok(WebResponse::ok(PageResult {
-        records: value,
+    let records = page_projection::rows(value, &retention, page_record)?;
+    Ok(retention.wrap(Ok(WebResponse::ok(ChannelPageView {
+        records,
         total: page.total,
         pages: page.pages,
         page: page.page,
@@ -423,13 +517,12 @@ pub(super) async fn receive_page(
 }
 
 /// Preserve the list wire array and its original ordering through final output ownership.
-pub(super) async fn receive_list(
-    snapshot: ChannelSnapshot,
-    receiving: RequestInput<()>,
+pub(super) fn receive_list(
+    snapshot: StoredChannels,
     manager: &dyn SouthwardManager,
     can_activate: bool,
 ) -> WebResult<RequestInput<WebResult<WebResponse<Vec<ChannelInfo>>>>> {
-    let mut parts = records(snapshot, receiving).await?.into_parts();
+    let mut parts = snapshot.records.into_parts();
     enrich(&mut parts.value, &parts.retention, manager, can_activate)?;
     let InputParts { value, retention } = parts;
     Ok(retention.wrap(Ok(WebResponse::ok(value))))
@@ -437,11 +530,10 @@ pub(super) async fn receive_list(
 
 /// Preserve the original complete persisted-data preflight without adding runtime checks.
 /// Metadata callers may discard the admitted DTO only after all original stages succeed.
-pub(in crate::api::boot) async fn receive_metadata(
-    snapshot: ChannelSnapshot,
-    receiving: RequestInput<()>,
+pub(in crate::api::boot) fn receive_metadata(
+    snapshot: StoredChannels,
 ) -> WebResult<RequestInput<ChannelInfo>> {
-    let mut parts = records(snapshot, receiving).await?.into_parts();
+    let mut parts = snapshot.records.into_parts();
     if parts.value.len() != 1 {
         return Err(WebError::InternalError(
             "channel detail snapshot is not singular".into(),
@@ -456,13 +548,12 @@ pub(in crate::api::boot) async fn receive_metadata(
 }
 
 /// Enrich the admitted single-channel response only after persisted validation completes.
-pub(super) async fn receive_detail(
-    snapshot: ChannelSnapshot,
-    receiving: RequestInput<()>,
+pub(super) fn receive_detail(
+    snapshot: StoredChannels,
     manager: &dyn SouthwardManager,
     can_activate: bool,
 ) -> WebResult<RequestInput<WebResult<WebResponse<ChannelInfo>>>> {
-    let mut parts = receive_metadata(snapshot, receiving).await?.into_parts();
+    let mut parts = receive_metadata(snapshot)?.into_parts();
     enrich(
         std::slice::from_mut(&mut parts.value),
         &parts.retention,
@@ -475,7 +566,11 @@ pub(super) async fn receive_detail(
 
 #[cfg(test)]
 mod persisted_json_tests {
-    use super::{json, value_bound_from_slice, ByteBudget, ChannelJson, Scope, Value, WebError};
+    use super::{topology::driver_config, ByteBudget, Scope};
+    use ng_gateway_domain::{
+        json_bound::value_bound_from_slice, ports::topology::TopologyJsonError,
+    };
+    use serde_json::Value;
     use std::error::Error;
 
     /// Measurement must retain the original parser's category, full-slice position and text.
@@ -502,14 +597,20 @@ mod persisted_json_tests {
                 (expected.line(), expected.column())
             );
             assert_eq!(measured.to_string(), expected.to_string());
-            let expected = WebError::from(ChannelJson::DriverConfig.decode_error(expected));
             let budget = ByteBudget::try_new(1024 * 1024)?;
             let baseline = budget.used_bytes();
             let mut scope = Scope::new(&budget);
-            let observed = json(&mut scope, &budget, bytes, ChannelJson::DriverConfig)
+            let observed = driver_config(bytes, &budget, &mut scope)
                 .err()
                 .ok_or("receiving parser accepted malformed fixture")?;
-            assert!(matches!(observed, WebError::StorageError(_)));
+            let TopologyJsonError::Decode(observed) = observed else {
+                return Err("receiving parser returned capacity for malformed JSON".into());
+            };
+            assert_eq!(observed.classify(), expected.classify());
+            assert_eq!(
+                (observed.line(), observed.column()),
+                (expected.line(), expected.column())
+            );
             assert_eq!(observed.to_string(), expected.to_string());
             drop(scope);
             assert_eq!(budget.used_bytes(), baseline);
@@ -561,19 +662,14 @@ mod persisted_json_tests {
             .ok_or("fixture needs one byte of pressure")?;
         let mut refused_scope = Scope::new(&budget);
         assert!(matches!(
-            json(
-                &mut refused_scope,
-                &budget,
-                bytes,
-                ChannelJson::DriverConfig
-            ),
-            Err(WebError::TooManyRequests)
+            driver_config(bytes, &budget, &mut refused_scope),
+            Err(TopologyJsonError::Capacity)
         ));
         drop(refused_scope);
         drop(blocker);
         assert_eq!(budget.used_bytes(), root);
         let mut scope = Scope::new(&budget);
-        let value = json(&mut scope, &budget, bytes, ChannelJson::DriverConfig)?;
+        let value = driver_config(bytes, &budget, &mut scope)?;
         assert_eq!(value, serde_json::from_slice::<Value>(bytes)?);
         assert_eq!(budget.used_bytes(), root + bound.retained);
         drop(value);

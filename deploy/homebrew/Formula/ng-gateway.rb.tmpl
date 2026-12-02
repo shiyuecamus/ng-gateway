@@ -1,5 +1,7 @@
 require "shellwords"
 
+{{CONFIGURATION_RENDERER}}
+
 class NgGateway < Formula
   desc "High-throughput IoT gateway (NG Gateway)"
   homepage "https://github.com/shiyuecamus/ng-gateway"
@@ -56,9 +58,11 @@ class NgGateway < Formula
 
     # Copy default config + bundled resources into runtime dir on first install.
     # Users can edit files under var/ without being overwritten by upgrades.
-    default_config = (libexec/"gateway.toml").read.gsub("{{XSD_VALIDATOR_PATH}}", "#{opt_libexec}/libexec/xmllint")
     config = runtime_dir/"gateway.toml"
-    config.write default_config unless config.exist? || config.symlink?
+    unless config.exist? || config.symlink?
+      default_config = NgGatewayHomebrewConfig.render((libexec/"gateway.toml").read, "#{opt_libexec}/libexec/xmllint")
+      config.write default_config
+    end
 
     # SQLite database is created automatically from the boot baseline on first start.
     # We only ensure the default data directory exists for the default config:

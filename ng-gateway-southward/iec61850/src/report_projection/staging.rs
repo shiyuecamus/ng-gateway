@@ -4,14 +4,16 @@ use super::{
     config_error, error, FieldKind, FieldTarget, Material, ReportProjection, StagedFields,
     StagedPoint,
 };
-use ng_gateway_runtime::admission::ByteLease;
+use ng_gateway_models::{
+    sample::{RawQuality, SourceQuality},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
+    admission::ByteLease,
     error::{DriverError, DriverResult},
     ingress::SourceTimestamp,
-    sample::{RawQuality, SourceQuality},
-    southward::types::DataType,
-    value::NGValue,
 };
+
 use ng_proto_iec61850::mms::data::{BinaryTime, Data};
 use std::{alloc::Layout, mem::size_of};
 
@@ -336,7 +338,7 @@ fn report_binary_working_bytes(length: usize) -> DriverResult<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_sdk::admission::ByteBudget;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,

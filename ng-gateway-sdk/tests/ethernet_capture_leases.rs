@@ -1,4 +1,9 @@
 use ng_gateway_sdk::{error::DriverError, southward::transport::ethernet::EthernetCaptureRegistry};
+use std::{
+    error::Error,
+    sync::{Arc, Barrier},
+    thread,
+};
 
 /// Runtime and native capacity share one host budget but retain independent lifetimes.
 #[test]
@@ -72,11 +77,6 @@ fn runtime_and_capture_admission_is_atomic_across_host_registry_clones(
     ));
     Ok(())
 }
-use std::{
-    error::Error,
-    sync::{Arc, Barrier},
-    thread,
-};
 
 #[test]
 fn shared_host_registry_retains_interface_and_byte_ownership() -> Result<(), Box<dyn Error>> {

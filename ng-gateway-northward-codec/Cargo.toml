@@ -1,0 +1,26 @@
+[package]
+name = "ng-gateway-northward-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bounded northward payload encoding, routing, and mapping for Gateway transports"
+
+[features]
+phase01-observation = []
+
+[dependencies]
+chrono.workspace = true
+jmespath = { version = "0.5.0", features = ["sync"] }
+ng-gateway-models.workspace = true
+ng-gateway-plugin-wire.workspace = true
+ng-gateway-sdk.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror = "2.0.21"
+tracing.workspace = true
+
+[dev-dependencies]
+ng-gateway-error.workspace = true
+tokio-util.workspace = true

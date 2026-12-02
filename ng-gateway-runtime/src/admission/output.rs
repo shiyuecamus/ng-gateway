@@ -161,16 +161,18 @@ impl fmt::Debug for Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
-    use std::sync::Arc;
+    use std::{
+        cell::Cell,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Barrier,
+        },
+    };
+
     thread_local! { static RETIRED_STATE: Cell<usize> = const { Cell::new(0) }; }
     pub(super) fn observe_state(address: usize) {
         RETIRED_STATE.with(|value| value.set(address));
     }
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Barrier,
-    };
 
     #[derive(Debug)]
     struct Delegate {

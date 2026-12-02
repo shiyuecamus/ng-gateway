@@ -76,7 +76,7 @@ impl Listener<PortState> for NoopPortListener {
 pub struct Dnp3Connector {
     channel: Arc<Dnp3Channel>,
     handle: Arc<Dnp3Handle>,
-    staging: ng_gateway_runtime::admission::ByteBudget,
+    staging: ng_gateway_sdk::admission::ByteBudget,
     meter: Arc<dyn SouthwardTransportMeter>,
     tls: Option<Arc<Prepared>>,
 }

@@ -1,11 +1,8 @@
 //! Gateway value adaptation over complete native MC bit or word observations.
 
 use bytes::{Bytes, BytesMut};
-use ng_gateway_sdk::{
-    error::{DriverError, DriverResult},
-    southward::types::DataType,
-    value::{NGValue, NGValueCastError},
-};
+use ng_gateway_models::value::{data_type::DataType, NGValue, NGValueCastError};
+use ng_gateway_sdk::error::{DriverError, DriverResult};
 use ng_proto_mc::device::{Address, Unit};
 use std::{alloc::Layout, sync::Arc};
 

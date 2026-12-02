@@ -1,0 +1,16 @@
+[general]
+runtime_dir = "/app"
+
+[general.engineering]
+validator_path = "/app/libexec/xmllint"
+
+[web]
+host = "0.0.0.0"
+port = 5678
+
+[web.ui]
+enabled = true
+mode = "embedded"
+
+[web.tls]
+mode = "disabled"

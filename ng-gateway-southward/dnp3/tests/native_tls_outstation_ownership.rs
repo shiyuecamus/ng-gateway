@@ -17,7 +17,7 @@ use std::{
     error::Error,
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet, time::timeout};
@@ -79,23 +79,6 @@ fn checkpoint(phase: &str, value: usize) -> io::Result<()> {
     io::stdin().read_exact(&mut [0])
 }
 
-/// Attribute actual SFIO and provider imports to the native server configuration path.
-#[inline(never)]
-fn traced_outstation_identity(
-    directory: &Path,
-    minimum: MinTlsVersion,
-) -> TestResult<TlsServerConfig> {
-    let config = TlsServerConfig::full_pki(
-        Some("dnp3-peer.localhost".into()),
-        &directory.join("authority.pem"),
-        &directory.join("server.pem"),
-        &directory.join("server.key"),
-        None,
-        minimum,
-    )?;
-    Ok(std::hint::black_box(config))
-}
-
 /// Join the original accept task, then let the held Outstation connection retire.
 #[tokio::test]
 #[ignore = "requires the independently authenticated loopback TLS peer and allocation observer"]
@@ -111,7 +94,14 @@ async fn native_tls_outstation_connection_survives_accept_join_until_session_ret
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let addr = listener.local_addr()?;
     checkpoint("before-material", 0)?;
-    let identity = traced_outstation_identity(&fixtures, minimum)?;
+    let identity = TlsServerConfig::full_pki(
+        Some("dnp3-peer.localhost".into()),
+        &fixtures.join("authority.pem"),
+        &fixtures.join("server.pem"),
+        &fixtures.join("server.key"),
+        None,
+        minimum,
+    )?;
     checkpoint("prepared", 0)?;
 
     let mut server = Server::new_tls_server(LinkErrorMode::Close, addr, identity);

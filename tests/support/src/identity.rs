@@ -1,3 +1,7 @@
+use ng_gateway_sdk::{
+    ffi::abi::{NG_PLUGIN_NORTHWARD, NG_PLUGIN_SOUTHWARD},
+    sdk::NATIVE_ABI_FINGERPRINT,
+};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -7,60 +11,60 @@ use std::{
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
-/// A real shared library whose non-identity exports abort if the gate calls them.
+/// A real native ABI fixture. An absent schema makes premature metadata queries abort.
 pub struct IdentityFixture {
     root: PathBuf,
     library: PathBuf,
 }
 
 impl IdentityFixture {
+    /// Build a distinct library for one role using the exact current ABI types.
     pub fn compile(
+        kind: u32,
         contract: &str,
         sdk: &str,
         build_id: Option<&str>,
+        schemas: Option<&str>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        if !matches!(kind, NG_PLUGIN_SOUTHWARD | NG_PLUGIN_NORTHWARD) {
+            return Err("unknown identity fixture kind".into());
+        }
         let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let root = env::temp_dir().join(format!("ng-plugin-identity-{}-{id}", std::process::id()));
         fs::create_dir(&root)?;
         let library = root.join(format!("identity.{}", env::consts::DLL_EXTENSION));
         let fixture = Self { root, library };
-        let mut source =
-            format!("#[no_mangle] pub extern \"C\" fn fixture_instance() -> u64 {{ {id} }}\n");
-        for prefix in ["ng_driver", "ng_plugin"] {
-            source.push_str(&format!(
-                "#[no_mangle] pub extern \"C\" fn {prefix}_boot_contract() -> *const u8 {{ {contract:?}.as_ptr() }}\n\
-                 #[no_mangle] pub extern \"C\" fn {prefix}_sdk_version() -> *const u8 {{ {sdk:?}.as_ptr() }}\n",
-                contract = format!("{contract}\0"),
-                sdk = format!("{sdk}\0"),
-            ));
-            if let Some(build_id) = build_id {
-                source.push_str(&format!(
-                    "#[no_mangle] pub extern \"C\" fn {prefix}_build_id() -> *const u8 {{ {build_id:?}.as_ptr() }}\n",
-                    build_id = format!("{build_id}\0"),
-                ));
-            }
-            for suffix in [
-                "type",
-                "name",
-                "description",
-                "version",
-                "metadata_json_ptr",
-                "set_log_sink",
-                "init_tracing",
-            ] {
-                source.push_str(&format!(
-                    "#[no_mangle] pub extern \"C\" fn {prefix}_{suffix}() {{ std::process::abort() }}\n"
-                ));
-            }
-        }
         let source_path = fixture.root.join("identity.rs");
-        fs::write(&source_path, source)?;
-        let output = Command::new("rustc")
+        fs::write(
+            &source_path,
+            include_str!("identity/native_plugin_identity.rs"),
+        )?;
+        fs::write(
+            fixture.root.join("abi.rs"),
+            include_str!("../../../ng-gateway-sdk/src/ffi/abi.rs"),
+        )?;
+        fs::write(fixture.root.join("fingerprint.bin"), NATIVE_ABI_FINGERPRINT)?;
+        let mut command = Command::new("rustc");
+        command
             .args(["--edition=2021", "--crate-type=cdylib"])
             .arg(&source_path)
             .arg("-o")
             .arg(&fixture.library)
-            .output()?;
+            .env("NG_FIXTURE_ID", id.to_string())
+            .env("NG_FIXTURE_CONTRACT", contract)
+            .env("NG_FIXTURE_SDK", sdk)
+            .env_remove("NG_FIXTURE_BUILD_ID")
+            .env_remove("NG_FIXTURE_SCHEMAS");
+        if kind == NG_PLUGIN_NORTHWARD {
+            command.args(["--cfg", "fixture_northward"]);
+        }
+        if let Some(value) = build_id {
+            command.env("NG_FIXTURE_BUILD_ID", value);
+        }
+        if let Some(value) = schemas {
+            command.env("NG_FIXTURE_SCHEMAS", value);
+        }
+        let output = command.output()?;
         if !output.status.success() {
             return Err(format!(
                 "identity fixture failed to compile: {}",
@@ -71,6 +75,7 @@ impl IdentityFixture {
         Ok(fixture)
     }
 
+    /// Borrow the generated native image path.
     pub fn path(&self) -> &Path {
         &self.library
     }

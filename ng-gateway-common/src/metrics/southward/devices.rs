@@ -1,8 +1,10 @@
 //! Admitted configured device counters; recording never creates device identities.
 
 use super::CollectBatchOutcome;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::core::metrics::DeviceMetricsSnapshot;
+use ng_gateway_domain::{
+    core::metrics::DeviceMetricsSnapshot,
+    error::{NGError, NGResult},
+};
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 
 use std::alloc::Layout;

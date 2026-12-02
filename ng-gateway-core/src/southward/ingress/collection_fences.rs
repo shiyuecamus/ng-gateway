@@ -281,8 +281,10 @@ impl Iterator for ConfiguredPointIds<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_sdk::collection::plan::{CollectionPlan, CollectionPointSpec};
-    use ng_gateway_sdk::southward::types::DataPointType;
+    use ng_gateway_sdk::{
+        collection::plan::{CollectionPlan, CollectionPointSpec},
+        southward::types::DataPointType,
+    };
     use std::{cell::Cell, error::Error};
 
     fn plan(ids: &[i32]) -> Result<Arc<CollectionPlan>, Box<dyn Error>> {
@@ -294,9 +296,12 @@ mod tests {
                 kind: DataPointType::Telemetry,
             }),
             {
-                let root = ByteBudget::control_bytes().expect("test root layout");
-                ByteBudget::try_new(root.checked_add(8192).expect("test quota total"))
-                    .expect("test budget admission")
+                let root = ng_gateway_sdk::admission::ByteBudget::control_bytes()
+                    .expect("test root layout");
+                ng_gateway_sdk::admission::ByteBudget::try_new(
+                    root.checked_add(8192).expect("test quota total"),
+                )
+                .expect("test budget admission")
             },
         )?)
     }

@@ -1,8 +1,7 @@
 //! Standard definition ownership is independent of declaration and actual namespace agreement.
 
-use super::namespace::effective::State as Effective;
 use super::{
-    namespace::State,
+    namespace::{effective::State as Effective, State},
     qualification::Qualification,
     set::{Limits, NamespaceSet},
     Definition, Document, Error, Kind, NamespaceType, PublicationStage,

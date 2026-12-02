@@ -88,3 +88,10 @@ pub enum ProtocolError {
     #[error("session deadline overflow")]
     DeadlineOverflow,
 }
+
+impl ProtocolError {
+    /// Preserve the original MMS service role and unsupported wire tag in diagnostics.
+    pub(crate) const fn unsupported_mms(kind: &'static str, tag: u32) -> Self {
+        Self::UnsupportedMms { kind, tag }
+    }
+}

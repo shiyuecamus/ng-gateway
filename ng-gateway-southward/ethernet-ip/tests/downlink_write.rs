@@ -1,19 +1,20 @@
 //! Manual device controls require native acceptance, exact readback and confirmed shutdown.
-use ng_gateway_sdk::collection::plan::CollectionPlan;
+#[path = "support/common.rs"]
 mod common;
 use common::{
     build_init_context, build_test_topology, init_tracing, manual_channel_config, wait_connected,
 };
 use ng_driver_ethernet_ip::{connector::EthernetIpConnector, types::EthernetIpAction};
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity},
+    admission::ByteBudget,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::{ControlBindingRequest, ControlOutcome},
     ingress::IngressGeneration,
     northward::NorthwardData,
     southward::{
         supervised::SupervisedDriver,
-        types::{AccessMode, DataType},
+        types::AccessMode,
         validation::{ActionInputLimits, ActionInputs},
         Driver, RuntimeAction,
     },
@@ -22,8 +23,8 @@ use ng_gateway_sdk::{
         r#loop::{SupervisorLoop, SupervisorParams},
     },
     transform::Transform,
-    value::NGValue,
 };
+
 use ng_gateway_test_support::control_context;
 use std::{
     sync::Arc,
@@ -96,7 +97,7 @@ async fn downlink_write_point() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires explicitly configured manual PLC; never included in the loopback gate"]
-async fn downlink_execute_action_two_parameters() -> anyhow::Result<()> {
+async fn execute_two_parameter_action() -> anyhow::Result<()> {
     let control_input =
         control_context::Input::new().expect("original input/context receiving fixture");
     init_tracing();

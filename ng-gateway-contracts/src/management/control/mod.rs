@@ -1,0 +1,294 @@
+//! Management wire projections for immutable control evidence and explicit operator commands.
+
+mod observation;
+
+use chrono::{DateTime, Utc};
+use ng_gateway_models::{
+    control::{
+        binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+        state::ControlOperationState,
+    },
+    sample::PointSample,
+};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
+use uuid::Uuid;
+use validator::Validate;
+
+/// Existing operation addressed by the native URL capture.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(
+    test,
+    derive(schemars::JsonSchema),
+    schemars(rename = "ControlDetailRequest")
+)]
+#[serde(transparent)]
+pub struct ControlDetailRequest(
+    #[cfg_attr(test, schemars(schema_with = "super::schema::uuid_text_schema"))] pub Uuid,
+);
+
+/// Resolve an operation for the authenticated actor and the original business key.
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ControlByKeyRequest {
+    /// Original control intent identity.
+    pub idempotency_key: String,
+}
+
+/// Authenticated operator intent to cancel an existing operation.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ControlCancelRequest {
+    /// Independent cancellation identity, reused for retries.
+    pub idempotency_key: String,
+    /// Fingerprint of the original operation reviewed by the operator.
+    pub expected_fingerprint: String,
+    /// Explicit bounded operator reason.
+    pub reason: String,
+}
+
+/// Human reconciliation evidence for an existing operation.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ControlReconcileRequest {
+    /// Fingerprint of the original operation reviewed by the operator.
+    pub expected_fingerprint: String,
+    /// Explanation retained in the append-only evidence.
+    pub reason: String,
+    /// Exact operator-supplied evidence.
+    #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
+    pub evidence: Value,
+}
+
+/// Current durable evidence and the separately observed point state.
+#[derive(Serialize)]
+#[cfg_attr(
+    test,
+    derive(schemars::JsonSchema),
+    schemars(rename = "ControlDetailView", deny_unknown_fields)
+)]
+pub struct ControlDetailView<'a, Events> {
+    /// Server-projected cancellation eligibility for this operator.
+    pub can_cancel: bool,
+    /// Original intent and current durable operation state.
+    pub operation: ControlOperationView<'a>,
+    /// Original operation events, in retained order.
+    pub events: Events,
+    /// Current field observation, independent of physical execution evidence.
+    #[serde(serialize_with = "observation::serialize_current")]
+    #[cfg_attr(test, schemars(with = "Option<observation::ObservationView<'_>>"))]
+    pub current_observation: Option<&'a PointSample>,
+}
+
+/// Borrow the retained operation while writing its management response.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+pub struct ControlOperationView<'a> {
+    /// Durable operation identity.
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub operation_id: Uuid,
+    /// Authenticated actor recorded when the operation was registered.
+    pub principal: &'a str,
+    /// Original operation scope.
+    pub scope: &'a str,
+    /// Original business deduplication key.
+    pub idempotency_key: &'a str,
+    /// Original client evidence as it was retained.
+    #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
+    pub client_request: &'a Value,
+    /// Immutable operation fingerprint.
+    pub fingerprint: &'a str,
+    /// Completion fingerprint, when the original invocation has completed.
+    pub completion_fingerprint: Option<&'a str>,
+    /// Recorded cancellation intent, when present.
+    pub cancellation: Option<ControlCancellationView<'a>>,
+    /// Original target evidence as it was retained.
+    #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
+    pub target_snapshot: &'a Value,
+    /// Original source channel.
+    pub channel_id: i32,
+    /// Original source device.
+    pub device_id: i32,
+    /// Exact physical authority binding revision.
+    #[serde(serialize_with = "super::query::serialize_count")]
+    #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+    pub authority_binding_revision: u64,
+    /// Complete physical exclusion scope.
+    pub binding: ControlBindingView<'a>,
+    /// Exact configuration revision used to accept the operation.
+    #[serde(serialize_with = "super::query::serialize_count")]
+    #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+    pub configuration_revision: u64,
+    /// Original absolute send deadline.
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub deadline: DateTime<Utc>,
+    /// Current retained operation state.
+    #[cfg_attr(test, schemars(with = "super::control_history::StateSchema"))]
+    pub state: ControlOperationState,
+    /// Latest protocol phase for which an action was admitted.
+    #[cfg_attr(test, schemars(with = "Option<PhaseSchema>"))]
+    pub phase: Option<ControlSendPhase>,
+    /// Historical bits of admitted phases.
+    pub phase_mask: u8,
+    /// Exact number of retained events.
+    #[serde(serialize_with = "super::query::serialize_count")]
+    #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+    pub event_count: u64,
+    /// Registration time.
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub created_at: DateTime<Utc>,
+    /// Last durable change.
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Borrow one retained audit event from the operation's owner.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+pub struct ControlEventView<'a> {
+    /// Operation that owns the event.
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub operation_id: Uuid,
+    /// Exact sequence within the operation.
+    #[serde(serialize_with = "super::query::serialize_count")]
+    #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+    pub sequence: u64,
+    /// Original driver completion fingerprint, when this event supplies it.
+    pub completion_fingerprint: Option<&'a str>,
+    /// Authenticated cancellation intent, when this event records it.
+    pub cancellation: Option<ControlCancellationView<'a>>,
+    /// State before this event.
+    #[cfg_attr(test, schemars(with = "Option<super::control_history::StateSchema>"))]
+    pub previous_state: Option<ControlOperationState>,
+    /// State recorded by this event.
+    #[cfg_attr(test, schemars(with = "super::control_history::StateSchema"))]
+    pub state: ControlOperationState,
+    /// Protocol phase, when this event carries one.
+    #[cfg_attr(test, schemars(with = "Option<PhaseSchema>"))]
+    pub phase: Option<ControlSendPhase>,
+    /// Authenticated actor, when established.
+    pub actor: Option<&'a str>,
+    /// Original event reason.
+    pub reason: &'a str,
+    /// Original evidence as retained.
+    #[cfg_attr(test, schemars(with = "Option<super::schema::JsonValue>"))]
+    pub evidence: Option<&'a Value>,
+    /// Durable event time.
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// One retained cancellation intent and its original actor.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+pub struct ControlCancellationView<'a> {
+    /// Durable identity of the cancellation.
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub request_id: Uuid,
+    /// Original authenticated operator.
+    pub principal: &'a str,
+    /// Cancellation business identity.
+    pub idempotency_key: &'a str,
+    /// Original operator reason.
+    pub reason: &'a str,
+    /// Accepted intent time.
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub requested_at: DateTime<Utc>,
+}
+
+/// Physical exclusion scope and completion requirements.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+pub struct ControlBindingView<'a> {
+    #[cfg_attr(test, schemars(with = "String"))]
+    authority_id: PhysicalAuthorityId,
+    #[serde(serialize_with = "serialize_footprints")]
+    #[cfg_attr(test, schemars(with = "Vec<ControlFootprintView<'_>>"))]
+    footprints: &'a [ControlFootprint],
+    requires_termination: bool,
+    requires_release: bool,
+}
+
+impl<'a> From<&'a ControlBinding> for ControlBindingView<'a> {
+    fn from(binding: &'a ControlBinding) -> Self {
+        Self {
+            authority_id: binding.authority_id,
+            footprints: &binding.footprints,
+            requires_termination: binding.requires_termination,
+            requires_release: binding.requires_release,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum ControlFootprintView<'a> {
+    Object {
+        space: &'a str,
+        key: &'a str,
+    },
+    Range {
+        space: &'a str,
+        #[serde(serialize_with = "super::query::serialize_count")]
+        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+        start: u64,
+        #[serde(serialize_with = "super::query::serialize_count")]
+        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
+        end_exclusive: u64,
+    },
+    WholeAuthority,
+}
+
+impl<'a> From<&'a ControlFootprint> for ControlFootprintView<'a> {
+    fn from(footprint: &'a ControlFootprint) -> Self {
+        match footprint {
+            ControlFootprint::Object { space, key } => Self::Object { space, key },
+            ControlFootprint::Range {
+                space,
+                start,
+                end_exclusive,
+            } => Self::Range {
+                space,
+                start: *start,
+                end_exclusive: *end_exclusive,
+            },
+            ControlFootprint::WholeAuthority => Self::WholeAuthority,
+        }
+    }
+}
+
+fn serialize_footprints<S: Serializer>(
+    footprints: &[ControlFootprint],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(footprints.iter().map(ControlFootprintView::from))
+}
+
+#[cfg(test)]
+struct PhaseSchema;
+
+#[cfg(test)]
+impl schemars::JsonSchema for PhaseSchema {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ControlSendPhase".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let phases = [
+            ControlSendPhase::Action,
+            ControlSendPhase::Cancel,
+            ControlSendPhase::Operate,
+            ControlSendPhase::ParameterWrite,
+            ControlSendPhase::Select,
+            ControlSendPhase::SelectWithValue,
+        ];
+        schemars::json_schema!({"type": "string", "enum": phases})
+    }
+}
+
+#[cfg(test)]
+mod wire;

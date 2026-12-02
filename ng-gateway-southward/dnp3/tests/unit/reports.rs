@@ -10,24 +10,27 @@ use dnp3::{
     },
     master::{HeaderInfo, ReadHandler, ReadType, TaskError},
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_models::{
+    sample::{PointSample, QualityValidity},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
     northward::NorthwardData,
-    sample::{PointSample, QualityValidity},
     southward::{
         model::{ConnectionPolicy, SouthwardInitContext},
         transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
     supervision::observer::NoopObserverFactory,
     transform::Transform,
-    value::NGValue,
 };
+
 use std::{
     collections::HashMap,
     error::Error,
@@ -112,7 +115,7 @@ impl SampleIngress for Ingress {
                     .sum(),
                 changed_samples: 0,
             },
-            admitted_at,
+            admitted_no_later_than: admitted_at,
         })
     }
     fn accept_with_work(
@@ -129,7 +132,7 @@ impl SampleIngress for Ingress {
             None => self.accept(generation, data).map(|receipt| {
                 ng_gateway_sdk::ingress::TimedIngressReceipt {
                     receipt,
-                    admitted_at: std::time::Instant::now(),
+                    admitted_no_later_than: std::time::Instant::now(),
                 }
             }),
         }
@@ -201,9 +204,9 @@ impl Fixture {
         let ingress = Arc::new(Ingress::default());
         let ctx = SouthwardInitContext {
             allocation_budget: {
-                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                let root = ng_gateway_sdk::admission::ByteBudget::control_bytes()
                     .expect("test root layout");
-                ng_gateway_runtime::admission::ByteBudget::try_new(
+                ng_gateway_sdk::admission::ByteBudget::try_new(
                     root.checked_add(256 * 1024 * 1024)
                         .expect("test quota total"),
                 )
@@ -622,7 +625,7 @@ async fn octets_are_exact_binary_or_explicit_valid_utf8_and_have_no_synthetic_so
                 assert_eq!(
                     sample.value,
                     Some(NGValue::Binary(
-                        ng_gateway_sdk::value::binary::BinaryValue::from(&[0xff, 0x00])
+                        ng_gateway_models::value::binary::BinaryValue::from(&[0xff, 0x00])
                     ))
                 );
                 assert_eq!(sample.source_quality.validity, QualityValidity::Unknown);

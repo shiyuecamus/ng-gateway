@@ -24,9 +24,8 @@ use ng_gateway_sdk::{
     log::fields as log_fields,
     northward::{
         model::PointMeta,
-        runtime_api::{NorthwardRuntimeApi, ScopeChange},
+        runtime_api::{NorthwardRuntimeApi, PointChange, ScopeChange},
     },
-    southward::RuntimeDelta,
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use opcua_types::StatusCode;
@@ -125,7 +124,13 @@ impl OpcuaServerSession {
         server: &OpcuaServerRuntime,
         namespace_index: u16,
     ) {
-        let points = runtime.list_point_meta();
+        let points = match runtime.list_point_meta() {
+            Ok(points) => points,
+            Err(error) => {
+                tracing::warn!(%error, "OPC UA could not read the current authorized scope");
+                return;
+            }
+        };
         let authorized: HashSet<i32> = points.iter().map(|point| point.point_id).collect();
         for (index, meta) in points.iter().enumerate() {
             if let Err(error) =
@@ -152,21 +157,31 @@ impl OpcuaServerSession {
         server: OpcuaServerRuntime,
         namespace_index: u16,
     ) {
-        let mut changes = runtime.subscribe_scope_changes();
+        let changes = runtime.subscribe_scope_changes();
         Self::reconcile_scope(runtime.as_ref(), &node_cache, &server, namespace_index).await;
+        let mut changes = match changes {
+            Ok(changes) => changes,
+            Err(error) => {
+                tracing::warn!(app_id, %error, "OPC UA scope subscription refused");
+                return;
+            }
+        };
         loop {
             let changed = tokio::select! {
                 _ = shutdown.cancelled() => break,
-                changed = changes.recv() => changed,
+                changed = changes.next() => changed,
             };
             match changed {
-                Ok(ScopeChange::App(changed_app)) if changed_app != app_id => continue,
-                Ok(ScopeChange::App(_) | ScopeChange::All)
-                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                Ok(Some(ScopeChange::App(changed_app))) if changed_app != app_id => continue,
+                Ok(Some(ScopeChange::App(_) | ScopeChange::All)) => {
                     Self::reconcile_scope(runtime.as_ref(), &node_cache, &server, namespace_index)
                         .await;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(app_id, %error, "OPC UA scope subscription ended with a failure");
+                    break;
+                }
             }
         }
     }
@@ -183,8 +198,13 @@ impl OpcuaServerSession {
             _ = shutdown.cancelled() => None,
             v = rx.recv() => v,
         } {
-            let Some(meta) = runtime.get_point_meta(point_id) else {
-                continue;
+            let meta = match runtime.get_point_meta(point_id) {
+                Ok(Some(meta)) => meta,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(point_id, %error, "OPC UA point metadata lookup failed");
+                    continue;
+                }
             };
             if let Err(error) =
                 Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref(), false)
@@ -201,42 +221,58 @@ impl OpcuaServerSession {
         server: OpcuaServerRuntime,
         namespace_index: u16,
     ) {
-        let mut rx = runtime.subscribe_runtime_delta();
+        let mut changes = match runtime.subscribe_point_changes() {
+            Ok(changes) => changes,
+            Err(error) => {
+                tracing::warn!(%error, "OPC UA point subscription refused");
+                return;
+            }
+        };
         loop {
-            tokio::select! {
+            let change = tokio::select! {
                 _ = shutdown.cancelled() => break,
-                msg = rx.recv() => {
-                    let delta = match msg {
-                        Ok(d) => d,
-                        Err(_) => continue,
-                    };
-                    match delta {
-                        RuntimeDelta::PointsChanged { added, updated, removed, .. } => {
-                            for p in &added {
-                                if let Some(meta) = runtime.get_point_meta(p.id()) {
-                                    if let Err(error) = Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref(), false) {
-                                        tracing::warn!(point_id = meta.point_id, %error, "OPC UA point materialization failed");
+                change = changes.next() => change,
+            };
+            match change {
+                Ok(Some(PointChange::Batch {
+                    added,
+                    updated,
+                    removed,
+                    ..
+                })) => {
+                    for (ids, refresh) in [(added, false), (updated, true)] {
+                        for &point_id in ids.as_deref().unwrap_or_default() {
+                            match runtime.get_point_meta(point_id) {
+                                Ok(Some(meta)) => {
+                                    if let Err(error) = Self::materialize_point(
+                                        &node_cache,
+                                        &server,
+                                        namespace_index,
+                                        meta.as_ref(),
+                                        refresh,
+                                    ) {
+                                        tracing::warn!(point_id, %error, "OPC UA point materialization failed");
                                     }
-                                } else {
-                                    Self::remove_point(&node_cache, &server, p.id());
                                 }
-                            }
-                            for p in &updated {
-                                if let Some(meta) = runtime.get_point_meta(p.id()) {
-                                    if let Err(error) = Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref(), true) {
-                                        tracing::warn!(point_id = meta.point_id, %error, "OPC UA point reconfiguration failed");
-                                    }
-                                } else {
-                                    Self::remove_point(&node_cache, &server, p.id());
+                                Ok(None) => Self::remove_point(&node_cache, &server, point_id),
+                                Err(error) => {
+                                    tracing::warn!(point_id, %error, "OPC UA point metadata lookup failed")
                                 }
-                            }
-                            for p in removed.iter() {
-                                Self::remove_point(&node_cache, &server, p.id());
                             }
                         }
-                        RuntimeDelta::DevicesChanged { .. } => {}
-                        RuntimeDelta::ActionsChanged { .. } => {}
                     }
+                    for &point_id in removed.as_deref().unwrap_or_default() {
+                        Self::remove_point(&node_cache, &server, point_id);
+                    }
+                }
+                Ok(Some(PointChange::Rescan)) => {
+                    Self::reconcile_scope(runtime.as_ref(), &node_cache, &server, namespace_index)
+                        .await;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "OPC UA point subscription ended with a failure");
+                    break;
                 }
             }
         }
@@ -278,11 +314,14 @@ async fn apply_batch(
     namespace_index: u16,
     batch: &UpdateBatch,
 ) -> Result<(), DeliveryError> {
-    for pv in batch.values.iter() {
+    for pv in batch.samples() {
         if std::time::Instant::now() >= batch.deadline {
             return Err(DeliveryError::TimedOut);
         }
-        let Some(meta) = runtime.get_point_meta(pv.point_id) else {
+        let Some(meta) = runtime
+            .get_point_meta(pv.point_id)
+            .map_err(|error| DeliveryError::Transient(error.to_string()))?
+        else {
             OpcuaServerSession::remove_point(node_cache, server, pv.point_id);
             return Err(DeliveryError::PayloadRejected(format!(
                 "point {} is outside this application's current subscription",

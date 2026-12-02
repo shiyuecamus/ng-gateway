@@ -3,6 +3,7 @@
 use super::catalog::{Bounds, Catalog, Reference, Wire, WireSelection};
 use crate::config::config_error;
 use ng_engineering_iec61850::{
+    model,
     standard::{StandardOriginal, StandardOwnerInput, StandardOwners},
     Documentary,
 };
@@ -11,7 +12,7 @@ use ng_gateway_sdk::{
         declarations::{Edition, StandardPart},
         namespaces::{MappingPrimitive, NamespaceBasis, NamespaceRules, PresenceRules},
         AssetDigest, Compilation, CompilationOutput, CompilationValue, CompileContext, Compiled,
-        DeclarationSource, ModelSource, NsdRole, Originals, Provenance, ReadContext,
+        DeclarationSource, NsdRole, Originals, Provenance, ReadContext,
     },
     error::{DriverError, DriverResult},
 };
@@ -61,21 +62,37 @@ impl PreparedSource {
             .value::<Catalog>()
             .ok_or_else(|| config_error("foreign retained source catalogue"))?;
         let reference = source.view()?.reference;
-        for digest in [reference.declaration.digest, reference.observation.digest]
-            .into_iter()
+        for digest in std::iter::once(reference.declaration.digest)
             .chain(self._originals.iter().map(|original| original.digest))
         {
-            let actual = originals.model(digest, read.clone()).await?;
-            actual.declarations.validate(&actual.provenance)?;
-            if actual.digest != digest {
+            let actual = originals.read(digest, read.clone()).await?;
+            if actual.digest != digest
+                || (digest == reference.declaration.digest
+                    && !matches!(actual.provenance(), Provenance::Scl { .. }))
+                || (digest != reference.declaration.digest
+                    && !matches!(actual.provenance(), Provenance::Nsd { .. }))
+            {
                 return Err(config_error(
                     "GOOSE original identity changed during verification",
                 ));
             }
         }
+        let observed = originals
+            .model_input(reference.observation.digest, read)
+            .await?;
+        observed
+            .declarations
+            .validate(observed.source.provenance())?;
+        if observed.source.digest != reference.observation.digest
+            || !matches!(observed.source.provenance(), Provenance::Mms { .. })
+        {
+            return Err(config_error(
+                "GOOSE captured original changed during verification",
+            ));
+        }
         Ok(())
     }
-    /// Read only verified host graphs; both compilation jobs keep one absolute authority/work bound.
+    /// Rebuild verified originals and retain one absolute authority throughout source compilation.
     pub async fn compile(
         request: Request,
         originals: &dyn Originals,
@@ -153,7 +170,7 @@ impl PreparedSource {
         for declaration in &contract.model().substitution {
             let original = originals.read(declaration.source, read.clone()).await?;
             if original.digest != declaration.source
-                || !matches!(original.provenance, Provenance::Document)
+                || !matches!(original.provenance(), Provenance::Document)
             {
                 return Err(config_error(
                     "captured PICS assertion has a foreign supporting original role/digest",
@@ -177,10 +194,10 @@ impl PreparedSource {
             if owners.iter().any(|value: &Original| value.digest == digest) {
                 continue;
             }
-            let source = originals.model(digest, read.clone()).await?;
-            source.declarations.validate(&source.provenance)?;
-            if source.digest != digest
-                || !matches!(&source.provenance,Provenance::Nsd {identity,..} if identity.role()==role)
+            let source = originals.model_input(digest, read.clone()).await?;
+            source.declarations.validate(source.source.provenance())?;
+            if source.source.digest != digest
+                || !matches!(source.source.provenance(),Provenance::Nsd {identity,..} if identity.role()==role)
             {
                 return Err(config_error("GOOSE namespace original role/digest differs"));
             }
@@ -191,7 +208,7 @@ impl PreparedSource {
                 })?;
             owners.push(Original {
                 digest,
-                document: namespace_graph(source, bounds.max_graph_bytes)?,
+                document: model::compile(originals, source, bounds.max_work, &read).await?,
             });
         }
         originals
@@ -238,7 +255,7 @@ impl Compilation for Job {
     fn max_work(&self) -> usize {
         self.bounds.max_work
     }
-    fn execute(self: Box<Self>, context: CompileContext) -> DriverResult<CompilationValue> {
+    fn execute(self: Box<Self>, context: CompileContext<'_>) -> DriverResult<CompilationValue> {
         context.check()?;
         let Self {
             catalogue,
@@ -529,16 +546,6 @@ fn validate_basis(request: &Request) -> DriverResult<()> {
         ));
     }
     Ok(())
-}
-fn namespace_graph(source: ModelSource, maximum: usize) -> DriverResult<Arc<Compiled<Document>>> {
-    let graph = source
-        .graph
-        .downcast_arc::<Compiled<Document>>()
-        .map_err(|_| config_error("GOOSE namespace graph is not canonical"))?;
-    if graph.reserved_bytes == 0 || graph.reserved_bytes > maximum {
-        return Err(config_error("GOOSE namespace graph exceeds its admission"));
-    }
-    Ok(graph)
 }
 fn namespace_error(error: ng_proto_iec61850::nsd::Error) -> DriverError {
     match error {

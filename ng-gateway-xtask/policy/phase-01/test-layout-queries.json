@@ -1,0 +1,530 @@
+{
+  "schema_version": 1,
+  "units": {
+    "ng-gateway-runtime/src/lib.rs": {
+      "package": "ng-gateway-runtime",
+      "target": "lib"
+    },
+    "ng-gateway-runtime/tests/admitted_future_storage.rs": {
+      "package": "ng-gateway-runtime",
+      "target": "admitted_future_storage"
+    },
+    "ng-gateway-core/src/lib.rs": {
+      "package": "ng-gateway-core",
+      "target": "lib"
+    },
+    "ng-gateway-sdk/src/lib.rs": {
+      "package": "ng-gateway-sdk",
+      "target": "lib"
+    },
+    "ng-gateway-web/src/lib.rs": {
+      "package": "ng-gateway-web",
+      "target": "lib"
+    },
+    "ng-gateway-compression/tests/brotli_stream_allocations.rs": {
+      "package": "ng-gateway-compression",
+      "target": "brotli_stream_allocations"
+    },
+    "ng-gateway-compression/tests/zstd_stream_allocations.rs": {
+      "package": "ng-gateway-compression",
+      "target": "zstd_stream_allocations"
+    },
+    "ng-gateway-ui-artifact/src/lib.rs": {
+      "package": "ng-gateway-ui-artifact",
+      "target": "lib"
+    }
+  },
+  "source_units": {
+    "ng-gateway-compression/tests/brotli_stream_allocations.rs": "ng-gateway-compression/tests/brotli_stream_allocations.rs",
+    "ng-gateway-compression/tests/zstd_stream_allocations.rs": "ng-gateway-compression/tests/zstd_stream_allocations.rs",
+    "ng-gateway-core/src/performance_observer.rs": "ng-gateway-core/src/lib.rs",
+    "ng-gateway-core/tests/unit/capability/cold_allocation.rs": "ng-gateway-core/src/lib.rs",
+    "ng-gateway-runtime/src/admission/output.rs": "ng-gateway-runtime/src/lib.rs",
+    "ng-gateway-runtime/src/cancellation.rs": "ng-gateway-runtime/src/lib.rs",
+    "ng-gateway-runtime/tests/admitted_future_storage.rs": "ng-gateway-runtime/tests/admitted_future_storage.rs",
+    "ng-gateway-runtime/tests/unit/admission/native.rs": "ng-gateway-runtime/src/lib.rs",
+    "ng-gateway-sdk/src/cancellation.rs": "ng-gateway-sdk/src/lib.rs",
+    "ng-gateway-sdk/src/ffi/preparation_observer.rs": "ng-gateway-sdk/src/lib.rs",
+    "ng-gateway-sdk/tests/unit/log.rs": "ng-gateway-sdk/src/lib.rs",
+    "ng-gateway-ui-artifact/src/lib.rs": "ng-gateway-ui-artifact/src/lib.rs",
+    "ng-gateway-web/src/static_ui/preparation/mod.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/src/static_ui/response.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/action/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/app/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/app_sub/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/branding_upload.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/channel/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/control/list/mod.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/control/status.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/device/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/driver/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/menu/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/plugin/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/point/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/boot/user/owned_system.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/api/public/branding.rs": "ng-gateway-web/src/lib.rs",
+    "ng-gateway-web/tests/unit/ingress/mod.rs": "ng-gateway-web/src/lib.rs"
+  },
+  "scopes": {
+    "layout-in-tests": {
+      "sources": [
+        "ng-gateway-xtask/semantic/src/expansions.rs"
+      ],
+      "files": [
+        {
+          "file": "ng-gateway-compression/tests/brotli_stream_allocations.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-compression/tests/zstd_stream_allocations.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-core/src/performance_observer.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-core/tests/unit/capability/cold_allocation.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-runtime/src/admission/output.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "before": "    ",
+                "after": "! { static RETIRED_STATE: Cell<usize> = const { Cell::new(0) }; }"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-runtime/src/cancellation.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "before": "    ",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-runtime/tests/admitted_future_storage.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-runtime/tests/unit/admission/native.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-sdk/src/cancellation.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "before": "    ",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-sdk/src/ffi/preparation_observer.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-sdk/tests/unit/log.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-ui-artifact/src/lib.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "before": "    ",
+                "after": "! { static NEXT: Cell<Option<Point>> = const { Cell::new(None) }; }"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/src/static_ui/preparation/mod.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! { static FAIL_NATIVE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/src/static_ui/response.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "thread_local",
+                "after": "! { pub(super) static REVOKE_BEFORE_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/action/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {static TEST_EXECUTION:RuntimeContext;}"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/app/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {static TEST_EXECUTION:RuntimeContext;}"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/app_sub/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! { static TEST_EXECUTION:RuntimeContext; }"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/branding_upload.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/channel/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/control/list/mod.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {static TEST_EXECUTION: RuntimeContext;}"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/control/status.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! { static TEST_EXECUTION: RuntimeContext; }"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/device/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! { static TEST_EXECUTION: RuntimeContext; }"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/driver/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/menu/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {static TEST_EXECUTION:RuntimeContext;}"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/plugin/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/point/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! { static TEST_EXECUTION: RuntimeContext; }"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/boot/user/owned_system.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! { static TEST_EXECUTION: RuntimeContext; }"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/api/public/branding.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {"
+              }
+            }
+          ]
+        },
+        {
+          "file": "ng-gateway-web/tests/unit/ingress/mod.rs",
+          "queries": [
+            {
+              "kind": "module_contexts"
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "tokio::task_local",
+                "after": "! {"
+              }
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "decode_json_object",
+                "after": "!(ManagementBody, false, {"
+              }
+            },
+            {
+              "kind": "expand_macro",
+              "site": {
+                "text": "decode_json_object",
+                "after": "!(ClassifiedBody, false, {"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

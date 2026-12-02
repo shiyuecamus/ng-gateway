@@ -103,7 +103,8 @@ impl Presentation {
     pub fn uses_simple_encoding(&self) -> bool {
         self.negotiated.len() == 1
     }
-    fn time(&mut self, now: u64) -> Result<(), ProtocolError> {
+    /// Bound the wait without silently assuming any remote outcome.
+    pub fn tick(&mut self, now: u64) -> Result<(), ProtocolError> {
         if now < self.last_now {
             return Err(ProtocolError::NonMonotonicTime);
         }
@@ -114,10 +115,6 @@ impl Presentation {
         }
         Ok(())
     }
-    /// Bound the wait without silently assuming any remote outcome.
-    pub fn tick(&mut self, now: u64) -> Result<(), ProtocolError> {
-        self.time(now)
-    }
     /// CP proposal is validated before retaining any copy. `incoming` must match
     /// the configured role; the Session owner transmits or indicates the same CP.
     pub fn propose(
@@ -126,7 +123,7 @@ impl Presentation {
         incoming: bool,
         now: u64,
     ) -> Result<(), ProtocolError> {
-        self.time(now)?;
+        self.tick(now)?;
         if self.state != State::Idle || incoming != (self.role == Role::Responder) {
             return Err(invalid("CP service not legal in this state/role"));
         }
@@ -199,7 +196,7 @@ impl Presentation {
         incoming: bool,
         now: u64,
     ) -> Result<(), ProtocolError> {
-        self.time(now)?;
+        self.tick(now)?;
         let expected = if incoming {
             State::AwaitAccept
         } else {
@@ -310,7 +307,7 @@ impl Presentation {
         incoming: bool,
         now: u64,
     ) -> Result<(), ProtocolError> {
-        self.time(now)?;
+        self.tick(now)?;
         if self.state
             != if incoming {
                 State::AwaitAccept
@@ -396,7 +393,7 @@ impl Presentation {
         data: &UserData<'_>,
         now: u64,
     ) -> Result<(), ProtocolError> {
-        self.time(now)?;
+        self.tick(now)?;
         if self.state != State::Connected {
             return Err(invalid("user data before presentation establishment"));
         }
@@ -406,7 +403,7 @@ impl Presentation {
     /// ARU received while CP is pending names proposed contexts; after CPA it may
     /// only refer to the retained DCS. Malformed ARU still tears down the connection.
     pub fn user_abort(&mut self, abort: &UserAbort<'_>, now: u64) -> Result<(), ProtocolError> {
-        self.time(now)?;
+        self.tick(now)?;
         let result = (|| {
             self.work(
                 abort

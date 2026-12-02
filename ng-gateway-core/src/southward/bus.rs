@@ -16,11 +16,6 @@ pub struct SouthwardDataBus {
 }
 
 impl SouthwardDataBus {
-    /// Create a wake bus without a second copy of latest point values.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Coalesce concurrent notifications into one pending wake.
     pub fn notify(&self) {
         self.notify.notify_one();

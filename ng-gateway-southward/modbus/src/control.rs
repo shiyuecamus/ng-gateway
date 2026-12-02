@@ -8,15 +8,14 @@ use crate::{
     value_codec,
     write::{Data, Memory, Write},
 };
+use ng_gateway_models::{
+    control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     control::ControlBindingRequest,
-    control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
-    southward::{
-        types::{AccessMode, DataType},
-        RuntimeParameter, RuntimePoint,
-    },
-    value::NGValue,
+    southward::{types::AccessMode, RuntimeParameter, RuntimePoint},
 };
 use std::sync::Arc;
 

@@ -9,6 +9,7 @@ use actix_web::{
         header::{HeaderValue, AUTHORIZATION, CACHE_CONTROL},
         Method,
     },
+    web::Data,
     Error, HttpMessage, HttpResponse, ResponseError,
 };
 use futures_util::{future::LocalBoxFuture, FutureExt};
@@ -16,7 +17,6 @@ use std::{
     cell::RefCell,
     future::{ready, Ready},
     rc::Rc,
-    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -120,16 +120,16 @@ where
         let srv = self.service.clone();
         async move {
             if Method::OPTIONS == req.method() { return srv.call(req).await.map(|response| response.map_into_left_body()); }
-            let Some(state) = req.app_data::<actix_web::web::Data<Arc<crate::AppState>>>().cloned() else {
+            let Some(state) = req.app_data::<Data<crate::ManagementServices>>().cloned() else {
                 return Ok(req.into_response(HttpResponse::ServiceUnavailable().finish()).map_into_right_body());
             };
             let Some(token) = extract_bearer_token(&req) else {
                 return Ok(req.into_response(HttpResponse::Unauthorized().finish()).map_into_right_body());
             };
-            let principal = match state.gateway.authentication().authenticate(token).await {
+            let principal = match state.authentication.authenticate(token).await {
                 Ok(principal) => principal,
                 Err(error) => {
-                    let response = ng_gateway_error::web::WebError::from(error).error_response();
+                    let response = crate::response::error::WebError::from(error).error_response();
                     return Ok(req.into_response(response).map_into_right_body());
                 }
             };
@@ -151,7 +151,6 @@ where
 ///
 /// # Returns
 /// * `Option<&str>` - The bearer token if present and valid, None otherwise
-#[inline]
 fn extract_bearer_token(req: &ServiceRequest) -> Option<&str> {
     let (scheme, token) = req
         .headers()

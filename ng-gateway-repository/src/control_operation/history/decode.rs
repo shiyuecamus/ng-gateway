@@ -10,16 +10,15 @@ use crate::{
     native_text::{self, TextError},
 };
 use chrono::{DateTime, Utc};
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::control::{ControlOperation, ControlOperationEvent},
     json_copy,
 };
+use ng_gateway_models::control::{phase::ControlSendPhase, state::ControlOperationState};
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{Buffer, Shared},
 };
-use ng_gateway_sdk::{control::ControlSendPhase, control_operation::ControlOperationState};
 use sea_orm::{DbErr, QueryResult};
 use std::alloc::Layout;
 use uuid::Uuid;
@@ -185,8 +184,8 @@ impl<'a> Receiving<'a> {
 
     fn text_error(error: TextError) -> ControlError {
         match error {
-            TextError::Storage(StorageError::DBError(error)) => error.into(),
-            TextError::Storage(_) | TextError::Capacity => ControlError::ReceivingCapacity,
+            TextError::Database(error) => error.into(),
+            TextError::Capacity => ControlError::ReceivingCapacity,
         }
     }
 

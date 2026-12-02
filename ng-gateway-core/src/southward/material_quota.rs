@@ -1,11 +1,11 @@
 //! Original material permits and coherent observations across their retained lifetimes.
 
 use chrono::Utc;
-use ng_gateway_error::{material::MaterialError, NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         southward_materials::SouthwardMaterialQuotaSnapshot, QuotaAmount, QuotaUsage,
     },
+    error::{material::MaterialError, NGError, NGResult},
     settings::SouthwardMaterialQuotaLimits,
 };
 use parking_lot::Mutex;

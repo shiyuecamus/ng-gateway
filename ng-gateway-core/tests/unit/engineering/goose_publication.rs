@@ -10,10 +10,12 @@ use crate::{
 };
 use ng_driver_iec61850::{converter::Iec61850Converter, dispatch::IecConnector};
 use ng_gateway_common::metrics::NGMetricsHub;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::control::ControlCapacity,
     settings::{Collector, ControlSettings, EngineeringSettings, Southward},
 };
+use ng_gateway_models::sample::Freshness;
+use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_sdk::{
     capability::Definition,
     engineering::Originals,
@@ -29,10 +31,11 @@ use ng_gateway_sdk::{
         observer::SouthwardObserverLabels,
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
+        state::Phase,
     },
 };
-use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement};
-use std::{error::Error, sync::Arc};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use std::{error::Error, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// This adapter uses real native behavior; artifact identity is tested separately by the dynamic cohort.
@@ -54,9 +57,9 @@ impl DriverFactory for Factory {
     async fn create_driver(
         &self,
         context: SouthwardInitContext,
-    ) -> DriverResult<ng_gateway_runtime::allocation::Shared<dyn Driver>> {
+    ) -> DriverResult<ng_gateway_sdk::allocation::Shared<dyn Driver>> {
         let output_storage =
-            ng_gateway_runtime::allocation::PreparedShared::try_new(&context.allocation_budget)
+            ng_gateway_sdk::allocation::PreparedShared::try_new(&context.allocation_budget)
                 .map_err(|error| {
                     ng_gateway_sdk::error::DriverError::ExecutionError(format!(
                         "fixture driver output admission refused: {error}"
@@ -116,13 +119,14 @@ pub(super) struct Fixture {
 }
 
 pub(super) async fn coordinator(
-    db: sea_orm::DatabaseConnection,
+    repository: &SqliteRepository,
+    db: &DatabaseConnection,
     engineering: Arc<EngineeringService>,
 ) -> Result<Fixture, Box<dyn Error>> {
     db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
         "INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'native IEC fixture','iec61850',0,'0.0.0-boot',?,?,2,1,1,'/fixture/iec61850',?,'{}')",
         vec![ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT.into(),ng_gateway_sdk::sdk::SDK_VERSION.into(),"b".repeat(64).into()])).await?;
-    Fixture::attach(db, engineering).await
+    Fixture::attach(repository, engineering).await
 }
 
 impl Fixture {
@@ -141,8 +145,6 @@ impl Fixture {
         peer: &str,
         interface: &str,
     ) -> Result<(), Box<dyn Error>> {
-        use ng_gateway_sdk::{sample::Freshness, supervision::state::Phase};
-        use std::time::Duration;
         let opening = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let phase = self
@@ -242,24 +244,30 @@ impl Fixture {
 
     /// Recreate fresh runtime owners from the same durable source/driver catalog after confirmed stop.
     pub(super) async fn attach(
-        db: sea_orm::DatabaseConnection,
+        repository: &SqliteRepository,
         engineering: Arc<EngineeringService>,
     ) -> Result<Self, Box<dyn Error>> {
-        let driver = ng_gateway_models::entities::driver::Entity::find_by_id(1)
-            .one(&db)
-            .await?
-            .ok_or("native fixture driver")?;
-        let identity =
-            ng_gateway_models::domain::driver::DriverArtifactIdentity::try_from(&driver)?;
         let allocation_budget =
             ng_gateway_runtime::admission::ByteBudget::try_new(256 * 1024 * 1024)?;
+        let receiving =
+            ng_gateway_runtime::allocation::Shared::try_new(&allocation_budget, || {
+                ng_gateway_runtime::admission::DataLease::from(
+                    ng_gateway_runtime::admission::ByteLease::new(allocation_budget.clone()),
+                )
+            })?;
+        let installed = repository
+            .driver_artifacts()
+            .driver_installation(1, &receiving)
+            .await?
+            .ok_or("native fixture driver")?;
+        let identity = (*installed.identity).clone();
         let registry = Arc::new(dashmap::DashMap::new());
         registry.insert(
             1,
             crate::southward::loader::SouthwardRegistration::fixture(
                 ng_gateway_runtime::allocation::Shared::try_new(&allocation_budget, || Factory)
                     .map_err(|error| {
-                        ng_gateway_error::NGError::Error(format!(
+                        ng_gateway_domain::error::NGError::Error(format!(
                             "fixture factory admission refused: {error}"
                         ))
                     })?
@@ -276,6 +284,7 @@ impl Fixture {
             Arc::new(ng_gateway_sdk::revocation::Unavailable),
             Arc::clone(&engineering) as Arc<dyn Originals>,
             allocation_budget.clone(),
+            tokio::runtime::Handle::current(),
         )?);
         let collector = Arc::new(NGCollector::new(
             Collector::default(),
@@ -286,10 +295,14 @@ impl Fixture {
         ));
         let manager = Arc::clone(&runtime);
         let coordinator = ConfigurationCoordinator::new(ConfigurationCoordinatorParams {
-            db,
+            activation_store: repository.channel_activation_store(),
+            restoration: repository.channel_restoration(),
+            writer: repository.configuration_writer(),
+            publication_store: repository.publication_writer(),
             runtime,
             collector,
-            bus: Arc::new(SouthwardDataBus::new()),
+            capabilities: None,
+            bus: Arc::new(SouthwardDataBus::default()),
             gates: Arc::new(ChannelOperationGates::default()),
             settings,
             engineering: Some(engineering),

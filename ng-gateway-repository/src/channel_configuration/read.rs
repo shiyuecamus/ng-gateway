@@ -1,12 +1,12 @@
 //! Full channel activation reads preserve native field and validation precedence.
 
-use super::{ChannelConfigurationRepository, ConfigurationError};
-use crate::native_text::{self, TextError};
-use futures_util::StreamExt;
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{
-    domain::configuration::ConfigurationState, entities::channel_configuration::Model,
+use super::ConfigurationError;
+use crate::{
+    native_text::{self, TextError},
+    persistence::{channel_configuration::Model, configuration_state::ConfigurationState},
 };
+use futures_util::StreamExt;
+use ng_gateway_domain::error::{storage::StorageError, StorageResult};
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
@@ -38,8 +38,7 @@ impl From<DbErr> for ReadError {
 impl From<TextError> for ReadError {
     fn from(error: TextError) -> Self {
         match error {
-            TextError::Storage(StorageError::DBError(error)) => error.into(),
-            TextError::Storage(error) => Self::Storage(error),
+            TextError::Database(error) => error.into(),
             TextError::Capacity => Self::Capacity,
         }
     }
@@ -144,13 +143,48 @@ fn receive(
     Ok(BackingOwner::new(value, output))
 }
 
-impl ChannelConfigurationRepository {
-    /// Receive the complete original activation model on the caller's actual pool.
+/// Complete retained activation evidence from one validated SQLite row.
+pub struct ActivationEvidence(BackingOwner<Model, ByteLease>);
+
+impl ActivationEvidence {
+    /// Check the current status, desired revision and applied revision in dispatch order.
+    pub fn active_at(&self, revision: u64) -> StorageResult<bool> {
+        Ok(self.0.state == ConfigurationState::Active
+            && self
+                .0
+                .desired_revision_value()
+                .map_err(StorageError::database)?
+                == revision
+            && self
+                .0
+                .applied_revision_value()
+                .map_err(StorageError::database)?
+                == Some(revision))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model(&self) -> &Model {
+        &self.0
+    }
+}
+
+/// Read activation evidence from the SQLite pool of an installed repository.
+pub struct SqliteChannelActivationReader {
+    db: DatabaseConnection,
+}
+
+impl SqliteChannelActivationReader {
+    pub(crate) fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    /// Receive every persisted field before exposing dispatch evidence.
     pub async fn read(
-        db: &DatabaseConnection,
+        &self,
         channel_id: i32,
         receiving: &Shared<DataLease>,
-    ) -> Result<Option<BackingOwner<Model, ByteLease>>, ReadError> {
+    ) -> Result<Option<ActivationEvidence>, ReadError> {
+        let db = &self.db;
         if !matches!(
             &db.inner,
             DatabaseConnectionType::SqlxSqlitePoolConnection(_)
@@ -209,6 +243,8 @@ impl ChannelConfigurationRepository {
             ))
             .into());
         }
-        row.as_ref().map(|row| receive(row, receiving)).transpose()
+        row.as_ref()
+            .map(|row| receive(row, receiving).map(ActivationEvidence))
+            .transpose()
     }
 }

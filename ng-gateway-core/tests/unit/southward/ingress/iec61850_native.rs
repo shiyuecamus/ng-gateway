@@ -1,14 +1,12 @@
 //! Real Core admission through the process-resident IEC 61850 dynamic library.
 
-use ng_gateway_test_support::native_budget;
-
 use super::*;
 use crate::southward::loader::SouthwardLoader;
-use ng_gateway_models::domain::driver::DriverArtifactIdentity;
-use ng_gateway_sdk::{
-    plugin_identity::resident::{NativeImageLimits, NativeImageRegistry},
-    southward::probe::probe_driver_library,
+use ng_gateway_domain::{
+    domain::{driver::DriverArtifactIdentity, native_artifact::NativeImageLimits},
+    enums::common::SourceType,
 };
+use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
 use socket2::SockRef;
 use std::{
     io,
@@ -99,10 +97,10 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
             max_image_bytes: 128 * 1024 * 1024,
             max_concurrent_loads: 1,
         },
-        &native_budget::original(),
+        &fixture.manager.allocation_budget,
         tokio::runtime::Handle::current().metrics().num_workers(),
     )?;
-    let probe = probe_driver_library(Arc::clone(&images), &library).await?;
+    let probe = images.probe_driver(&library, SourceType::BuiltIn).await?;
     if probe.driver_type != "iec61850" {
         return Err("native library is not the IEC driver".into());
     }
@@ -120,8 +118,11 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
     let loader = SouthwardLoader::new(
         Arc::clone(&fixture.manager.southward_registry),
         Arc::clone(&images),
+        fixture.manager.host_runtime.clone(),
     );
-    loader.load_driver_library(&library, 1, &identity).await?;
+    loader
+        .load_driver_library(&library, 1, SourceType::BuiltIn, &identity)
+        .await?;
 
     let (mut channel, mut topology) = desired_topology(9, Status::Enabled);
     channel.name = "IEC report peer".into();
@@ -157,7 +158,7 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
     });
     topology[0].0.device_name = "IED".into();
     topology[0].0.driver_config = Some(serde_json::json!({"logicalDevice":"SampleIEDDevice1"}));
-    topology[0].1[0].data_type = ng_gateway_models::enums::common::DataType::Binary;
+    topology[0].1[0].data_type = DataType::Binary;
     topology[0].1[0].driver_config = serde_json::json!({
         "kind":"read",
         "configuration":{
@@ -183,7 +184,7 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
     let observed = async {
         let validated = fixture
             .manager
-            .validate_channel_configuration(&channel, &topology)?;
+            .validate_staged_topology(topology_input(&channel, &topology))?;
         fixture.manager.revoke_channel_ingress(1)?;
         fixture.manager.stop_revoked_channel(1).await?;
         let prepared = fixture
@@ -387,10 +388,10 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
             max_image_bytes: 128 * 1024 * 1024,
             max_concurrent_loads: 1,
         },
-        &native_budget::original(),
+        &fixture.manager.allocation_budget,
         tokio::runtime::Handle::current().metrics().num_workers(),
     )?;
-    let probe = probe_driver_library(Arc::clone(&images), &library).await?;
+    let probe = images.probe_driver(&library, SourceType::BuiltIn).await?;
     if probe.driver_type != "iec61850" {
         return Err("native library is not the IEC driver".into());
     }
@@ -408,17 +409,19 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
     let loader = SouthwardLoader::new(
         Arc::clone(&fixture.manager.southward_registry),
         Arc::clone(&images),
+        fixture.manager.host_runtime.clone(),
     );
-    loader.load_driver_library(&library, 1, &identity).await?;
+    loader
+        .load_driver_library(&library, 1, SourceType::BuiltIn, &identity)
+        .await?;
 
     let (mut channel, mut topology) = desired_topology(9, Status::Enabled);
     channel.name = "IEC buffered overflow peer".into();
-    let mut policy: ConnectionPolicy = serde_json::from_value(channel.connection_policy)?;
-    policy.backoff.max_attempts = Some(3);
-    policy.backoff.initial_interval_ms = 3000;
-    policy.backoff.max_interval_ms = 3000;
-    policy.backoff.randomization_factor = 0.0;
-    channel.connection_policy = serde_json::to_value(policy)?;
+    let backoff = &mut channel.connection_policy.backoff;
+    backoff.max_attempts = Some(3);
+    backoff.initial_interval_ms = 3000;
+    backoff.max_interval_ms = 3000;
+    backoff.randomization_factor = 0.0;
     let reference = |item: &str| serde_json::json!({"domain":"SampleIEDDevice1","item":item});
     let members = std::iter::once("LLN0$ST$Mod$q".to_string())
         .chain((0..9).map(|index| format!("LLN0$ST$SegBlob$b{index}")))
@@ -445,7 +448,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
     });
     topology[0].0.device_name = "IED".into();
     topology[0].0.driver_config = Some(serde_json::json!({"logicalDevice":"SampleIEDDevice1"}));
-    topology[0].1[0].data_type = ng_gateway_models::enums::common::DataType::Binary;
+    topology[0].1[0].data_type = DataType::Binary;
     topology[0].1[0].driver_config = serde_json::json!({
         "kind":"read",
         "configuration":{
@@ -458,7 +461,7 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
     let observed = async {
         let validated = fixture
             .manager
-            .validate_channel_configuration(&channel, &topology)?;
+            .validate_staged_topology(topology_input(&channel, &topology))?;
         fixture.manager.revoke_channel_ingress(1)?;
         fixture.manager.stop_revoked_channel(1).await?;
         let prepared = fixture

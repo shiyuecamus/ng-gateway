@@ -1,0 +1,3 @@
+[workspace]
+members = ["model", "helper", "runtime", "macro", "host"]
+resolver = "2"

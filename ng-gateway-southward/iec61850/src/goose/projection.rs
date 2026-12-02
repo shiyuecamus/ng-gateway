@@ -6,21 +6,27 @@ use crate::{
     mapping::{at, scalar, source_quality, source_time, ScalarCodec},
 };
 use chrono::{DateTime, Utc};
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
-use ng_gateway_sdk::sample::time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus};
+use ng_gateway_models::{
+    sample::{
+        time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
+        Freshness, PointSample, SampleOrigin, SampleUpdateKind,
+    },
+    value::data_type::DataType,
+};
 use ng_gateway_sdk::{
+    admission::{ByteBudget, ByteLease},
     error::{DriverError, DriverResult},
     northward::{
         model::{AttributeData, TelemetryData},
         NorthwardData,
     },
-    sample::{Freshness, PointSample, SampleOrigin, SampleUpdateKind},
     southward::{
         codec::ValueCodec,
-        types::{AccessMode, DataPointType, DataType, Status},
+        types::{AccessMode, DataPointType, Status},
         RuntimeDevice, RuntimePoint,
     },
 };
+
 use ng_proto_iec61850::mms::{
     data::Data,
     model::{Shape, Step},

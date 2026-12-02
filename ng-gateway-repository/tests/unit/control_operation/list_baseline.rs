@@ -1,12 +1,14 @@
 //! Test-only exact pre-149 page semantics; no control registration is used.
-use super::super::super::{invalid, positive, statement, uuid};
-use super::*;
+use super::{
+    super::super::{invalid, positive, statement, uuid},
+    *,
+};
 use sea_orm::ConnectionTrait;
 
 pub(super) async fn original(
     db: &DatabaseConnection,
     search: ControlOperationSearch<'_>,
-) -> Result<ControlOperationPage, ControlError> {
+) -> Result<(Vec<ControlHistoryRow>, Option<u64>), ControlError> {
     if !(1..=100).contains(&search.limit)
         || search.unresolved_only && search.state.is_some()
         || search.channel_id.is_some_and(|id| id <= 0)
@@ -15,11 +17,12 @@ pub(super) async fn original(
             .from
             .zip(search.until)
             .is_some_and(|(from, until)| from >= until)
-        || search.before.is_some_and(|sequence| sequence <= 0)
     {
         return Err(invalid("invalid control operation search bounds"));
     }
-    let mut sql = String::from("SELECT d.record_sequence,o.operation_id,o.principal,o.scope,o.channel_id,o.device_id,o.authority_id,o.state,o.created_at,o.updated_at FROM control_operation_discovery d JOIN control_operation o ON o.operation_id=d.operation_id WHERE 1=1");
+    let mut sql = String::from(
+        "SELECT d.record_sequence,o.operation_id,o.principal,o.scope,o.channel_id,o.device_id,o.authority_id,o.state,o.created_at,o.updated_at FROM control_operation_discovery d JOIN control_operation o ON o.operation_id=d.operation_id WHERE 1=1",
+    );
     let mut values = Vec::new();
     if let Some(principal) = search.principal {
         sql.push_str(" AND d.principal=?");
@@ -52,9 +55,9 @@ pub(super) async fn original(
         sql.push_str(" AND d.created_at_key<?");
         values.push(creation_key(until).into());
     }
-    if let Some(sequence) = search.before {
+    if let Some(position) = search.continuation {
         sql.push_str(" AND d.record_sequence<?");
-        values.push(sequence.into());
+        values.push(position.before().into());
     }
     sql.push_str(" ORDER BY d.record_sequence DESC LIMIT ?");
     values.push((i64::from(search.limit) + 1).into());
@@ -65,9 +68,7 @@ pub(super) async fn original(
         let row = rows
             .last()
             .ok_or_else(|| invalid("control page unexpectedly lacks a cursor row"))?;
-        Some(ControlOperationCursor {
-            sequence: positive(row.try_get("", "record_sequence")?)?.to_string(),
-        })
+        Some(positive(row.try_get("", "record_sequence")?)?)
     } else {
         None
     };
@@ -75,12 +76,12 @@ pub(super) async fn original(
         .into_iter()
         .map(original_summary)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(ControlOperationPage { items, next_cursor })
+    Ok((items, next_cursor))
 }
 
-fn original_summary(row: QueryResult) -> Result<ControlOperationSummary, ControlError> {
-    Ok(ControlOperationSummary {
-        record_sequence: positive(row.try_get("", "record_sequence")?)?.to_string(),
+fn original_summary(row: QueryResult) -> Result<ControlHistoryRow, ControlError> {
+    Ok(ControlHistoryRow {
+        record_sequence: positive(row.try_get("", "record_sequence")?)?,
         operation_id: uuid(&row.try_get::<String>("", "operation_id")?)?,
         principal: row.try_get("", "principal")?,
         scope: row.try_get("", "scope")?,

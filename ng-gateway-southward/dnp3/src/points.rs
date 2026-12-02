@@ -1,13 +1,10 @@
 //! Immutable original address routing. Every configured alias retains its own SDK projection.
 
 use crate::types::{Dnp3Device, Dnp3Point, Dnp3PointGroup};
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    southward::{
-        model::SouthwardInitContext,
-        types::{DataPointType, DataType},
-        RuntimePoint,
-    },
+    southward::{model::SouthwardInitContext, types::DataPointType, RuntimePoint},
     transform::Transform,
 };
 use std::{

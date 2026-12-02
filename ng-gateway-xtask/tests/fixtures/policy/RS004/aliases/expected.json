@@ -1,0 +1,11 @@
+{
+  "bindings": {
+    "BlockingHandle": "blocking::Handle",
+    "Handle": "asynchronous::Handle",
+    "I": "fixed::Item"
+  },
+  "method": "extension::Normalize",
+  "needs_underscore": "E0599",
+  "has_namespace_collision": "E0252",
+  "unused_underscore": "unused_imports"
+}

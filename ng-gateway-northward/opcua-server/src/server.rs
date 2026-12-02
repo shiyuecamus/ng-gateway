@@ -21,20 +21,19 @@ use crate::{
     sample_metadata::{apply_sample, metadata_node, metadata_node_id, node_properties},
     write_dispatch::{WriteDispatcher, WriteTiming},
 };
+use ng_gateway_models::{sample::PointSample, value::data_type::DataType};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
     northward::model::PointMeta,
-    sample::PointSample,
-    southward::types::{AccessMode, DataType},
+    southward::types::AccessMode,
 };
 use opcua_core::sync::RwLock;
 use opcua_crypto::SecurityPolicy;
-use opcua_nodes::address_space::AddressSpace;
-use opcua_nodes::NodeType;
 use opcua_nodes::{
-    import::ImportedItem, AccessLevel, NodeInsertTarget, ObjectBuilder, VariableBuilder,
+    address_space::AddressSpace, import::ImportedItem, AccessLevel, NodeInsertTarget, NodeType,
+    ObjectBuilder, VariableBuilder,
 };
 use opcua_server::{
     diagnostics::namespace::NamespaceMetadata,

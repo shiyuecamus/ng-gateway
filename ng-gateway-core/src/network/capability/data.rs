@@ -1,10 +1,10 @@
 //! Borrowed iw text projection; owned output is admitted before collection or text growth.
 
 use super::{extract_channel_number, extract_frequency, iw_tokens, ApUsableChannel};
-use crate::network::platform::{input_failure, settings_data};
-use ng_gateway_error::NGResult;
-use ng_gateway_models::{
+use crate::network::platform::settings_data;
+use ng_gateway_domain::{
     domain::network::{WifiBand, WirelessInterfaceCapability},
+    error::{NGError, NGResult},
     web::input::RequestInput,
 };
 use ng_gateway_runtime::{admission::ByteLease, allocation::Buffer};
@@ -48,14 +48,16 @@ impl PhyInfo<'_> {
             receiving.origin().allocation_budget(),
             self.mode_names().count(),
         )
-        .map_err(input_failure)?;
+        .map_err(NGError::network_admission)?;
         for name in self.mode_names() {
             let name = text(receiving, name)?;
-            modes.try_push_with(|| name).map_err(input_failure)?;
+            modes
+                .try_push_with(|| name)
+                .map_err(NGError::network_admission)?;
         }
         modes
             .transfer(receiving.storage_credit())
-            .map_err(input_failure)
+            .map_err(NGError::network_admission)
     }
 
     /// Preserve the existing ordered 2.4/5/6GHz frequency projection with fixed bounded flags.
@@ -76,18 +78,20 @@ impl PhyInfo<'_> {
             receiving.origin().allocation_budget(),
             present.iter().filter(|value| **value).count(),
         )
-        .map_err(input_failure)?;
+        .map_err(NGError::network_admission)?;
         for (index, band) in [WifiBand::Band2_4Ghz, WifiBand::Band5Ghz, WifiBand::Band6Ghz]
             .into_iter()
             .enumerate()
         {
             if present[index] {
-                bands.try_push_with(|| band).map_err(input_failure)?;
+                bands
+                    .try_push_with(|| band)
+                    .map_err(NGError::network_admission)?;
             }
         }
         bands
             .transfer(receiving.storage_credit())
-            .map_err(input_failure)
+            .map_err(NGError::network_admission)
     }
 
     /// Copy all public capability fields only after receiving data has been admitted.
@@ -97,7 +101,7 @@ impl PhyInfo<'_> {
         interface: &str,
         phy: &str,
     ) -> NGResult<WirelessInterfaceCapability> {
-        receiving.check().map_err(input_failure)?;
+        receiving.check().map_err(NGError::network_admission)?;
         Ok(WirelessInterfaceCapability {
             name: text(receiving, interface)?,
             phy: text(receiving, phy)?,
@@ -153,13 +157,15 @@ impl PhyInfo<'_> {
         let rows = || self.text.lines().filter_map(channel);
         let mut result =
             Buffer::try_with_capacity(receiving.origin().allocation_budget(), rows().count())
-                .map_err(input_failure)?;
+                .map_err(NGError::network_admission)?;
         for value in rows() {
-            result.try_push_with(|| value).map_err(input_failure)?;
+            result
+                .try_push_with(|| value)
+                .map_err(NGError::network_admission)?;
         }
         result
             .transfer(receiving.storage_credit())
-            .map_err(input_failure)
+            .map_err(NGError::network_admission)
     }
 }
 
@@ -258,5 +264,5 @@ pub(super) fn text(receiving: &RequestInput<()>, value: &str) -> NGResult<String
             Ok((value, credit))
         })
         .map(|value| value.into_parts().value)
-        .map_err(input_failure)
+        .map_err(NGError::network_admission)
 }

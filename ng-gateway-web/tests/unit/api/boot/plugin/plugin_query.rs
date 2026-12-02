@@ -1,11 +1,14 @@
-//! Child of api::boot::plugin::receiving_tests. The native oracle deliberately
-//! does not call Validate: Plugin previously used web::Query directly.
-//! Snapshot paging errors belong to the sibling SQLite tests, not this extractor.
+//! Child of api::boot::plugin::receiving_tests. Compare the strict request with
+//! native Actix parsing and verify the request's actual retained ownership.
 
 use super::fixture::{web_owner, OwnedSystem, TestResult};
 use crate::{
     extractors::ValidatedQuery,
     ingress::{owner::Owner, RequestArrival},
+    response::{
+        error::{output_failure, WebError},
+        handler::RetainResponse,
+    },
 };
 use actix_web::{
     body::{BoxBody, MessageBody},
@@ -15,8 +18,8 @@ use actix_web::{
     test, web, App, Error, FromRequest, HttpMessage, HttpRequest, HttpResponse, Responder,
 };
 use bytes::Bytes;
-use ng_gateway_error::web::{output_failure, WebError};
-use ng_gateway_models::{domain::plugin::PluginPageParams, web::input::RequestInput};
+use ng_gateway_contracts::management::plugin::PluginPageRequest;
+use ng_gateway_domain::web::input::RequestInput;
 use ng_gateway_runtime::{
     admission::{
         output::{Buffer as OutputBuffer, Output},
@@ -66,25 +69,18 @@ fn outcome<B: MessageBody>(response: HttpResponse<B>) -> TestResult<(StatusCode,
     Ok((status, content_type, bytes(response.into_body())?))
 }
 
-/// This route is the previous Plugin query authority, including native errors.
-/// Missing/empty pagination stays a successful DTO here; no repository is called.
-async fn native_route(query: web::Query<PluginPageParams>) -> DebugReply<PluginPageParams> {
+/// Parse the strict root through native Actix without the receiving adapter.
+async fn native_route(query: web::Query<PluginPageRequest>) -> DebugReply<PluginPageRequest> {
     DebugReply(query.into_inner())
 }
 async fn admitted_route(
-    query: ValidatedQuery<PluginPageParams>,
-) -> RequestInput<Result<DebugReply<PluginPageParams>, WebError>> {
+    query: ValidatedQuery<PluginPageRequest>,
+) -> RequestInput<Result<DebugReply<PluginPageRequest>, WebError>> {
     query.into_inner().map(|value| Ok(DebugReply(value)))
 }
 
-struct QueryCase {
-    raw: &'static str,
-    native_status: StatusCode,
-    added_required_validation: bool,
-}
-
 #[actix_web::rt::test(system = "OwnedSystem")]
-async fn plugin_query_keeps_native_parsing_and_names_only_required_page_validation() -> TestResult {
+async fn plugin_query_keeps_native_strict_parsing_and_diagnostics() -> TestResult {
     let owner = web_owner()?;
     let original = owner.allocation_budget().clone();
     let baseline = original.used_bytes();
@@ -101,62 +97,38 @@ async fn plugin_query_keeps_native_parsing_and_names_only_required_page_validati
             .app_data(owner.clone())
             .wrap(from_fn(crate::ingress::bind_output))
             .wrap(from_fn(crate::ingress::capture_arrival))
-            .route("/", web::get().to(admitted_route)),
+            .route(
+                "/",
+                web::get().to(crate::response::handler::RetainedHandler(admitted_route)),
+            ),
     )
     .await;
-    let cases = [
-        QueryCase { raw: "page=1&pageSize=20&name=Things%2BBoard%FF&pluginType=thingsboard&version=1.2.3&sdkVersion=boot&source=0&osType=2&osArch=1", native_status: StatusCode::OK, added_required_validation: false },
-        QueryCase { raw: "page=%31&pageSize=%32&source=%30&osArch=%31&unknown=+%FF", native_status: StatusCode::OK, added_required_validation: false },
-        QueryCase { raw: "page=1&pageSize=1&source=7", native_status: StatusCode::BAD_REQUEST, added_required_validation: false },
-        QueryCase { raw: "page=1&pageSize=1&osType=4", native_status: StatusCode::BAD_REQUEST, added_required_validation: false },
-        QueryCase { raw: "page=1&pageSize=1&name=first&name=second", native_status: StatusCode::BAD_REQUEST, added_required_validation: false },
-        QueryCase { raw: "page=1&page=2&pageSize=1", native_status: StatusCode::BAD_REQUEST, added_required_validation: false },
-        QueryCase { raw: "page=x&pageSize=1", native_status: StatusCode::BAD_REQUEST, added_required_validation: false },
-        QueryCase { raw: "page=1&pageSize=1&startTime=not-a-time", native_status: StatusCode::BAD_REQUEST, added_required_validation: false },
-        QueryCase { raw: "", native_status: StatusCode::OK, added_required_validation: true },
-        QueryCase { raw: "pageSize=1", native_status: StatusCode::OK, added_required_validation: true },
-        QueryCase { raw: "page=1", native_status: StatusCode::OK, added_required_validation: true },
-        QueryCase { raw: "page=&pageSize=1", native_status: StatusCode::OK, added_required_validation: true },
-        QueryCase { raw: "page=1&pageSize=", native_status: StatusCode::OK, added_required_validation: true },
-        QueryCase { raw: "page=&pageSize=", native_status: StatusCode::OK, added_required_validation: true },
-        // These values pass Query extraction; Snapshot separately returns its named JSON 400.
-        QueryCase { raw: "page=0&pageSize=1", native_status: StatusCode::OK, added_required_validation: false },
-        QueryCase { raw: "page=1&pageSize=0", native_status: StatusCode::OK, added_required_validation: false },
-        QueryCase { raw: "page=4294967295&pageSize=4294967295", native_status: StatusCode::OK, added_required_validation: false },
-        QueryCase { raw: "page=1&pageSize=4294967295", native_status: StatusCode::OK, added_required_validation: false },
-    ];
-    for case in cases {
-        let uri = format!("/?{}", case.raw);
+    for (raw, status) in [
+        ("page=1&page_size=20&name=Things%2BBoard%FF&plugin_type=thingsboard&version=1.2.3&sdk_version=boot&source=0&os_type=2&os_arch=1", StatusCode::OK),
+        ("page=%31&page_size=%32&source=%30&os_arch=%31", StatusCode::OK),
+        ("page=1&page_size=1&source=7", StatusCode::BAD_REQUEST),
+        ("page=1&page_size=1&os_type=4", StatusCode::BAD_REQUEST),
+        ("page=1&page_size=1&name=first&name=second", StatusCode::BAD_REQUEST),
+        ("page=1&page=2&page_size=1", StatusCode::BAD_REQUEST),
+        ("pluginType=thingsboard", StatusCode::BAD_REQUEST),
+        ("unknown=+%FF", StatusCode::BAD_REQUEST),
+        ("start_time=2099-01-01T00%3A00%3A00Z", StatusCode::BAD_REQUEST),
+        ("", StatusCode::OK),
+        ("page_size=1", StatusCode::OK),
+        ("page=x&page_size=1", StatusCode::OK),
+        ("page=&page_size=", StatusCode::OK),
+        ("page=0&page_size=1", StatusCode::OK),
+        ("page=1&page_size=0", StatusCode::OK),
+        ("page=4294967295&page_size=4294967295", StatusCode::OK),
+    ] {
+        let uri = format!("/?{raw}");
         let expected = test::call_service(&native, test::TestRequest::get().uri(&uri).to_request())
-            .await
-            .into_parts()
-            .1;
+            .await.into_parts().1;
         let expected = outcome(expected)?;
-        assert_eq!(
-            expected.0, case.native_status,
-            "native fixture {}",
-            case.raw
-        );
-        let observed =
-            test::call_service(&admitted, test::TestRequest::get().uri(&uri).to_request())
-                .await
-                .into_parts()
-                .1;
-        let observed = outcome(observed)?;
-        if case.added_required_validation {
-            assert_eq!(observed.0, StatusCode::BAD_REQUEST);
-            assert_eq!(observed.1, "text/plain; charset=utf-8");
-            assert_eq!(
-                &observed.2[..],
-                b"Request validation failed: page:invalid_nested_object"
-            );
-        } else {
-            assert_eq!(
-                observed, expected,
-                "native Plugin query outcome changed: {}",
-                case.raw
-            );
-        }
+        assert_eq!(expected.0, status, "native fixture {raw}");
+        let observed = test::call_service(&admitted, test::TestRequest::get().uri(&uri).to_request())
+            .await.into_parts().1;
+        assert_eq!(outcome(observed)?, expected, "native Plugin query outcome changed: {raw}");
     }
     drop(native);
     drop(admitted);
@@ -190,8 +162,8 @@ async fn received_request(owner: &Shared<Owner>, raw: &str) -> TestResult<HttpRe
     assert!(request.extensions().get::<RequestArrival>().is_some());
     Ok(request)
 }
-async fn extract(request: &HttpRequest) -> Result<RequestInput<PluginPageParams>, Error> {
-    ValidatedQuery::<PluginPageParams>::from_request(request, &mut Payload::None)
+async fn extract(request: &HttpRequest) -> Result<RequestInput<PluginPageRequest>, Error> {
+    ValidatedQuery::<PluginPageRequest>::from_request(request, &mut Payload::None)
         .await
         .map(ValidatedQuery::into_inner)
 }
@@ -204,12 +176,12 @@ fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
-async fn plugin_query_four_strings_refuse_recover_and_retain_final_body_alias() -> TestResult {
+async fn plugin_query_owned_strings_refuse_recover_and_retain_final_body_alias() -> TestResult {
     let owner = web_owner()?;
     let original = owner.allocation_budget().clone();
     let baseline = original.used_bytes();
-    let raw = format!("page=%31&pageSize=2&name={}&pluginType=things%2Bboard&version=v%FF&sdkVersion=sdk%2Fboot&unknown={}",
-                      "A%2B%E9%9B%AA".repeat(256), "+%FF".repeat(1024));
+    let raw = format!("page=%31&page_size=2&name={}&plugin_type=things%2Bboard&version=v%FF&sdk_version=sdk%2Fboot",
+                      "A%2B%E9%9B%AA".repeat(256));
     let request = received_request(&owner, &raw).await?;
     let request_only = original.used_bytes();
     let pressure = occupy(&original)?;
@@ -234,6 +206,8 @@ async fn plugin_query_four_strings_refuse_recover_and_retain_final_body_alias() 
         input.plugin_type.as_ref(),
         input.version.as_ref(),
         input.sdk_version.as_ref(),
+        input.page.as_ref(),
+        input.page_size.as_ref(),
     ]
     .into_iter()
     .try_fold(0usize, |total, value| {
@@ -254,6 +228,7 @@ async fn plugin_query_four_strings_refuse_recover_and_retain_final_body_alias() 
     }
     let response = input
         .map(|value| Ok::<_, WebError>(DebugReply(value)))
+        .retain_response()
         .respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;

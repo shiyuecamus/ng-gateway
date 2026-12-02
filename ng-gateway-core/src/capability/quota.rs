@@ -1,6 +1,6 @@
 //! Numerical telemetry at the original capability admission and retained response.
 
-use ng_gateway_models::domain::resource_quota::{QuotaAmount, QuotaUsage};
+use ng_gateway_domain::domain::resource_quota::{QuotaAmount, QuotaUsage};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use uuid::Uuid;
 
@@ -59,20 +59,19 @@ impl Telemetry {
 
     pub(super) fn slots(&self, used: usize, limit: usize) -> QuotaUsage {
         self.observe_slots(used);
-        read_usage(&self.slots_peak, used, limit)
+        QuotaUsage::new(
+            limit.into(),
+            used.into(),
+            used.max(self.slots_peak.load(Ordering::Relaxed)).into(),
+        )
     }
 
     pub(super) fn backing(&self, used: usize, limit: usize) -> QuotaUsage {
         self.observe_backing(used);
-        read_usage(&self.backing_peak, used, limit)
-    }
-}
-
-fn read_usage(peak: &AtomicUsize, used: usize, limit: usize) -> QuotaUsage {
-    QuotaUsage {
-        used: used.into(),
-        limit: limit.into(),
-        peak: used.max(peak.load(Ordering::Relaxed)).into(),
-        available: limit.saturating_sub(used).into(),
+        QuotaUsage::new(
+            limit.into(),
+            used.into(),
+            used.max(self.backing_peak.load(Ordering::Relaxed)).into(),
+        )
     }
 }

@@ -1,25 +1,23 @@
 //! Explicit manual-device collection; every requested observation and shutdown must succeed.
-use ng_gateway_sdk::collection::plan::CollectionPlan;
+#[path = "support/common.rs"]
 mod common;
 use common::{
     build_init_context, build_test_topology, init_tracing, manual_channel_config, wait_connected,
 };
 use ng_driver_ethernet_ip::connector::EthernetIpConnector;
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
-    collection::{CollectionContext, CollectionIdentity},
+    admission::ByteBudget,
+    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     ingress::IngressGeneration,
     northward::NorthwardData,
-    southward::{
-        supervised::SupervisedDriver,
-        types::{AccessMode, DataType},
-        Driver,
-    },
+    southward::{supervised::SupervisedDriver, types::AccessMode, Driver},
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
     },
 };
+
 use std::{
     collections::HashSet,
     sync::Arc,

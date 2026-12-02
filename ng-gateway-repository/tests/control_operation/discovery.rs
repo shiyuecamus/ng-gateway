@@ -1,5 +1,40 @@
 use super::*;
-use ng_gateway_repository::control_operation::ControlOperationSearch;
+use ng_gateway_domain::{
+    error::NGError,
+    ports::control_history::{ControlHistoryPosition, ControlOperationSearch},
+    web::input::{RequestInput, RequestOrigin},
+};
+use ng_gateway_runtime::admission::output::Output;
+use std::{io, time::Instant};
+
+/// Admit a history read into the fixture's original independent receiving domain.
+#[derive(Debug)]
+struct HistoryReadOrigin {
+    original: ByteBudget,
+    arrived: Instant,
+}
+
+impl RequestOrigin for HistoryReadOrigin {
+    fn allocation_budget(&self) -> &ByteBudget {
+        &self.original
+    }
+
+    fn received_at(&self) -> Instant {
+        self.arrived
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    fn check(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn output_owner(&self) -> io::Result<Output> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
 
 fn search<'a>(principal: Option<&'a str>, limit: u32) -> ControlOperationSearch<'a> {
     ControlOperationSearch {
@@ -11,7 +46,7 @@ fn search<'a>(principal: Option<&'a str>, limit: u32) -> ControlOperationSearch<
         authority_id: None,
         from: None,
         until: None,
-        before: None,
+        continuation: None,
         limit,
     }
 }
@@ -22,148 +57,213 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
     let fixture = database().await?;
     let receiving = fixture.receiving.clone();
     let db = fixture.connection();
+    let store = fixture.installed.control_operations();
     let first = operation(
-        Repository::register(
-            &db,
-            &request("history-one", "object:one"),
-            &limits(),
-            &receiving,
-        )
-        .await?,
+        store
+            .register(&request("history-one", "object:one"), &limits(), &receiving)
+            .await?,
     );
     let second = operation(
-        Repository::register(
-            &db,
-            &request("history-two", "object:two"),
-            &limits(),
-            &receiving,
-        )
-        .await?,
+        store
+            .register(&request("history-two", "object:two"), &limits(), &receiving)
+            .await?,
     );
     let mut other_request = request("other-owner", "object:other");
     other_request.principal = "app:43".into();
-    let other = operation(Repository::register(&db, &other_request, &limits(), &receiving).await?);
-    Repository::record_transition(
-        &db,
-        first.operation_id,
-        State::Registered,
-        None,
-        evidence(State::Expired),
-        &receiving,
-    )
-    .await?;
-    Repository::record_transition(
-        &db,
-        second.operation_id,
-        State::Registered,
-        None,
-        evidence(State::Indeterminate),
-        &receiving,
-    )
-    .await?;
+    let other = operation(
+        store
+            .register(&other_request, &limits(), &receiving)
+            .await?,
+    );
+    store
+        .record_transition(
+            first.operation_id,
+            State::Registered,
+            None,
+            evidence(State::Expired),
+            &receiving,
+        )
+        .await?;
+    store
+        .record_transition(
+            second.operation_id,
+            State::Registered,
+            None,
+            evidence(State::Indeterminate),
+            &receiving,
+        )
+        .await?;
 
-    let owner = Repository::list(&db, search(Some("app:42"), 1), &receiving).await?;
+    let original = receiving.budget();
+    let origin = Shared::try_new(original, || HistoryReadOrigin {
+        original: original.clone(),
+        arrived: Instant::now(),
+    })?
+    .map(|origin| origin as &dyn RequestOrigin);
+    let input = RequestInput::new(origin, || Ok(((), ByteLease::new(original.clone()))))?;
+    let retention = input.into_parts().retention;
+    let path = fixture.directory().path().join("control.db");
+    db.close().await?;
+    let (installed, db) = InstalledSqlite::open_at_with_pool(&path).await?;
+    let history = installed.control_history_reader();
+    let owner = history.list(search(Some("app:42"), 1), &retention).await?;
     assert_eq!(owner.items.len(), 1);
-    let cursor = owner.next_cursor.ok_or("first page lacks a cursor")?;
-    assert_eq!(cursor.sequence, owner.items[0].record_sequence);
+    let cursor = owner.continuation.ok_or("first page lacks a cursor")?;
+    assert_eq!(
+        u64::try_from(cursor.before())?,
+        owner.items[0].record_sequence
+    );
+    assert!(
+        cursor.upper() > cursor.before(),
+        "The ceiling must include the later operation from the other actor"
+    );
     assert_eq!(owner.items[0].operation_id, second.operation_id);
     execute(&db, "VACUUM").await?;
-    let next = Repository::list(
-        &db,
-        ControlOperationSearch {
-            before: Some(cursor.sequence.parse()?),
-            ..search(Some("app:42"), 1)
-        },
-        &receiving,
-    )
-    .await?;
+    drop(history);
+    installed.close().await?;
+    let (installed, db) = InstalledSqlite::open_at_with_pool(&path).await?;
+    let store = installed.control_operations();
+    let history = installed.control_history_reader();
+    let next = history
+        .list(
+            ControlOperationSearch {
+                continuation: Some(cursor),
+                ..search(Some("app:42"), 1)
+            },
+            &retention,
+        )
+        .await?;
     assert_eq!(next.items.len(), 1);
     assert_eq!(next.items[0].operation_id, first.operation_id);
-    assert!(
-        owner.items[0].record_sequence.parse::<i64>()?
-            > next.items[0].record_sequence.parse::<i64>()?
-    );
-    assert!(next.next_cursor.is_none());
+    assert!(owner.items[0].record_sequence > next.items[0].record_sequence);
+    assert!(next.continuation.is_none());
 
-    let unresolved = Repository::list(
-        &db,
-        ControlOperationSearch {
-            unresolved_only: true,
-            ..search(Some("app:42"), 25)
-        },
-        &receiving,
-    )
-    .await?;
+    let unresolved = history
+        .list(
+            ControlOperationSearch {
+                unresolved_only: true,
+                ..search(Some("app:42"), 25)
+            },
+            &retention,
+        )
+        .await?;
     assert_eq!(unresolved.items.len(), 1);
     assert_eq!(unresolved.items[0].operation_id, second.operation_id);
     assert_eq!(unresolved.items[0].state, State::Indeterminate);
-    let all_unresolved = Repository::list(
-        &db,
-        ControlOperationSearch {
-            unresolved_only: true,
-            ..search(None, 25)
-        },
-        &receiving,
-    )
-    .await?;
+    let all_unresolved = history
+        .list(
+            ControlOperationSearch {
+                unresolved_only: true,
+                ..search(None, 25)
+            },
+            &retention,
+        )
+        .await?;
     assert_eq!(all_unresolved.items.len(), 2);
     assert!(all_unresolved
         .items
         .iter()
         .any(|item| item.operation_id == other.operation_id));
-    let expired = Repository::list(
-        &db,
-        ControlOperationSearch {
-            state: Some(State::Expired),
-            ..search(None, 25)
-        },
-        &receiving,
-    )
-    .await?;
+    let expired = history
+        .list(
+            ControlOperationSearch {
+                state: Some(State::Expired),
+                ..search(None, 25)
+            },
+            &retention,
+        )
+        .await?;
     assert_eq!(expired.items.len(), 1);
     assert_eq!(expired.items[0].operation_id, first.operation_id);
 
-    let by_target = Repository::list(
-        &db,
-        ControlOperationSearch {
-            channel_id: Some(1),
-            device_id: Some(7),
-            authority_id: Some(authority_id()),
-            from: Some(first.created_at),
-            until: Some(other.created_at + Duration::seconds(1)),
-            ..search(None, 25)
-        },
-        &receiving,
-    )
-    .await?;
+    let by_target = history
+        .list(
+            ControlOperationSearch {
+                channel_id: Some(1),
+                device_id: Some(7),
+                authority_id: Some(authority_id()),
+                from: Some(first.created_at),
+                until: Some(other.created_at + Duration::seconds(1)),
+                ..search(None, 25)
+            },
+            &retention,
+        )
+        .await?;
     assert_eq!(by_target.items.len(), 3);
     assert!(matches!(
-        Repository::list(
-            &db,
+        history.list(
             ControlOperationSearch {
                 limit: 101,
                 ..search(None, 25)
             },
-            &receiving
+            &retention
         )
         .await,
-        Err(ControlError::InvalidInput(_))
+        Err(NGError::ConfigurationError(message))
+            if message == "invalid control input: invalid control operation search bounds"
     ));
     assert!(matches!(
-        Repository::list(
-            &db,
+        history.list(
             ControlOperationSearch {
                 unresolved_only: true,
                 state: Some(State::Expired),
                 ..search(None, 25)
             },
-            &receiving
+            &retention
         )
         .await,
-        Err(ControlError::InvalidInput(_))
+        Err(NGError::ConfigurationError(message))
+            if message == "invalid control input: invalid control operation search bounds"
     ));
 
-    ng_gateway_storage::boot::initialize(&db).await?;
+    let appended = operation(
+        store
+            .register(
+                &request("history-later", "object:after-first-page"),
+                &limits(),
+                &receiving,
+            )
+            .await?,
+    );
+    let latest = history.list(search(Some("app:42"), 1), &retention).await?;
+    assert_eq!(latest.items[0].operation_id, appended.operation_id);
+    assert!(latest.items[0].record_sequence > u64::try_from(cursor.upper())?);
+    let continuing = history
+        .list(
+            ControlOperationSearch {
+                continuation: Some(cursor),
+                ..search(Some("app:42"), 1)
+            },
+            &retention,
+        )
+        .await?;
+    assert_eq!(continuing.items.len(), 1);
+    assert_eq!(continuing.items[0].operation_id, first.operation_id);
+    assert!(continuing.continuation.is_none());
+
+    let pending = ControlOperationSearch {
+        unresolved_only: true,
+        ..search(Some("app:42"), 1)
+    };
+    let pending_first = history.list(pending, &retention).await?;
+    assert_eq!(pending_first.items[0].operation_id, appended.operation_id);
+    let pending_position = pending_first
+        .continuation
+        .ok_or("unresolved results require a continuation")?;
+    let pending_next = history
+        .list(
+            ControlOperationSearch {
+                continuation: Some(pending_position),
+                ..pending
+            },
+            &retention,
+        )
+        .await?;
+    assert_eq!(pending_next.items.len(), 1);
+    assert_eq!(pending_next.items[0].operation_id, second.operation_id);
+    assert!(pending_next.continuation.is_none());
+
+    InstalledSqlite::initialize_at(&fixture.directory().path().join("control.db")).await?;
     let key = db
         .query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -187,32 +287,26 @@ async fn retained_operations_have_bounded_owner_scoped_history_and_unresolved_di
         "EXPLAIN QUERY PLAN SELECT operation_id FROM control_operation_discovery WHERE principal=? AND state NOT IN ('serviceAccepted','partialServiceAccepted','partialProtocolCompleted','protocolSucceeded','protocolRejected','failedBeforeDispatch','cancelled','expired','resolvedByOperator') ORDER BY record_sequence DESC LIMIT 25",
         ["app:42".into()],
     )).await?;
-    assert!(plan.iter().any(|row| row
-        .try_get::<String>("", "detail")
-        .is_ok_and(|detail| detail.contains("control_discovery_owner_unresolved"))));
+    assert!(plan.iter().any(|row| {
+        row.try_get::<String>("", "detail")
+            .is_ok_and(|detail| detail.contains("control_discovery_owner_unresolved"))
+    }));
     assert!(execute(
         &db,
         "DELETE FROM control_operation_discovery WHERE record_sequence=1"
     )
     .await
     .is_err());
+    drop(history);
+    installed.close().await?;
     Ok(())
 }
 
-#[tokio::test]
-async fn sequence_cursor_rejects_zero() -> Result<(), Box<dyn Error>> {
-    let fixture = database().await?;
-    let receiving = fixture.receiving.clone();
-    let db = fixture.connection();
-    let error = Repository::list(
-        &db,
-        ControlOperationSearch {
-            before: Some(0),
-            ..search(None, 25)
-        },
-        &receiving,
-    )
-    .await;
-    assert!(matches!(error, Err(ControlError::InvalidInput(_))));
-    Ok(())
+#[test]
+fn sequence_cursor_rejects_zero_negative_and_above_snapshot() {
+    for (upper, before) in [(1, 0), (1, -1), (1, 2), (0, 0)] {
+        assert!(ControlHistoryPosition::new(upper, before).is_none());
+    }
+    let edge = ControlHistoryPosition::new(i64::MAX, i64::MAX);
+    assert_eq!(edge.map(ControlHistoryPosition::upper), Some(i64::MAX));
 }

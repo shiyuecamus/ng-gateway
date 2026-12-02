@@ -1,14 +1,14 @@
 //! Namespace names bind exact pinned originals without inventing revisions or component releases.
 
-use ng_proto_iec61850::nsd::{
-    namespace::{Binding, Name},
-    set::{Limits as SetLimits, NamespaceSet},
-    Document, Error, Limits, Role,
-};
 use ng_proto_iec61850::{
     engineering::{
         namespace::{Limits as DeclarationLimits, Selection},
         PathComponent,
+    },
+    nsd::{
+        namespace::{Binding, Name},
+        set::{Limits as SetLimits, NamespaceSet},
+        Document, Error, Limits, Role,
     },
     scl::{Document as SclDocument, Limits as SclLimits},
 };

@@ -335,7 +335,7 @@ mod tests {
 
     /// Full coverage for typed prefixes and their short aliases across DB/I/M/Q areas as required.
     #[test]
-    fn test_parse_s7_address_all() {
+    fn parse_s7_addresses() {
         // Helper to assert one address quickly
         let assert_addr = |s: &str, ts: ScalarType, area: Area, db: u16, byte: u32, bit: u8| {
             let a = addr(s);

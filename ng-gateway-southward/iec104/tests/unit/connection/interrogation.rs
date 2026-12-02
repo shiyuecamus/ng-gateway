@@ -2,10 +2,9 @@ use super::{create, state::ConnectionConfig, Connection, ConnectionLifecycle, Er
 use crate::framing::Codec;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use ng_proto_iec104::{asdu::Asdu, frame::Apdu};
 use ng_proto_iec104::{
-    asdu::{Cause, TypeId},
-    frame::{Function, Kind},
+    asdu::{Asdu, Cause, TypeId},
+    frame::{Apdu, Function, Kind},
     interrogation::Conclusion,
 };
 use std::{
@@ -31,36 +30,38 @@ struct Link {
 #[tokio::test]
 async fn admitted_sdk_native_work_stays_live_after_real_interrogation_and_encodes_reply(
 ) -> anyhow::Result<()> {
-    struct Reservation(ng_gateway_runtime::admission::ByteBudget);
+    struct Reservation(ng_gateway_sdk::admission::ByteBudget);
     impl ng_gateway_sdk::capability::ResponseReservation for Reservation {
         fn response_limit(&self) -> usize {
             128
         }
-        fn allocation_budget(&self) -> &ng_gateway_runtime::admission::ByteBudget {
+        fn allocation_budget(&self) -> &ng_gateway_sdk::admission::ByteBudget {
             &self.0
         }
         fn reserve_response(
             &self,
             bytes: usize,
-        ) -> Result<ng_gateway_runtime::admission::ByteLease, ng_gateway_sdk::capability::Error>
-        {
-            self.0
-                .reserve(bytes)
-                .ok_or(ng_gateway_sdk::capability::Error::ResourceExhausted {
+        ) -> Result<
+            ng_gateway_sdk::admission::ByteLease,
+            ng_gateway_error::capability::CapabilityError,
+        > {
+            self.0.reserve(bytes).ok_or(
+                ng_gateway_error::capability::CapabilityError::ResourceExhausted {
                     resource: "GI response fixture",
-                })
+                },
+            )
         }
     }
     let mut link = Link::open(ConnectionConfig::default()).await?;
     let budget = {
         let root =
-            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
-        ng_gateway_runtime::admission::ByteBudget::try_new(
+            ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+        ng_gateway_sdk::admission::ByteBudget::try_new(
             root.checked_add(65536).expect("test quota total"),
         )
         .expect("test budget admission")
     };
-    let root = ng_gateway_runtime::cancellation::Authority::new(budget.clone())?;
+    let root = ng_gateway_sdk::cancellation::Authority::new(budget.clone())?;
     let context = ng_gateway_sdk::capability::Context::new(
         Instant::now() + Duration::from_secs(2),
         root,
@@ -97,7 +98,7 @@ async fn admitted_sdk_native_work_stays_live_after_real_interrogation_and_encode
     drop(context);
     assert_eq!(
         budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout")
     );
     link.stop().await
 }

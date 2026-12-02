@@ -10,17 +10,19 @@ use dnp3::{
     },
     master::{HeaderInfo, ReadHandler, ReadType, TaskError},
 };
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
-use ng_gateway_sdk::sample::time::SourceTimeStatus;
+use ng_gateway_models::sample::{
+    time::SourceTimeStatus, PointSample, QualityValidity, RawQuality, SourceQuality, TimeQuality,
+};
 use ng_gateway_sdk::{
+    admission::{ByteBudget, ByteLease},
     ingress::{IngressGeneration, SampleIngress},
     northward::{
         model::{AttributeData, TelemetryData},
         NorthwardData,
     },
-    sample::{PointSample, QualityValidity, RawQuality, SourceQuality, TimeQuality},
     southward::types::DataPointType,
 };
+
 use std::{alloc::Layout, sync::Arc};
 
 /// Parsed source evidence for one DNP3 measurement, with absent flags explicit.
@@ -592,17 +594,19 @@ mod tests {
         app::measurement::{Flags, Time},
         master::{ReadHandler, ReadType},
     };
-    use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_models::{
+        sample::{PointSample, QualityValidity},
+        value::{data_type::DataType, NGValue},
+    };
     use ng_gateway_sdk::{
+        admission::ByteBudget,
         ingress::{
             IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
             TimedIngressReceipt,
         },
         northward::{model::TelemetryData, NorthwardData},
-        sample::{PointSample, QualityValidity},
-        southward::types::DataType,
-        value::NGValue,
     };
+
     use std::{
         error::Error,
         sync::{
@@ -680,7 +684,7 @@ mod tests {
             }
             Ok(TimedIngressReceipt {
                 receipt: self.accept(generation, data)?,
-                admitted_at,
+                admitted_no_later_than: admitted_at,
             })
         }
         fn accept_with_work(
@@ -699,7 +703,7 @@ mod tests {
                 None => self.accept(generation, data).map(|receipt| {
                     ng_gateway_sdk::ingress::TimedIngressReceipt {
                         receipt,
-                        admitted_at: std::time::Instant::now(),
+                        admitted_no_later_than: std::time::Instant::now(),
                     }
                 }),
             }

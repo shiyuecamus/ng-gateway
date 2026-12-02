@@ -1,7 +1,7 @@
-use super::protocol_store::live::checkpoint_error;
 use super::{
     config::{PublishLimits, ThingsBoardPluginConfig},
     identity::ActiveIdentity,
+    protocol_store::live::checkpoint_error,
     provision::ProvisionCredentials,
     tls_transport::{PreparedTransport, TransportPurpose},
 };

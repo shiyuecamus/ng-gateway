@@ -2,10 +2,11 @@
 
 use super::{invalid, CollectionPoint};
 use crate::{
+    admission::{ByteBudget, ByteLease},
     error::{DriverError, DriverResult},
     southward::{types::DataPointType, CollectItem},
 };
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+
 use std::{alloc::Layout, fmt, sync::Arc};
 
 /// Borrowed configuration used to measure metadata before creating owned keys.
@@ -168,7 +169,7 @@ impl CollectionPlan {
 
     /// Reject a plan imported from an unrelated gateway admission domain.
     pub fn is_admitted_by(&self, budget: &ByteBudget) -> bool {
-        ng_gateway_runtime::admission::ByteBudget::is_same_domain(&self.pending_budget, budget)
+        crate::admission::ByteBudget::is_same_domain(&self.pending_budget, budget)
     }
 }
 

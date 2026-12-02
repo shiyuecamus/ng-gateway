@@ -1,8 +1,8 @@
+#[path = "support/common.rs"]
 mod common;
 
-use common::{build_init_context, build_test_topology_for_version, init_tracing};
-use ng_driver_dlt645::connector::Dl645Connector;
-use ng_driver_dlt645::types::Dl645Version;
+use common::{build_init_context, build_versioned_topology, init_tracing};
+use ng_driver_dlt645::{connector::Dl645Connector, types::Dl645Version};
 use ng_gateway_sdk::{
     southward::{supervised::SupervisedDriver, Driver},
     supervision::{
@@ -35,13 +35,8 @@ async fn reconnect_and_collect() {
     // DI used for the test point; update it according to the simulator setup.
     let point_dis = ["9010", "9011"];
 
-    let (channel, device, points) = build_test_topology_for_version(
-        Dl645Version::V1997,
-        host,
-        port,
-        device_address,
-        &point_dis,
-    );
+    let (channel, device, points) =
+        build_versioned_topology(Dl645Version::V1997, host, port, device_address, &point_dis);
 
     let (ctx, device_arc, runtime_points) = build_init_context(channel, device, points);
 
@@ -65,7 +60,7 @@ async fn reconnect_and_collect() {
     let wait_res = tokio::time::timeout(Duration::from_secs(10), async move {
         loop {
             let state = conn_rx.borrow().clone();
-            if state.is_connected() {
+            if state.phase.is_connected() {
                 break;
             }
             if conn_rx.changed().await.is_err() {
@@ -139,9 +134,9 @@ fn collection_context(
             attempt: 1,
         },
         ng_gateway_sdk::collection::plan::CollectionPlan::from_items(items, {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )

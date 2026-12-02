@@ -4,10 +4,14 @@
 
 use super::{test_owner, OwnedSystem};
 use crate::{
-    extractors::{validation_failure, ValidatedQuery},
+    extractors::{query::page_window, validation_failure, ValidatedQuery},
     ingress::{
         owner::{Origin, Owner},
         RequestArrival,
+    },
+    response::{
+        error::{output_failure, WebError},
+        handler::RetainResponse,
     },
 };
 use actix_web::{
@@ -16,24 +20,25 @@ use actix_web::{
     http::{header, StatusCode},
     middleware::from_fn,
     test, web, App, Error, FromRequest, HttpMessage, HttpRequest, HttpResponse, Responder,
+    ResponseError,
 };
 use bytes::Bytes;
-use ng_gateway_error::web::{output_failure, WebError};
-use ng_gateway_models::{
-    domain::{
-        action::ActionPageParams,
-        app::{AppPageParams, DeleteAppRequest},
-        app_sub::AppSubPageParams,
-        channel::ChannelPageParams,
-        common::SortParams,
-        device::DevicePageParams,
-        driver::{DriverPageParams, TemplateQuery},
-        point::PointPageParams,
-        role::RolePageParams,
-        user::UserPageParams,
-    },
+use ng_gateway_contracts::management::{
+    action::ActionPageRequest,
+    app::{AppDeleteRequest, AppPageRequest},
+    app_sub::AppSubPageRequest,
+    channel::ChannelPageRequest,
+    device::DevicePageRequest,
+    driver::DriverPageRequest,
+    point::PointPageRequest,
+    role::RolePageRequest,
+    user::UserPageRequest,
+};
+use ng_gateway_domain::{
+    domain::{common::SortParams, driver::TemplateQuery},
     web::input::RequestInput,
 };
+use ng_gateway_models::query::PageWindow;
 use ng_gateway_runtime::{
     admission::{
         output::{Buffer as OutputBuffer, Output},
@@ -128,11 +133,13 @@ where
             .wrap(from_fn(crate::ingress::capture_arrival))
             .route(
                 "/",
-                web::get().to(|query: ValidatedQuery<T>| async move {
-                    query
-                        .into_inner()
-                        .map(|value| Ok::<_, WebError>(DebugReply(value)))
-                }),
+                web::get().to(crate::response::handler::RetainedHandler(
+                    |query: ValidatedQuery<T>| async move {
+                        query
+                            .into_inner()
+                            .map(|value| Ok::<_, WebError>(DebugReply(value)))
+                    },
+                )),
             ),
     )
     .await;
@@ -173,77 +180,104 @@ where
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
-async fn all_twelve_query_dtos_keep_native_success_fields() -> TestResult {
-    compare::<RolePageParams>(&[(
-        "page=1&pageSize=20&name=role&code=operator&status=0",
-        StatusCode::OK,
-    )])
-    .await?;
-    compare::<UserPageParams>(&[(
-        "page=1&pageSize=20&username=user&email=a%40b.test&status=1",
-        StatusCode::OK,
-    )])
-    .await?;
-    compare::<ActionPageParams>(&[(
-        "page=1&pageSize=20&name=action&command=read&deviceId=3&sortBy=name&sortOrder=desc",
-        StatusCode::OK,
-    )])
-    .await?;
-    compare::<ChannelPageParams>(&[(
-        "page=1&pageSize=20&name=channel&status=0&sortBy=id&sortOrder=asc",
-        StatusCode::OK,
-    )])
-    .await?;
-    compare::<DevicePageParams>(&[(
-        "page=1&pageSize=20&deviceName=device&deviceType=fixture&channelId=2&status=0&sortBy=id",
-        StatusCode::OK,
-    )])
-    .await?;
-    compare::<AppSubPageParams>(&[("page=1&pageSize=20&appId=2", StatusCode::OK)]).await?;
-    compare::<DriverPageParams>(&[(
-        "page=1&pageSize=20&name=driver&driverType=modbus&version=1.2.3&sdkVersion=boot",
-        StatusCode::OK,
-    )])
-    .await?;
-    compare::<AppPageParams>(&[(
-        "page=1&pageSize=20&name=application&pluginId=2&status=0",
-        StatusCode::OK,
-    )])
-    .await?;
-    compare::<PointPageParams>(&[("page=1&pageSize=20&name=point&key=value&deviceId=3&type=1&dataType=3&accessMode=0&sortBy=name", StatusCode::OK)]).await?;
-    compare::<SortParams>(&[("sortBy=name&sortOrder=desc", StatusCode::OK)]).await?;
-    compare::<TemplateQuery>(&[("locale=zh-CN", StatusCode::OK)]).await?;
-    compare::<DeleteAppRequest>(&[("expectedRevision=9223372036854775807", StatusCode::OK)]).await
-}
-
-#[actix_web::rt::test(system = "OwnedSystem")]
-async fn duplicates_flatten_unknown_fields_and_error_order_match_native() -> TestResult {
-    compare::<ChannelPageParams>(&[
-        ("page=1&pageSize=2&name=a&name=b", StatusCode::BAD_REQUEST),
-        ("page=1&page=2&pageSize=2", StatusCode::BAD_REQUEST),
+async fn all_query_dtos_keep_native_success_fields() -> TestResult {
+    compare::<RolePageRequest>(&[
         (
-            "page=1&pageSize=2&sortBy=id&sortBy=name",
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            "name=a&name=b&status=bad&page=1&pageSize=2",
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            "page=1&pageSize=2&unknown=+%FF&other=retained&sortOrder=desc",
+            "page=1&page_size=20&name=role&code=operator&status=0",
             StatusCode::OK,
+        ),
+        ("pageSize=20", StatusCode::BAD_REQUEST),
+        ("page=1&page=2", StatusCode::BAD_REQUEST),
+    ])
+    .await?;
+    compare::<UserPageRequest>(&[
+        (
+            "page=1&page_size=20&username=user&email=a%40b.test&status=1",
+            StatusCode::OK,
+        ),
+        ("pageSize=20", StatusCode::BAD_REQUEST),
+        ("username=alice&username=bob", StatusCode::BAD_REQUEST),
+    ])
+    .await?;
+    compare::<ActionPageRequest>(&[
+        (
+            "page=1&page_size=20&name=action&command=read&device_id=3&sort_by=name&sort_order=desc",
+            StatusCode::OK,
+        ),
+        ("deviceId=3", StatusCode::BAD_REQUEST),
+        ("sort_order=DESC", StatusCode::BAD_REQUEST),
+        (
+            "start_time=2099-01-01T00%3A00%3A00Z",
+            StatusCode::BAD_REQUEST,
         ),
     ])
     .await?;
-    compare::<DeleteAppRequest>(&[
+    compare::<ChannelPageRequest>(&[(
+        "page=1&page_size=20&name=channel&status=0&sort_by=id&sort_order=asc",
+        StatusCode::OK,
+    )])
+    .await?;
+    compare::<DevicePageRequest>(&[
+        ("page=1&page_size=20&device_name=device&device_type=fixture&channel_id=2&status=0&sort_by=id", StatusCode::OK),
+        ("channelId=2", StatusCode::BAD_REQUEST),
+        ("sort_order=DESC", StatusCode::BAD_REQUEST),
+        ("start_time=2099-01-01T00%3A00%3A00Z", StatusCode::BAD_REQUEST),
+    ])
+    .await?;
+    compare::<AppSubPageRequest>(&[("page=1&page_size=20&app_id=2", StatusCode::OK)]).await?;
+    compare::<DriverPageRequest>(&[
         (
-            "expectedRevision=1&unknown=ignored",
+            "page=1&page_size=20&name=driver&driver_type=modbus&version=1.2.3&sdk_version=boot",
+            StatusCode::OK,
+        ),
+        ("driverType=modbus", StatusCode::BAD_REQUEST),
+    ])
+    .await?;
+    compare::<AppPageRequest>(&[(
+        "page=1&page_size=20&name=application&plugin_id=2&status=0",
+        StatusCode::OK,
+    )])
+    .await?;
+    compare::<PointPageRequest>(&[
+        ("page=1&page_size=20&name=point&key=value&device_id=3&type=1&data_type=3&access_mode=0&sort_by=name", StatusCode::OK),
+        ("sort_order=DESC", StatusCode::BAD_REQUEST),
+        ("sortBy=name", StatusCode::BAD_REQUEST),
+        ("start_time=2099-01-01T00%3A00%3A00Z", StatusCode::BAD_REQUEST),
+    ]).await?;
+    compare::<SortParams>(&[("sortBy=name&sortOrder=desc", StatusCode::OK)]).await?;
+    compare::<TemplateQuery>(&[("locale=zh-CN", StatusCode::OK)]).await?;
+    compare::<AppDeleteRequest>(&[("expected_revision=9223372036854775807", StatusCode::OK)]).await
+}
+
+#[actix_web::rt::test(system = "OwnedSystem")]
+async fn duplicates_unknown_fields_and_error_order_match_native() -> TestResult {
+    compare::<ChannelPageRequest>(&[
+        ("page=1&page_size=2&name=a&name=b", StatusCode::BAD_REQUEST),
+        ("page=1&page=2&page_size=2", StatusCode::BAD_REQUEST),
+        (
+            "page=1&page_size=2&sort_by=id&sort_by=name",
             StatusCode::BAD_REQUEST,
         ),
         (
-            "unknown=first&expectedRevision=1&expectedRevision=2",
+            "name=a&name=b&status=bad&page=1&page_size=2",
             StatusCode::BAD_REQUEST,
         ),
+        (
+            "page=1&page_size=2&unknown=+%FF&other=retained&sort_order=desc",
+            StatusCode::BAD_REQUEST,
+        ),
+    ])
+    .await?;
+    compare::<AppDeleteRequest>(&[
+        (
+            "expected_revision=1&unknown=ignored",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "unknown=first&expected_revision=1&expected_revision=2",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("expectedRevision=1", StatusCode::BAD_REQUEST),
     ])
     .await
 }
@@ -259,48 +293,53 @@ async fn percent_plus_lossy_utf8_and_time_range_keep_native_semantics() -> TestR
         ("locale=%E7%95%8C", StatusCode::OK),
     ])
     .await?;
-    compare::<ChannelPageParams>(&[
+    compare::<AppPageRequest>(&[
         (
-            "page=1&pageSize=2&startTime=2026-01-01T00%3A00%3A00Z&endTime=2026-01-02T00%3A00%3A00Z",
+            "page=1&page_size=2&start_time=2026-01-01T00%3A00%3A00Z&end_time=2026-01-02T00%3A00%3A00Z",
             StatusCode::OK,
         ),
         (
-            "page=1&pageSize=2&startTime=not-a-date",
+            "page=1&page_size=2&start_time=not-a-date",
             StatusCode::BAD_REQUEST,
         ),
-        ("page=1&pageSize=2&sortOrder=%FF", StatusCode::BAD_REQUEST),
+        ("page=1&page_size=2&end_time=%FF", StatusCode::BAD_REQUEST),
     ])
     .await
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn empty_encoded_and_boundary_numbers_keep_each_native_adapter() -> TestResult {
-    compare::<ChannelPageParams>(&[
-        ("page=%31&pageSize=1&status=", StatusCode::OK),
-        ("page=0&pageSize=0&status=-2147483648", StatusCode::OK),
+    compare::<ChannelPageRequest>(&[
+        ("page=%31&page_size=1&status=", StatusCode::OK),
+        ("page=0&page_size=0&status=-2147483648", StatusCode::OK),
         (
-            "page=4294967295&pageSize=4294967295&status=2147483647",
+            "page=4294967295&page_size=4294967295&status=2147483647",
             StatusCode::OK,
         ),
-        ("page=&pageSize=1", StatusCode::BAD_REQUEST),
-        ("page=-1&pageSize=1", StatusCode::BAD_REQUEST),
+        ("page=&page_size=1", StatusCode::OK),
+        ("page=-1&page_size=1", StatusCode::OK),
         (
-            "page=1&pageSize=1&status=2147483648",
+            "page=1&page_size=1&status=2147483648",
             StatusCode::BAD_REQUEST,
         ),
     ])
     .await?;
-    compare::<AppSubPageParams>(&[
-        ("page=1&pageSize=1&appId=", StatusCode::BAD_REQUEST),
-        ("page=1&pageSize=1&appId=%32", StatusCode::OK),
+    compare::<AppSubPageRequest>(&[
+        ("page=1&page_size=1&app_id=", StatusCode::BAD_REQUEST),
+        ("page=1&page_size=1&app_id=%32", StatusCode::OK),
+        (
+            "start_time=2099-01-01T00%3A00%3A00Z",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("unknown=+%FF", StatusCode::BAD_REQUEST),
     ])
     .await?;
-    compare::<DriverPageParams>(&[
+    compare::<DriverPageRequest>(&[
         (
-            "page=1&pageSize=1&source=0&osType=2&osArch=1",
+            "page=1&page_size=1&source=0&os_type=2&os_arch=1",
             StatusCode::OK,
         ),
-        ("page=1&pageSize=1&source=32767", StatusCode::BAD_REQUEST),
+        ("page=1&page_size=1&source=32767", StatusCode::BAD_REQUEST),
     ])
     .await
 }
@@ -308,17 +347,16 @@ async fn empty_encoded_and_boundary_numbers_keep_each_native_adapter() -> TestRe
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn validation_failure_removes_values_but_keeps_native_field_code_text() -> TestResult {
     let secret = "private-query-input-must-not-appear".repeat(64);
-    let raw = format!("expectedRevision={secret}");
-    let expected = native::<DeleteAppRequest>(&raw)?;
+    let raw = format!("expected_revision={secret}");
+    let expected = native::<AppDeleteRequest>(&raw)?;
     assert_eq!(expected.0, StatusCode::BAD_REQUEST);
     assert!(!String::from_utf8_lossy(&expected.2).contains("private-query-input"));
-    compare::<DeleteAppRequest>(&[
+    compare::<AppDeleteRequest>(&[
         (&raw, StatusCode::BAD_REQUEST),
-        ("expectedRevision=", StatusCode::BAD_REQUEST),
-        ("expectedRevision=not-a-number", StatusCode::OK),
+        ("expected_revision=", StatusCode::BAD_REQUEST),
+        ("expected_revision=not-a-number", StatusCode::OK),
     ])
-    .await?;
-    compare::<ChannelPageParams>(&[("name=ignored", StatusCode::BAD_REQUEST)]).await
+    .await
 }
 
 fn query_request(owner: &Shared<Owner>, raw: &str) -> TestResult<HttpRequest> {
@@ -344,6 +382,73 @@ where
     ValidatedQuery::<T>::from_request(request, &mut Payload::None)
         .await
         .map(ValidatedQuery::into_inner)
+}
+
+async fn role_page_result(raw: &str) -> TestResult<(StatusCode, Option<PageWindow>)> {
+    let owner = test_owner()?;
+    let request = query_request(&owner, raw)?;
+    let result = match extract::<RolePageRequest>(&request).await {
+        Ok(input) => match page_window(input.window(), input.storage_credit()) {
+            Ok(window) => (StatusCode::OK, Some(window)),
+            Err(error) => (error.status_code(), None),
+        },
+        Err(error) => (HttpResponse::from_error(error).status(), None),
+    };
+    drop(request);
+    owner.stop().await?;
+    Ok(result)
+}
+
+#[actix_web::rt::test(system = "OwnedSystem")]
+async fn role_page_contract_accepts_omitted_window() -> TestResult {
+    assert_eq!(
+        role_page_result("").await?,
+        (StatusCode::OK, Some(PageWindow::new(1, 50)?)),
+        "role query rejected its omitted window"
+    );
+    Ok(())
+}
+
+#[actix_web::rt::test(system = "OwnedSystem")]
+async fn role_page_contract_rejects_oversized_window() -> TestResult {
+    for (raw, expected) in [
+        (
+            "page_size=500",
+            (StatusCode::OK, Some(PageWindow::new(1, 500)?)),
+        ),
+        ("page=%2B2", (StatusCode::OK, Some(PageWindow::new(2, 50)?))),
+        (
+            "page=4294967295&page_size=1",
+            (StatusCode::OK, Some(PageWindow::new(4294967295, 1)?)),
+        ),
+        (
+            "page=1&page_size=501",
+            (StatusCode::UNPROCESSABLE_ENTITY, None),
+        ),
+        ("page_size=0", (StatusCode::UNPROCESSABLE_ENTITY, None)),
+        ("page=0", (StatusCode::UNPROCESSABLE_ENTITY, None)),
+        ("page=-1", (StatusCode::UNPROCESSABLE_ENTITY, None)),
+        ("page=4294967296", (StatusCode::UNPROCESSABLE_ENTITY, None)),
+        (
+            "page_size=170141183460469231731687303715884105728",
+            (StatusCode::UNPROCESSABLE_ENTITY, None),
+        ),
+        (
+            "page=170141183460469231731687303715884105728&page_size=x",
+            (StatusCode::BAD_REQUEST, None),
+        ),
+        ("page_size=3.5", (StatusCode::BAD_REQUEST, None)),
+        ("page=", (StatusCode::BAD_REQUEST, None)),
+        ("pageSize=501", (StatusCode::BAD_REQUEST, None)),
+        (
+            "startTime=2026-11-01T00%3A00%3A00Z",
+            (StatusCode::BAD_REQUEST, None),
+        ),
+        ("page_size=1&page_size=2", (StatusCode::BAD_REQUEST, None)),
+    ] {
+        assert_eq!(role_page_result(raw).await?, expected, "{raw}");
+    }
+    Ok(())
 }
 
 fn occupy(original: &ByteBudget) -> io::Result<Buffer<u8>> {
@@ -382,29 +487,33 @@ async fn query_refusal_and_recovery_use_the_same_actual_arrival_domain() -> Test
 }
 
 #[actix_web::rt::test(system = "OwnedSystem")]
-async fn successful_query_retires_unknown_working_text_and_keeps_final_body_alias() -> TestResult {
+async fn successful_query_retires_working_text_and_keeps_final_body_alias() -> TestResult {
     let owner = test_owner()?;
     let original = owner.allocation_budget().clone();
     let baseline = original.used_bytes();
-    // Unknown flattened text and an encoded numeric temporary must not remain
-    // charged as if they were actual retained DTO text after validation returns.
+    // Encoded query bytes and the numeric adapter's temporary text retire after extraction.
     let raw = format!(
-        "page=%31&pageSize=2&name=a%2Bb&sortBy=name&unknown={}",
-        "+%FF".repeat(4096)
+        "page=%31&page_size=2&name=a%2Bb&sort_by=name&status={}",
+        "%30".repeat(4096)
     );
     let request = query_request(&owner, &raw)?;
-    let input = extract::<ChannelPageParams>(&request).await?;
-    let retained = input
-        .name
-        .as_ref()
-        .map_or(0, String::capacity)
-        .checked_add(input.sort.sort_by.as_ref().map_or(0, String::capacity))
-        .ok_or("fixture retained text overflow")?;
+    let input = extract::<ChannelPageRequest>(&request).await?;
+    let retained: usize = [
+        input.name.as_ref(),
+        input.page.as_ref(),
+        input.page_size.as_ref(),
+        input.sort_by.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(String::capacity)
+    .sum();
     assert_eq!(input.storage_credit().bytes(), retained);
     assert!(retained < raw.len());
     assert_eq!(input.name.as_deref(), Some("a+b"));
+    assert_eq!(input.status, Some(0));
     let reply = input.map(|value| Ok::<_, WebError>(DebugReply(value)));
-    let response = reply.respond_to(&request);
+    let response = reply.retain_response().respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
     drop(request);
@@ -421,10 +530,23 @@ async fn successful_query_retires_unknown_working_text_and_keeps_final_body_alia
     drop(slice);
     assert_eq!(original.used_bytes(), baseline);
 
-    // A DTO containing only numeric/date fields retains no input text at all.
-    let request = query_request(&owner, "page=%31&pageSize=2&appId=%32&unknown=+%FF")?;
-    let input = extract::<AppSubPageParams>(&request).await?;
+    // The exact app filter and omitted paging fields need no owned text.
+    let request = query_request(&owner, "app_id=%32")?;
+    let input = extract::<AppSubPageRequest>(&request).await?;
     assert_eq!(input.storage_credit().bytes(), 0);
+    drop(input);
+    drop(request);
+    assert_eq!(original.used_bytes(), baseline);
+    let request = query_request(&owner, "page=%31&page_size=2&app_id=%32")?;
+    let input = extract::<AppSubPageRequest>(&request).await?;
+    let spellings = [input.page.as_ref(), input.page_size.as_ref()];
+    let retained = spellings
+        .into_iter()
+        .flatten()
+        .map(String::capacity)
+        .sum::<usize>();
+    assert!(retained >= 2);
+    assert_eq!(input.storage_credit().bytes(), retained);
     drop(input);
     drop(request);
     assert_eq!(original.used_bytes(), baseline);

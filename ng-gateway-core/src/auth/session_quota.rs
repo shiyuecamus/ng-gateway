@@ -1,8 +1,7 @@
 //! Quota readback of actual SQLite issuance and the original lease registry.
 
 use chrono::Utc;
-use ng_gateway_error::auth::AuthError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{
         auth_session::{AuthenticatedSession, SessionIssue},
         resource_quota::{
@@ -10,10 +9,10 @@ use ng_gateway_models::{
             QuotaAmount, QuotaUsage,
         },
     },
+    error::auth::AuthError,
+    ports::authentication::AuthenticationStore,
     settings::SessionAdmissionQuotaLimits,
 };
-use ng_gateway_repository::auth_session::AuthSessionRepository;
-use sea_orm::DatabaseConnection;
 use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -46,15 +45,6 @@ fn refusal(counter: &AtomicU64) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(1))
     });
-}
-
-fn usage(used: usize, limit: usize, peak: usize) -> QuotaUsage {
-    QuotaUsage {
-        used: used.into(),
-        limit: limit.into(),
-        peak: peak.max(used).into(),
-        available: limit.saturating_sub(used).into(),
-    }
 }
 
 impl SessionQuota {
@@ -113,10 +103,10 @@ impl SessionQuota {
             max_sessions_per_user: limits.max_sessions_per_user.into(),
             active_sessions: None,
             session_leases: leases.map(|used| {
-                usage(
-                    used,
-                    limits.max_sessions,
-                    self.lease_peak.load(Ordering::Relaxed),
+                QuotaUsage::new(
+                    limits.max_sessions.into(),
+                    used.into(),
+                    self.lease_peak.load(Ordering::Relaxed).max(used).into(),
                 )
             }),
             refused_total_slots: QuotaAmount(self.refused_total.load(Ordering::Relaxed)),
@@ -129,7 +119,7 @@ impl SessionQuota {
     /// Bound SQLite observation rate and retain the actual wall-clock sample time.
     pub async fn active_sessions(
         &self,
-        db: &DatabaseConnection,
+        store: &dyn AuthenticationStore,
         limit: usize,
     ) -> Option<ActiveSessionQuotaSample> {
         let mut cache = self.observation.try_lock().ok()?;
@@ -148,14 +138,14 @@ impl SessionQuota {
         let sampled_at = Utc::now();
         let counted = tokio::time::timeout(
             SAMPLE_DEADLINE,
-            AuthSessionRepository::active_session_count(db, sampled_at.timestamp()),
+            store.active_session_count(sampled_at.timestamp()),
         )
         .await;
         let sample = counted.ok().and_then(Result::ok).map(|count| {
             let peak = self.active_peak.fetch_max(count, Ordering::Relaxed);
             ActiveSessionQuotaSample {
                 sampled_at,
-                usage: usage(count, limit, peak),
+                usage: QuotaUsage::new(limit.into(), count.into(), peak.max(count).into()),
             }
         });
         *cache = Some(Observation {

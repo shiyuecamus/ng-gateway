@@ -1,9 +1,10 @@
 //! One native writer/correlation boundary for physical commands and read services.
 
 use super::{confirmation, interrogation, TransportWritten};
-use ng_proto_iec104::asdu::Asdu;
 use ng_proto_iec104::{
-    asdu::TypeId, confirmation::Target as ControlTarget, frame::Sequence,
+    asdu::{Asdu, TypeId},
+    confirmation::Target as ControlTarget,
+    frame::Sequence,
     interrogation::Target as InterrogationTarget,
 };
 use std::collections::HashMap;

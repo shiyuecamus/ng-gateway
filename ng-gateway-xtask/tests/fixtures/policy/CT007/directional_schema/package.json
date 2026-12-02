@@ -1,0 +1,11 @@
+{
+  "name": "p01-directional-schema",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.2",
+  "devDependencies": {
+    "ajv": "8.17.1",
+    "json-schema-to-typescript": "16.0.0",
+    "typescript": "5.9.3"
+  }
+}

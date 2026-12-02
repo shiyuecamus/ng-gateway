@@ -6,6 +6,7 @@ use crate::{
     },
 };
 use dashmap::DashMap;
+use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_gateway_sdk::{
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
@@ -15,11 +16,10 @@ use ng_gateway_sdk::{
     southward::{
         codec::ValueCodec,
         model::ConnectionPolicy,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         RuntimeParameter, RuntimePoint,
     },
     transform::Transform,
-    value::NGValue,
 };
 use ng_proto_iec104::{
     asdu::{Address, TypeId},
@@ -108,7 +108,7 @@ impl SampleIngress for InactiveIngress {
             None => self.accept(generation, data).map(|receipt| {
                 ng_gateway_sdk::ingress::TimedIngressReceipt {
                     receipt,
-                    admitted_at: std::time::Instant::now(),
+                    admitted_no_later_than: std::time::Instant::now(),
                 }
             }),
         }

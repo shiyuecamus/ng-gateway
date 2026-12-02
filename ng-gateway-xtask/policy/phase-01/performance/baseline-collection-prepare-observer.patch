@@ -1,0 +1,536 @@
+diff --git a/ng-gateway-bin/src/main.rs b/ng-gateway-bin/src/main.rs
+index 33953cf1..aee42323 100644
+--- a/ng-gateway-bin/src/main.rs
++++ b/ng-gateway-bin/src/main.rs
+@@ -20,6 +20,11 @@
+ #[global_allocator]
+ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+ 
++#[cfg(target_os = "macos")]
++#[global_allocator]
++static PREPARATION_ALLOCATOR: ng_gateway_core::preparation_observer::ObservedAllocator =
++    ng_gateway_core::preparation_observer::ObservedAllocator;
++
+ use clap::Parser;
+ use ng_gateway_common::{permission::NGPermChecker, NGAppContext};
+ use ng_gateway_core::gateway::NGGateway;
+@@ -73,16 +78,21 @@ fn main() -> NGResult<()> {
+     };
+ 
+     let settings = Settings::new(config_path.to_string_lossy().into_owned())?;
++    ng_gateway_core::preparation_observer::initialize()
++        .map_err(|cause| NGError::StdError(Box::new(cause)))?;
+     let runtime_storage = ByteBudget::try_new(settings.general.runtime.storage_bytes)?;
+     let owner = RuntimeOwner::build(Builder::new_multi_thread().enable_all(), runtime_storage)?;
+     let execution = owner.context().clone();
+-    owner.runtime().block_on(async {
++    let outcome = owner.runtime().block_on(async {
+         NGAppContext::init::<NGDbManager, NGCacheProvider, NGWebServer, NGGateway, NGPermChecker>(
+             settings, execution,
+         )
+         .await?;
+         NGAppContext::wait_for_exit().await
+-    })
++    });
++    let observation = ng_gateway_core::preparation_observer::write()
++        .map_err(|cause| NGError::StdError(Box::new(cause)));
++    outcome.and(observation)
+ }
+ 
+ #[cfg(test)]
+diff --git a/ng-gateway-core/src/collector.rs b/ng-gateway-core/src/collector.rs
+index 5dd13640..686fc8b3 100644
+--- a/ng-gateway-core/src/collector.rs
++++ b/ng-gateway-core/src/collector.rs
+@@ -379,6 +379,7 @@ impl NGCollector {
+         group: GroupCall,
+         ctx: GroupCollectContext,
+         initial: crate::southward::ingress::collection::CollectionAttempt,
++        preparation: Option<crate::preparation_observer::Probe>,
+     ) -> Result<CollectionReceipt, GroupCollectError> {
+         let started = Instant::now();
+         let expected = Arc::clone(initial.context().plan());
+@@ -389,6 +390,7 @@ impl NGCollector {
+                 is_timeout: false,
+             })?;
+         let sem = Arc::clone(&ctx.semaphore);
++        let mut preparation_use = crate::preparation_observer::FirstUse::new(preparation);
+         let mut concurrency = None;
+         loop {
+             let owner = match attempt.take() {
+@@ -408,6 +410,7 @@ impl NGCollector {
+                     if concurrency.is_none() {
+                         concurrency = Some(sem.acquire().await?);
+                     }
++                    preparation_use.observe(context.identity());
+                     driver.collect_data(&group.items, context.clone()).await
+                 })
+                 .await;
+@@ -584,31 +587,34 @@ impl NGCollector {
+         let groups = groups
+             .into_iter()
+             .map(|group| {
+-                let expected = ingress
+-                    .collection_plan(&group.items)
+-                    .map_err(|error| NGError::DriverError(error.to_string()))?;
++                let (expected, preparation) =
++                    crate::preparation_observer::plan(|| ingress.collection_plan(&group.items));
++                let expected = expected.map_err(|error| NGError::DriverError(error.to_string()))?;
+                 let attempt = ingress
+                     .begin_collection(expected, deadline, cancellation_token.clone())
+                     .map_err(|error| NGError::DriverError(error.to_string()))?;
+-                Ok((group, attempt))
++                Ok((group, attempt, preparation))
+             })
+             .collect::<NGResult<Vec<_>>>()?;
+-        let mut stream = futures::stream::iter(groups.into_iter())
+-            .map(|(group, attempt)| {
+-                let driver = driver.clone();
+-                let ctx = GroupCollectContext {
+-                    deadline,
+-                    ingress: Arc::clone(&ingress),
+-                    retry_policy,
+-                    semaphore: Arc::clone(semaphore),
+-                    metrics_hub: Arc::clone(metrics_hub),
+-                    prom: prom.clone(),
+-                    token: cancellation_token.clone(),
+-                };
+-                async move { Self::collect_one_group(driver, group, ctx, attempt).await }
+-            })
+-            // Keep at most N futures in-flight per channel tick to limit memory and polling work.
+-            .buffer_unordered(max_in_flight);
++        let mut stream =
++            futures::stream::iter(groups.into_iter())
++                .map(|(group, attempt, preparation)| {
++                    let driver = driver.clone();
++                    let ctx = GroupCollectContext {
++                        deadline,
++                        ingress: Arc::clone(&ingress),
++                        retry_policy,
++                        semaphore: Arc::clone(semaphore),
++                        metrics_hub: Arc::clone(metrics_hub),
++                        prom: prom.clone(),
++                        token: cancellation_token.clone(),
++                    };
++                    async move {
++                        Self::collect_one_group(driver, group, ctx, attempt, preparation).await
++                    }
++                })
++                // Keep at most N futures in-flight per channel tick to limit memory and polling work.
++                .buffer_unordered(max_in_flight);
+ 
+         while let Some(result) = stream.next().await {
+             match result {
+diff --git a/ng-gateway-core/src/lib.rs b/ng-gateway-core/src/lib.rs
+index 4daaa501..d2c40ddd 100644
+--- a/ng-gateway-core/src/lib.rs
++++ b/ng-gateway-core/src/lib.rs
+@@ -12,6 +12,7 @@ pub mod lifecycle;
+ pub mod network;
+ pub mod northward;
+ pub mod observer;
++pub mod preparation_observer;
+ mod quota_recovery;
+ pub mod realtime;
+ mod revocation;
+diff --git a/ng-gateway-core/src/southward/ingress/collection.rs b/ng-gateway-core/src/southward/ingress/collection.rs
+index 677cd175..5ee422d8 100644
+--- a/ng-gateway-core/src/southward/ingress/collection.rs
++++ b/ng-gateway-core/src/southward/ingress/collection.rs
+@@ -100,7 +100,9 @@ impl ChannelSampleIngress {
+                 )?;
+             }
+         }
+-        match CollectionPlan::from_items(items, runtime.pending_ingress_budget.clone()) {
++        match crate::preparation_observer::coverage(|| {
++            CollectionPlan::from_items(items, runtime.pending_ingress_budget.clone())
++        }) {
+             Ok(plan) => Ok(plan),
+             Err(DriverError::ResourceExhausted { .. }) => {
+                 // No queued owner exists. Invalidate older attempts while the same
+diff --git a/ng-gateway-core/src/preparation_observer.rs b/ng-gateway-core/src/preparation_observer.rs
+new file mode 100644
+index 00000000..141a13e1
+--- /dev/null
++++ b/ng-gateway-core/src/preparation_observer.rs
+@@ -0,0 +1,380 @@
++//! Scoped collection-prepare evidence for the isolated physical performance hosts.
++
++use ng_gateway_sdk::collection::CollectionIdentity;
++#[cfg(target_os = "macos")]
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::{
++    cell::Cell,
++    fs::{self, OpenOptions},
++    io::{self, BufWriter, Write},
++    path::PathBuf,
++    sync::{
++        atomic::{AtomicBool, AtomicU64, Ordering},
++        Mutex, OnceLock,
++    },
++    time::Instant,
++};
++
++const MAX_ROWS: usize = 131_072;
++const TRACE_ENV: &str = "NG_GATEWAY_P01_COLLECTION_PREPARE_TSV";
++const PHASE_ENV: &str = "NG_GATEWAY_P01_COLLECTION_PREPARE_PHASE";
++const HEADER: &str = concat!(
++    "ng-gateway.p01.collection-prepare.v1\n",
++    "event\tphase\tpreparation_id\tconfig_epoch\tsession_epoch\tattempt\tstarted_ns\tfinished_ns\toutcome",
++    "\thost_allocations\thost_allocated_bytes\timage_allocations\timage_allocated_bytes\tcallbacks\n"
++);
++
++/// A bounded preparation identity shared only by the isolated observer.
++#[derive(Clone, Copy)]
++pub struct Probe {
++    id: u64,
++    phase: &'static str,
++}
++
++#[derive(Clone, Copy, Default)]
++struct Allocation {
++    calls: u64,
++    bytes: u64,
++}
++
++#[derive(Clone, Copy)]
++struct Row {
++    event: &'static str,
++    probe: Probe,
++    identity: Option<CollectionIdentity>,
++    start: u64,
++    finish: u64,
++    outcome: &'static str,
++    allocation: Option<Allocation>,
++    callbacks: Option<u64>,
++}
++
++struct Recorder {
++    output: PathBuf,
++    phase: PathBuf,
++    origin: Instant,
++    next: AtomicU64,
++    incomplete: AtomicBool,
++    rows: Mutex<Vec<Row>>,
++}
++
++static RECORDER: OnceLock<Recorder> = OnceLock::new();
++thread_local! {
++    static PLAN: Cell<Option<Probe>> = const { Cell::new(None) };
++    static COVERAGE: Cell<Option<Row>> = const { Cell::new(None) };
++    #[cfg(target_os = "macos")]
++    static ALLOCATIONS: Cell<Option<Allocation>> = const { Cell::new(None) };
++}
++
++impl Recorder {
++    fn invalid(&self) {
++        self.incomplete.store(true, Ordering::Relaxed);
++    }
++
++    fn instant(&self) -> u64 {
++        match u64::try_from(self.origin.elapsed().as_nanos()) {
++            Ok(value) => value,
++            Err(_) => {
++                self.invalid();
++                u64::MAX
++            }
++        }
++    }
++
++    fn probe(&self) -> Option<Probe> {
++        let phase = match fs::read_to_string(&self.phase).as_deref().map(str::trim) {
++            Ok("off") => return None,
++            Ok("initial") => "initial",
++            Ok("steady") => "steady",
++            Ok("reconnect") => "reconnect",
++            Ok("reconfigured") => "reconfigured",
++            _ => {
++                self.invalid();
++                return None;
++            }
++        };
++        let id = self
++            .next
++            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1));
++        match id {
++            Ok(id) => Some(Probe { id, phase }),
++            Err(_) => {
++                self.invalid();
++                None
++            }
++        }
++    }
++
++    fn record(&self, row: Row) {
++        match self.rows.lock() {
++            Ok(mut rows) if rows.len() < MAX_ROWS => rows.push(row),
++            _ => self.invalid(),
++        }
++    }
++}
++
++/// Initialize the finite observation storage before starting an isolated Gateway.
++pub fn initialize() -> io::Result<()> {
++    let Some(output) = std::env::var_os(TRACE_ENV) else {
++        return Ok(());
++    };
++    let phase = std::env::var_os(PHASE_ENV)
++        .map(PathBuf::from)
++        .ok_or_else(|| io::Error::other("collection preparation phase file is required"))?;
++    let output = PathBuf::from(output);
++    if !output.is_absolute() || !phase.is_absolute() || output.exists() || !phase.is_file() {
++        return Err(io::Error::other(
++            "invalid isolated collection preparation inputs",
++        ));
++    }
++    let mut rows = Vec::new();
++    rows.try_reserve_exact(MAX_ROWS).map_err(io::Error::other)?;
++    RECORDER
++        .set(Recorder {
++            output,
++            phase,
++            origin: Instant::now(),
++            next: AtomicU64::new(1),
++            incomplete: AtomicBool::new(false),
++            rows: Mutex::new(rows),
++        })
++        .map_err(|_| io::Error::other("collection preparation recorder is already initialized"))
++}
++
++/// Hold one actual preparation ID across the original synchronous validation and plan construction.
++pub(crate) fn plan<T>(work: impl FnOnce() -> T) -> (T, Option<Probe>) {
++    let Some(recorder) = RECORDER.get() else {
++        return (work(), None);
++    };
++    let Some(probe) = recorder.probe() else {
++        return (work(), None);
++    };
++    if PLAN.with(|slot| slot.replace(Some(probe))).is_some()
++        || COVERAGE.with(|slot| slot.take()).is_some()
++    {
++        recorder.invalid();
++    }
++    let result = work();
++    PLAN.with(|slot| slot.set(None));
++    let observed = COVERAGE.with(|slot| slot.take());
++    match observed {
++        Some(row) => recorder.record(row),
++        None => recorder.invalid(),
++    }
++    (result, Some(probe))
++}
++
++/// Measure only the host coverage constructor. Copy the row without locking the observer.
++pub(crate) fn coverage<T, E>(work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
++    let Some(recorder) = RECORDER.get() else {
++        return work();
++    };
++    let Some(probe) = PLAN.with(Cell::get) else {
++        return work();
++    };
++    let start = recorder.instant();
++    start_allocations();
++    let result = work();
++    let allocation = finish_allocations();
++    let finish = recorder.instant();
++    let row = Row {
++        event: "host_coverage",
++        probe,
++        identity: None,
++        start,
++        finish,
++        outcome: if result.is_ok() { "ok" } else { "failed" },
++        allocation,
++        callbacks: None,
++    };
++    if COVERAGE.with(|slot| slot.replace(Some(row))).is_some() {
++        recorder.invalid();
++    }
++    result
++}
++
++/// Retain the real C preparation result under the attempt that owns the new native plan.
++pub fn native<T, E>(
++    probe: Option<Probe>,
++    identity: CollectionIdentity,
++    work: impl FnOnce() -> (Result<T, E>, u64),
++) -> Result<T, E> {
++    let (Some(recorder), Some(probe)) = (RECORDER.get(), probe) else {
++        return work().0;
++    };
++    let start = recorder.instant();
++    start_allocations();
++    let (result, callbacks) = work();
++    let allocation = finish_allocations();
++    let finish = recorder.instant();
++    recorder.record(Row {
++        event: "native_prepare",
++        probe,
++        identity: Some(identity),
++        start,
++        finish,
++        outcome: if result.is_ok() { "ok" } else { "failed" },
++        allocation,
++        callbacks: Some(callbacks),
++    });
++    result
++}
++
++/// Keep the first-use sample local until its original semaphore owner retires.
++pub(crate) struct FirstUse {
++    probe: Option<Probe>,
++    row: Option<Row>,
++}
++
++impl FirstUse {
++    pub(crate) fn new(probe: Option<Probe>) -> Self {
++        Self { probe, row: None }
++    }
++
++    /// Mark the exact first driver use without writing into shared observation storage.
++    pub(crate) fn observe(&mut self, identity: CollectionIdentity) {
++        if let (Some(recorder), Some(probe)) = (RECORDER.get(), self.probe.take()) {
++            let instant = recorder.instant();
++            self.row = Some(Row {
++                event: "first_use",
++                probe,
++                identity: Some(identity),
++                start: instant,
++                finish: instant,
++                outcome: "ok",
++                allocation: None,
++                callbacks: None,
++            });
++        }
++    }
++}
++
++impl Drop for FirstUse {
++    fn drop(&mut self) {
++        if let (Some(recorder), Some(row)) = (RECORDER.get(), self.row.take()) {
++            recorder.record(row);
++        }
++    }
++}
++
++fn optional(value: Option<u64>) -> String {
++    value.map_or_else(|| "-".into(), |value| value.to_string())
++}
++
++/// Emit untouched raw rows after retirement and fail on missing observer capacity.
++pub fn write() -> io::Result<()> {
++    let Some(recorder) = RECORDER.get() else {
++        return Ok(());
++    };
++    let output = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&recorder.output)?;
++    let mut output = BufWriter::new(output);
++    output.write_all(HEADER.as_bytes())?;
++    let rows = recorder
++        .rows
++        .lock()
++        .map_err(|_| io::Error::other("collection preparation rows are unavailable"))?;
++    for row in rows.iter() {
++        let identity = row.identity;
++        writeln!(
++            output,
++            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t-\t-\t{}",
++            row.event,
++            row.probe.phase,
++            row.probe.id,
++            optional(identity.map(|id| id.generation.config_epoch)),
++            optional(identity.map(|id| id.generation.session_epoch)),
++            optional(identity.map(|id| id.attempt)),
++            row.start,
++            row.finish,
++            row.outcome,
++            optional(row.allocation.map(|counts| counts.calls)),
++            optional(row.allocation.map(|counts| counts.bytes)),
++            optional(row.callbacks),
++        )?;
++    }
++    output.flush()?;
++    if recorder.incomplete.load(Ordering::Relaxed) || rows.is_empty() {
++        return Err(io::Error::other(
++            "collection preparation observation is incomplete",
++        ));
++    }
++    Ok(())
++}
++
++fn start_allocations() {
++    #[cfg(target_os = "macos")]
++    ALLOCATIONS.with(|slot| slot.set(Some(Allocation::default())));
++}
++
++fn finish_allocations() -> Option<Allocation> {
++    #[cfg(target_os = "macos")]
++    {
++        ALLOCATIONS.with(Cell::take)
++    }
++    #[cfg(not(target_os = "macos"))]
++    {
++        None
++    }
++}
++
++#[cfg(target_os = "macos")]
++fn record_allocation(pointer: *mut u8, length: usize) {
++    if pointer.is_null() || length == 0 {
++        return;
++    }
++    let _ = ALLOCATIONS.try_with(|slot| {
++        if let Some(mut current) = slot.get() {
++            let bytes = u64::try_from(length)
++                .ok()
++                .and_then(|length| current.bytes.checked_add(length));
++            let calls = current.calls.checked_add(1);
++            if let (Some(calls), Some(bytes)) = (calls, bytes) {
++                current.calls = calls;
++                current.bytes = bytes;
++                slot.set(Some(current));
++            } else {
++                slot.set(None);
++                if let Some(recorder) = RECORDER.get() {
++                    recorder.invalid();
++                }
++            }
++        }
++    });
++}
++
++/// Observe exactly successful System requests from the isolated Darwin host.
++#[cfg(target_os = "macos")]
++pub struct ObservedAllocator;
++
++#[cfg(target_os = "macos")]
++// SAFETY: The isolated host delegates each pointer, layout and request to the same System allocator.
++unsafe impl GlobalAlloc for ObservedAllocator {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        // SAFETY: The caller provides the original valid allocator layout.
++        let pointer = unsafe { System.alloc(layout) };
++        record_allocation(pointer, layout.size());
++        pointer
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        // SAFETY: The caller provides the original valid allocator layout.
++        let pointer = unsafe { System.alloc_zeroed(layout) };
++        record_allocation(pointer, layout.size());
++        pointer
++    }
++
++    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, length: usize) -> *mut u8 {
++        // SAFETY: The System pointer and original layout are passed through unchanged.
++        let pointer = unsafe { System.realloc(pointer, layout, length) };
++        record_allocation(pointer, length);
++        pointer
++    }
++
++    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
++        // SAFETY: The live pointer came from the original System layout.
++        unsafe { System.dealloc(pointer, layout) };
++    }
++}

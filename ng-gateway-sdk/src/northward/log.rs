@@ -32,7 +32,10 @@ use tracing_subscriber::{
     Layer,
 };
 
-use crate::log::{fields, LogSink};
+use crate::{
+    ffi::abi::{NgLogSink, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK},
+    log::{fields, InstalledLogSink},
+};
 
 /// Plugin-side log bridge configuration.
 #[derive(Debug, Clone, Copy)]
@@ -59,7 +62,7 @@ impl Default for PluginLogBridgeConfig {
 }
 
 struct PluginLogState {
-    sink: Mutex<Option<LogSink>>,
+    sink: Mutex<Option<InstalledLogSink>>,
     max_level: AtomicU8,
     cfg: PluginLogBridgeConfig,
     queue: Mutex<VecDeque<PluginWireEvent>>,
@@ -88,10 +91,17 @@ fn plugin_state(cfg: PluginLogBridgeConfig) -> Arc<PluginLogState> {
 
 /// Set the plugin log sink (host registers this after loading the library).
 ///
-pub fn set_log_sink(sink: LogSink) {
+/// # Safety
+/// The context and callbacks must remain valid for all flushes from this image's workers.
+pub unsafe fn set_log_sink(raw: NgLogSink) -> u32 {
+    // SAFETY: The host retains the native callback context for the image's lifetime.
+    let Some(sink) = (unsafe { InstalledLogSink::new(raw) }) else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
     let st = plugin_state(PluginLogBridgeConfig::default());
     let mut guard = st.sink.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(sink);
+    NG_STATUS_OK
 }
 
 /// Set the max log level for this plugin library (dynamic).
@@ -102,12 +112,6 @@ pub fn set_max_level(level: u8) -> u32 {
     let st = plugin_state(PluginLogBridgeConfig::default());
     st.max_level.store(level.min(4), Ordering::Relaxed);
     0
-}
-
-/// Get the current plugin max level (dynamic).
-pub fn get_max_level() -> u8 {
-    let st = plugin_state(PluginLogBridgeConfig::default());
-    st.max_level.load(Ordering::Relaxed)
 }
 
 /// Initialize tracing in the plugin `cdylib` and install the bridge layer.
@@ -328,20 +332,20 @@ async fn plugin_flush_loop(st: Arc<PluginLogState>) {
             continue;
         }
 
-        if let Some(emit_batch) = sink.emit_batch_json {
+        if sink.batches() {
             let mut buf: Vec<u8> = Vec::with_capacity(st.cfg.batch_max_bytes.min(1024 * 1024));
             for ev in batch.iter() {
                 let _ = serde_json::to_writer(&mut buf, ev);
                 buf.push(b'\n');
             }
             if !buf.is_empty() {
-                emit_batch(sink.user_data, buf.as_ptr(), buf.len());
+                sink.emit_batch(&buf);
             }
         } else {
             for ev in batch.iter() {
                 let mut buf: Vec<u8> = Vec::with_capacity(512);
                 let _ = serde_json::to_writer(&mut buf, ev);
-                (sink.emit_json)(sink.user_data, buf.as_ptr(), buf.len());
+                sink.emit_event(&buf);
             }
         }
     }
@@ -379,7 +383,6 @@ impl Visit for JsonVisitor {
     }
 }
 
-#[inline]
 fn level_to_u8(level: &Level) -> u8 {
     if *level == Level::ERROR {
         0
@@ -394,7 +397,6 @@ fn level_to_u8(level: &Level) -> u8 {
     }
 }
 
-#[inline]
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();

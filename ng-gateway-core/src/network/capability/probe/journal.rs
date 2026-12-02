@@ -1,7 +1,7 @@
 //! A fixed durable intent fences uncertain create/cleanup outcomes across process restarts.
 
 use super::identity::Identity;
-use ng_gateway_error::network::{ProbeFailure, ProbeFault, ProbeReason, ProbeStage};
+use ng_gateway_domain::error::network::{ProbeFailure, ProbeFault, ProbeReason, ProbeStage};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},

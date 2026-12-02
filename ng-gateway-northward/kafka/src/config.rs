@@ -4,12 +4,13 @@
 //! - All config structs are `Serialize`/`Deserialize` and compatible with the gateway UI schema.
 //! - This module intentionally mirrors the shape of `ng-plugin-pulsar` for consistent UX.
 
+use ng_gateway_northward_codec::{
+    downlink::EventDownlink, payload::UplinkPayloadConfig,
+    template::validate_stream_routing_template,
+};
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
-    northward::{
-        downlink::EventDownlink, payload::UplinkPayloadConfig,
-        template::validate_stream_routing_template, PluginConfig,
-    },
+    northward::PluginConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -66,7 +67,7 @@ impl KafkaPluginConfig {
 #[cfg(test)]
 mod ordering_tests {
     use super::KafkaProducerConfig;
-    use ng_gateway_sdk::northward::template::validate_stream_routing_template;
+    use ng_gateway_northward_codec::template::validate_stream_routing_template;
 
     #[test]
     fn time_dependent_or_ambiguous_stream_routing_is_rejected() {
@@ -260,33 +261,27 @@ impl KafkaProducerConfig {
         10_000
     }
 
-    #[inline]
     fn default_linger_ms() -> u32 {
         5
     }
 
-    #[inline]
     fn default_batch_num_messages() -> u32 {
         1000
     }
 
-    #[inline]
     fn default_batch_size_bytes() -> u32 {
         // 128 KiB
         128 * 1024
     }
 
-    #[inline]
     fn default_message_timeout_ms() -> u32 {
         30_000
     }
 
-    #[inline]
     fn default_request_timeout_ms() -> u32 {
         10_000
     }
 
-    #[inline]
     fn default_max_inflight() -> u32 {
         5
     }
@@ -320,7 +315,6 @@ pub enum KafkaCompression {
 }
 
 /// Default `true` helper for config toggles.
-#[inline]
 fn default_enabled_true() -> bool {
     true
 }
@@ -354,13 +348,13 @@ pub struct UplinkConfig {
     /// Producer settings for uplink publish.
     #[serde(default)]
     pub producer: KafkaProducerConfig,
-    #[serde(default = "EventUplink::default_device_connected")]
+    #[serde(default)]
     pub device_connected: EventUplink,
-    #[serde(default = "EventUplink::default_device_disconnected")]
+    #[serde(default)]
     pub device_disconnected: EventUplink,
-    #[serde(default = "EventUplink::default_telemetry")]
+    #[serde(default)]
     pub telemetry: EventUplink,
-    #[serde(default = "EventUplink::default_attributes")]
+    #[serde(default)]
     pub attributes: EventUplink,
 }
 
@@ -370,10 +364,10 @@ impl Default for UplinkConfig {
             enabled: true,
             outbound_queue_capacity: UplinkConfig::default_outbound_queue_capacity(),
             producer: KafkaProducerConfig::default(),
-            device_connected: EventUplink::default_device_connected(),
-            device_disconnected: EventUplink::default_device_disconnected(),
-            telemetry: EventUplink::default_telemetry(),
-            attributes: EventUplink::default_attributes(),
+            device_connected: EventUplink::default(),
+            device_disconnected: EventUplink::default(),
+            telemetry: EventUplink::default(),
+            attributes: EventUplink::default(),
         }
     }
 }
@@ -384,7 +378,6 @@ impl UplinkConfig {
     /// NOTE: This is a reasonable default for gateway workloads. Tune via config when:
     /// - you have many dynamic topics, or
     /// - the platform is temporarily slow and you want to absorb short bursts.
-    #[inline]
     fn default_outbound_queue_capacity() -> u32 {
         1024
     }
@@ -425,22 +418,6 @@ impl EventUplink {
 
     fn default_uplink_key() -> String {
         "{{device_id}}".to_string()
-    }
-
-    fn default_device_connected() -> Self {
-        Self::default()
-    }
-
-    fn default_device_disconnected() -> Self {
-        Self::default()
-    }
-
-    fn default_telemetry() -> Self {
-        Self::default()
-    }
-
-    fn default_attributes() -> Self {
-        Self::default()
     }
 }
 

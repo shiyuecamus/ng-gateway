@@ -14,13 +14,13 @@ use async_trait::async_trait;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::NorthwardError,
-    northward::NorthwardIngress,
+    northward::event_ingress::NorthwardEventSender,
     retry::{RetryController, RetryPolicy},
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
+
 use rdkafka::ClientConfig;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Kafka supervised session for a single attempt.
@@ -33,7 +33,7 @@ pub struct KafkaSession {
     shutdown_error: Option<String>,
     conn: KafkaConnectionConfig,
     downlink: Option<ConsumerPlan>,
-    events_tx: mpsc::Sender<NorthwardIngress>,
+    events_tx: NorthwardEventSender,
     retry_policy: RetryPolicy,
     app_id: i32,
 }
@@ -54,7 +54,7 @@ pub(super) struct KafkaSessionArgs {
     /// Optional pre-built downlink routing table.
     pub downlink: Option<ConsumerPlan>,
     /// Ingress for decoded downlink events and durable control receipts.
-    pub events_tx: mpsc::Sender<NorthwardIngress>,
+    pub events_tx: NorthwardEventSender,
     /// Original host domain used by the native consumer owner.
     pub original: ByteBudget,
     /// Retry policy for downlink consumer self-healing loop.

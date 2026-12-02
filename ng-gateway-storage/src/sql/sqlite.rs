@@ -1,15 +1,17 @@
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::settings::{NGDbConfig, Sqlite};
+use ng_gateway_domain::{
+    error::{NGError, NGResult},
+    settings::{NGDbConfig, Sqlite},
+};
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
 use sea_orm::{
     sqlx::{
         self,
         sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-        ConnectOptions,
+        ConnectOptions, Connection,
     },
     DatabaseConnection, SqlxSqliteConnector,
 };
-use std::time::Duration;
+use std::{future::poll_fn, task::Poll, time::Duration};
 #[cfg(unix)]
 use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 use tracing::{info, instrument, log::LevelFilter};
@@ -84,6 +86,19 @@ async fn connect_database(
         .acquire_timeout(Duration::from_millis(config.timeout))
         .idle_timeout(Duration::from_millis(config.idle_timeout))
         .max_lifetime(Duration::from_millis(config.max_lifetime))
+        .after_release(|connection, _| {
+            if connection.is_in_transaction() {
+                Box::pin(async move {
+                    // A rollback queued on drop precedes this ping. A session whose
+                    // tracked transaction survives both steps cannot be reused.
+                    connection.ping().await?;
+                    Ok(!connection.is_in_transaction())
+                })
+            } else {
+                // The captureless ready future does not allocate on clean returns.
+                Box::pin(poll_fn(|_| Poll::Ready(Ok(true))))
+            }
+        })
         .after_connect(|connection, _| Box::pin(async move {
             // This callback also runs when the pool replaces an expired connection.
             // A one-off PRAGMA through DatabaseConnection would only affect one member.
@@ -108,8 +123,7 @@ async fn connect_database(
 #[cfg(test)]
 mod tests {
     use super::{connect_database, init_db};
-    use ng_gateway_error::NGError;
-    use ng_gateway_models::settings::Sqlite;
+    use ng_gateway_domain::{error::NGError, settings::Sqlite};
     use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
     use sea_orm::sqlx::{self, sqlite::SqliteConnection};
     use std::time::Duration;

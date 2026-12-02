@@ -14,14 +14,16 @@ use super::{
     subscription::DownlinkSubscription,
 };
 use async_trait::async_trait;
+use ng_gateway_northward_codec::downlink::DownlinkRouteTable;
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryError},
     error::NorthwardError,
-    northward::{downlink::DownlinkRouteTable, NorthwardIngress},
+    northward::event_ingress::NorthwardEventSender,
     retry::{RetryController, RetryPolicy},
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
+
 use pulsar::{ConsumerMessageLimits, Pulsar};
 use std::sync::Arc;
 use tokio::{sync::mpsc, task::JoinSet};
@@ -38,7 +40,7 @@ pub struct PulsarSession {
     downlink_routes: Option<Arc<DownlinkRouteTable>>,
     downlink_limits: ConsumerMessageLimits,
     subscription_limits: SubscriptionLimits,
-    events_tx: mpsc::Sender<NorthwardIngress>,
+    events_tx: NorthwardEventSender,
     retry_policy: RetryPolicy,
     app_id: i32,
 }
@@ -63,7 +65,7 @@ pub(crate) struct PulsarSessionArgs {
     /// Validated physical discovery and queue policy for this attempt.
     pub subscription_limits: SubscriptionLimits,
     /// Event bus sender for decoded downlink events.
-    pub events_tx: mpsc::Sender<NorthwardIngress>,
+    pub events_tx: NorthwardEventSender,
     /// Retry policy for downlink consumer self-healing loop.
     pub retry_policy: RetryPolicy,
     /// Owning application id (used for logging / identifiers).

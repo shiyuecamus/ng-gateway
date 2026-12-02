@@ -1,17 +1,20 @@
 //! Original-domain multipart and single-certificate PEM ownership.
 
+use crate::response::{error::WebError, WebResult};
 use actix_multipart::Multipart;
-use actix_web::http::header::HeaderMap;
 use actix_web::{
     error::PayloadError,
-    http::{header, header::DispositionParam},
+    http::{
+        header,
+        header::{DispositionParam, HeaderMap},
+    },
     web,
 };
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
-use ng_gateway_error::{web::WebError, NGError, WebResult};
-use ng_gateway_models::domain::capability::{
-    preview::CertificatePreviewContract, ObservationPublication,
+use ng_gateway_domain::{
+    domain::capability::preview::CertificatePreviewContract, error::NGError,
+    ports::capability::ObservationPublication,
 };
 use ng_gateway_pki::pem::{Document, Limits, Role};
 use ng_gateway_runtime::admission::ByteLease;
@@ -39,8 +42,7 @@ impl Upload {
     fn new(capacity: usize, publication: &Arc<dyn ObservationPublication>) -> WebResult<Self> {
         publication.check().map_err(WebError::from)?;
         let credit = publication
-            .context()
-            .allocation_budget()
+            .host_budget()
             .reserve(capacity)
             .ok_or_else(exhausted)?;
         let mut upload = Self {
@@ -143,8 +145,7 @@ impl Upload {
             .and_then(|bytes| bytes.checked_add(256 * 1024))
             .ok_or_else(exhausted)?;
         let _scratch_credit = publication
-            .context()
-            .allocation_budget()
+            .host_budget()
             .reserve(scratch)
             .ok_or_else(exhausted)?;
         let bytes = Bytes::from_owner(raw);

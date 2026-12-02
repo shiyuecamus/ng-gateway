@@ -1,0 +1,15 @@
+{
+  "pure.rs": null,
+  "legacy.rs": {
+    "code": "E0599",
+    "line": 4,
+    "source": "SortOrder::Asc.into_sea_order()",
+    "message": "into_sea_order"
+  },
+  "orphan.rs": {
+    "code": "E0117",
+    "line": 4,
+    "source": "impl From<SortOrder> for Order",
+    "message": "types defined outside of the crate"
+  }
+}

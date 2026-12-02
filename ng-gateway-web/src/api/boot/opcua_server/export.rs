@@ -3,8 +3,8 @@
 use super::{
     ExportMetadata, MaterializedNode, OpcuaServerRuntimeSnapshot, OVERVIEW_FIELDS, POINT_HEADERS,
 };
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_models::settings::TemplateImport;
+use crate::response::{error::WebError, WebResult};
+use ng_gateway_domain::settings::TemplateImport;
 use serde::{
     de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
     Deserializer,

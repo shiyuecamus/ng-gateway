@@ -1,24 +1,26 @@
 //! Native SQLx Json<Parameters> remains the grammar and first-error oracle.
 //! No Value normalization, driver conversion, Action execution, or Gateway occurs.
 
-use super::super::receiver;
 use super::{
-    baseline,
+    super::receiver,
+    baseline, detail,
     fixture::{receiving, web_owner, Fixture, OwnedSystem, Seed, TestResult},
+    with_rows,
 };
-use crate::ingress::{input_error, owner::Owner};
+use crate::{
+    ingress::owner::Owner,
+    response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
+};
 use actix_web::{body::MessageBody, http::StatusCode, test, Responder, ResponseError};
-use ng_gateway_error::{storage::StorageError, web::WebError, WebResult};
-use ng_gateway_models::{
-    domain::action::ActionInfo,
-    web::{input::RequestInput, WebResponse},
+use ng_gateway_domain::{
+    domain::action::ActionInfo, ports::action::ActionRead, web::input::RequestInput,
 };
-use ng_gateway_repository::action::read::ActionSnapshot;
 use ng_gateway_runtime::{
     admission::ByteBudget,
     allocation::{Buffer, Shared},
 };
-use sea_orm::{sqlx, DatabaseConnection, DbErr, RuntimeErr};
+use ng_gateway_test_support::sqlite::database_cause;
+use sea_orm::{sqlx, DbErr, RuntimeErr};
 use serde_json::Value;
 use std::{io, mem::discriminant};
 
@@ -33,15 +35,6 @@ fn extra(member: &str) -> TestResult<String> {
     Ok(format!("[{prefix},{member}}}]"))
 }
 
-async fn detail(db: &DatabaseConnection, owner: &Shared<Owner>) -> WebResult<Reply> {
-    let input = receiving(owner).map_err(input_error)?;
-    let snapshot = ActionSnapshot::detail(db.clone(), 1, input.storage_credit())
-        .await
-        .map_err(receiver::failure)?
-        .ok_or_else(|| WebError::NotFound("ACTION".into()))?;
-    Ok(receiver::receive_detail(snapshot, input))
-}
-
 fn inner_error(reply: &Reply) -> TestResult<&WebError> {
     match &**reply {
         Err(error) => Ok(error),
@@ -51,7 +44,9 @@ fn inner_error(reply: &Reply) -> TestResult<&WebError> {
 
 fn database_error(reply: &Reply) -> TestResult<&DbErr> {
     match inner_error(reply)? {
-        WebError::StorageError(StorageError::DBError(error)) => Ok(error),
+        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
+            io::Error::other(format!("wrong native database cause: {error}")).into()
+        }),
         other => {
             Err(io::Error::other(format!("native database error changed class: {other}")).into())
         }
@@ -96,7 +91,7 @@ async fn compare(
     fixture.json(raw).await?;
     let expected = baseline::one(&fixture.db).await?;
     assert_eq!(expected.is_ok(), succeeds, "native oracle: {label}");
-    let reply = detail(&fixture.db, owner).await?;
+    let reply = detail(fixture, 1, owner).await?;
     match expected {
         Ok(expected) => {
             let actual = match &*reply {
@@ -331,18 +326,19 @@ async fn footprint_prepass_cannot_replace_native_ignored_values_first_errors_or_
     assert_eq!(json_error(&expected)?.line(), 3);
     let row_baseline = fixture.rows.used_bytes();
     let input = receiving(&owner)?;
-    let snapshot = ActionSnapshot::detail(fixture.db.clone(), 1, input.storage_credit())
-        .await?
-        .ok_or("Action fixture missing")?;
-    let pressure = occupy(&original)?;
-    let refused = receiver::receive_detail(snapshot, input);
+    let refused = with_rows(&fixture, ActionRead::Detail(1), input, |rows, input| {
+        let pressure = occupy(&original)?;
+        let reply = receiver::receive_detail(rows, input);
+        drop(pressure);
+        Ok(reply)
+    })
+    .await?;
     assert!(matches!(&*refused, Err(WebError::TooManyRequests)));
     drop(refused);
-    drop(pressure);
     assert_eq!(fixture.rows.used_bytes(), row_baseline);
     assert_eq!(original.used_bytes(), owner_baseline);
 
-    let reply = detail(&fixture.db, &owner).await?;
+    let reply = detail(&fixture, 1, &owner).await?;
     same_error(database_error(&reply)?, &expected)?;
     let diagnostic = json_error(database_error(&reply)?)?.to_string();
     assert!(reply.storage_credit().bytes() >= diagnostic.len());
@@ -352,7 +348,7 @@ async fn footprint_prepass_cannot_replace_native_ignored_values_first_errors_or_
     let request = test::TestRequest::get()
         .uri("/api/action/detail/1")
         .to_http_request();
-    let response = reply.respond_to(&request);
+    let response = reply.retain_response().respond_to(&request);
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let wire = response
         .into_body()

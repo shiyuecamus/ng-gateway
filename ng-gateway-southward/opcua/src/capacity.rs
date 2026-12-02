@@ -1,7 +1,7 @@
-use opcua_client::Session;
-use opcua_client::{services::Read, UARequest};
-use opcua_types::admission::shared::SharedDecoded;
-use opcua_types::{NodeId, ReadValueId, StatusCode, TimestampsToReturn, Variant};
+use opcua_client::{services::Read, Session, UARequest};
+use opcua_types::{
+    admission::shared::SharedDecoded, NodeId, ReadValueId, StatusCode, TimestampsToReturn, Variant,
+};
 use std::time::Instant;
 
 /// Unified, best-effort view of OPC UA server capabilities.
@@ -37,7 +37,6 @@ pub(super) struct ReadCapacity {
 }
 
 impl ReadCapacity {
-    #[inline]
     fn normalize(v: Option<u32>) -> Option<u32> {
         match v {
             Some(0) | None => None,
@@ -64,7 +63,6 @@ pub(super) struct SubscriptionCapacity {
 }
 
 impl SubscriptionCapacity {
-    #[inline]
     fn normalize(v: Option<u32>) -> Option<u32> {
         match v {
             Some(0) | None => None,
@@ -76,7 +74,6 @@ impl SubscriptionCapacity {
 /// Capacity variables are UInt32; a different native type is unknown evidence.
 ///
 /// Returns `None` if the variant cannot be represented as a non-negative u32.
-#[inline]
 fn variant_to_u32(v: &Variant) -> Option<u32> {
     match v {
         Variant::UInt32(x) => Some(*x),

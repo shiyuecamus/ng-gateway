@@ -1,0 +1,14 @@
+[
+  { "function": "direct", "flow": ["value", "direct"], "source": "Reading", "output": "Reading", "scalar_fields": [{"value":"u64"},{"value":"u64"}], "severity":"hard" },
+  { "function": "local_bytes", "flow": ["bytes", "binding"], "source": "Reading", "output": "Reading", "scalar_fields": [{"value":"u64"},{"value":"u64"}], "severity":"hard" },
+  { "function": "across_helpers", "flow": ["value", "direct"], "source": "Reading", "output": "Projection", "scalar_fields": [{"value":"u64"},{"value":"u64"}], "helpers": [["codec::encode"],["codec::decode"]], "severity":"hard" },
+  { "function": "different_scalars", "flow": ["text", "binding"], "source": "Reading", "output": "Narrowed", "scalar_fields": [{"value":"u64"},{"value":"u32"}], "severity":"review" },
+  { "function": "unrelated", "flow": null },
+  { "function": "shadowed", "flow": null },
+  { "function": "escapes", "flow": ["bytes", "binding"], "source": "Reading", "output": "Reading", "other_uses": 1, "scalar_fields": [{"value":"u64"},{"value":"u64"}], "severity":"review" },
+  { "function": "macro_escape", "flow": ["bytes", "binding"], "source": "Reading", "output": "Reading", "opaque_macros": true, "scalar_fields": [{"value":"u64"},{"value":"u64"}], "severity":"review" },
+  { "function": "normalize", "flow": ["value", "direct"], "source": "Normalized", "output": "Normalized", "type_has_serde_attributes": true, "severity":"review" },
+  { "function": "wire_output", "flow": null },
+  { "function": "wire_input", "flow": null },
+  { "function": "text_length", "flow": null }
+]

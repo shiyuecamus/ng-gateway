@@ -42,6 +42,62 @@ pub(crate) struct ReportActivation {
     pub projection: ReportProjection,
 }
 
+impl ReportActivation {
+    /// Apply the decoded response to the original per-source activation.
+    fn complete_action(
+        &mut self,
+        action: Action,
+        raw: &[u8],
+        codec_limits: mms::Limits,
+    ) -> DriverResult<()> {
+        let pdu = mms::decode(raw, codec_limits, &mut budget()?).map_err(error)?;
+        match (action, pdu) {
+            (
+                Action::ReadRcb,
+                mms::Pdu::Response {
+                    service: mms::Response::Read { results, .. },
+                    ..
+                },
+            ) => {
+                let [AccessResult::Success(value)] = results.as_slice() else {
+                    return Err(error("RCB readback did not return one value"));
+                };
+                let observed = self.layout.read(value).map_err(error)?;
+                self.activation.readback(&observed).map_err(error)
+            }
+            (
+                Action::WriteResv(_)
+                | Action::WriteResvTms(_)
+                | Action::WriteEntryId(_)
+                | Action::WriteTrgOps(_)
+                | Action::WriteRptEna(_),
+                mms::Pdu::Response {
+                    service: mms::Response::Write { results },
+                    ..
+                },
+            ) => {
+                let [result] = results.as_slice() else {
+                    return Err(error("RCB write result count differs from request"));
+                };
+                self.activation
+                    .write_result(matches!(result, mms::WriteResult::Success))
+                    .map_err(error)
+            }
+            (
+                Action::WriteResv(_)
+                | Action::WriteResvTms(_)
+                | Action::WriteEntryId(_)
+                | Action::WriteTrgOps(_)
+                | Action::WriteRptEna(_),
+                mms::Pdu::ConfirmedError { .. } | mms::Pdu::Reject(_),
+            ) => self.activation.write_result(false).map_err(error),
+            (_, other) => Err(error(format!(
+                "unexpected RCB activation response: {other:?}"
+            ))),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EarlyReports {
     pub frames: Vec<EarlyReport>,
@@ -249,60 +305,6 @@ pub(crate) fn source_index(
         .ok_or_else(|| error("MMS report RptID is not engineered"))
 }
 
-fn complete_action(
-    setup: &mut ReportActivation,
-    action: Action,
-    raw: &[u8],
-    codec_limits: mms::Limits,
-) -> DriverResult<()> {
-    let pdu = mms::decode(raw, codec_limits, &mut budget()?).map_err(error)?;
-    match (action, pdu) {
-        (
-            Action::ReadRcb,
-            mms::Pdu::Response {
-                service: mms::Response::Read { results, .. },
-                ..
-            },
-        ) => {
-            let [AccessResult::Success(value)] = results.as_slice() else {
-                return Err(error("RCB readback did not return one value"));
-            };
-            let observed = setup.layout.read(value).map_err(error)?;
-            setup.activation.readback(&observed).map_err(error)
-        }
-        (
-            Action::WriteResv(_)
-            | Action::WriteResvTms(_)
-            | Action::WriteEntryId(_)
-            | Action::WriteTrgOps(_)
-            | Action::WriteRptEna(_),
-            mms::Pdu::Response {
-                service: mms::Response::Write { results },
-                ..
-            },
-        ) => {
-            let [result] = results.as_slice() else {
-                return Err(error("RCB write result count differs from request"));
-            };
-            setup
-                .activation
-                .write_result(matches!(result, mms::WriteResult::Success))
-                .map_err(error)
-        }
-        (
-            Action::WriteResv(_)
-            | Action::WriteResvTms(_)
-            | Action::WriteEntryId(_)
-            | Action::WriteTrgOps(_)
-            | Action::WriteRptEna(_),
-            mms::Pdu::ConfirmedError { .. } | mms::Pdu::Reject(_),
-        ) => setup.activation.write_result(false).map_err(error),
-        (_, other) => Err(error(format!(
-            "unexpected RCB activation response: {other:?}"
-        ))),
-    }
-}
-
 enum ExchangeEvent {
     Received(DriverResult<(Bytes, ng_proto_iec61850::asn1::DecodeBudget)>),
     Written(DriverResult<WriteStep>),
@@ -435,7 +437,7 @@ pub(crate) async fn activate(
                 }
             }
             let raw = response.ok_or_else(|| error("RCB activation lost its response"))?;
-            complete_action(&mut setups[source_index], action, &raw, link.codec_limits())?;
+            setups[source_index].complete_action(action, &raw, link.codec_limits())?;
             if Instant::now() >= deadline {
                 return Err(error("RCB activation response exceeded its deadline"));
             }

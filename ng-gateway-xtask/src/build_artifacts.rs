@@ -431,7 +431,9 @@ impl Drop for BuildProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::build_cohort::{BuildPublication, PublishedBuild};
+    use crate::build_cohort::{BuildPublication, CohortKind, PublishedBuild};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::{
         env,
         sync::atomic::{AtomicU64, Ordering},
@@ -516,7 +518,8 @@ mod tests {
 
         /// Run publication while holding the same lock as the build command.
         fn publish(&self) -> Result<PublishedBuild> {
-            BuildPublication::begin(&self.inputs.target_directory)?.publish(self.output()?, false)
+            BuildPublication::begin(&self.inputs.target_directory)?
+                .publish(self.output()?, CohortKind::Full)
         }
 
         /// Read the selected full cohort through the production resolver.
@@ -525,7 +528,7 @@ mod tests {
                 &self.inputs.target_directory,
                 "release",
                 Some("aarch64-unknown-linux-gnu"),
-                false,
+                CohortKind::Full,
             )
         }
 
@@ -584,7 +587,6 @@ mod tests {
         assert!(!fixture.directory().join(BuildManifest::FILENAME).exists());
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let mode = |name| {
                 fs::metadata(initial.directory.join(name))
                     .map(|meta| meta.permissions().mode() & 0o7777)
@@ -638,12 +640,15 @@ mod tests {
         for message in fixture.messages(false) {
             events.observe(&message, &expected)?;
         }
-        let host = publisher.publish(events.complete(&fixture.inputs, &expected, false)?, true)?;
+        let host = publisher.publish(
+            events.complete(&fixture.inputs, &expected, false)?,
+            CohortKind::Host,
+        )?;
         let selected = PublishedBuild::current(
             &fixture.inputs.target_directory,
             "release",
             Some("aarch64-unknown-linux-gnu"),
-            true,
+            CohortKind::Host,
         )?;
         assert_eq!(selected.directory, host.directory);
         assert_eq!(selected.manifest.artifacts.len(), 1);
@@ -665,7 +670,7 @@ mod tests {
             b"changed while open",
         )?;
         let error = publisher
-            .publish(output, false)
+            .publish(output, CohortKind::Full)
             .err()
             .context("Changed payload was published")?;
         assert!(error

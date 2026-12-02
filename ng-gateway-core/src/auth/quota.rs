@@ -1,6 +1,6 @@
 //! Original authentication job and crypto slot observations.
 
-use ng_gateway_models::domain::resource_quota::QuotaUsage;
+use ng_gateway_domain::domain::resource_quota::QuotaUsage;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;

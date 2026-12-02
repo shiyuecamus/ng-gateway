@@ -1,92 +1,116 @@
 //! Authentication endpoints delegate to the single host-owned session authority.
-use crate::ingress::RequestJson;
-use crate::{middleware::RequestContext, rbac::authenticated, streams::Endpoint, AppState};
+use crate::{
+    ingress::RequestJson,
+    middleware::RequestContext,
+    rbac::authenticated,
+    response::{
+        error::{json_response, output_failure, WebError},
+        WebResponse, WebResult,
+    },
+    ManagementServices,
+};
 use actix_web::{
     http::{header, Method},
     web, HttpRequest, HttpResponse,
 };
-use ng_gateway_common::permission::NGPermChecker;
-use ng_gateway_error::web::{json_response, output_failure};
-use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
-use ng_gateway_models::web::input::RequestInput;
-use ng_gateway_models::{domain::auth::LoginRequest, web::WebResponse, PermChecker};
+use ng_gateway_contracts::management::identity::{
+    AuthLoginRequest, AuthLoginView, AuthPasswordRequest, AuthPasswordView, AuthTicketRequest,
+};
+use ng_gateway_domain::{
+    domain::auth::LoginAttempt, error::rbac::RBACError, web::input::RequestInput, PermChecker,
+};
 use ng_gateway_runtime::admission::output::Output;
-use serde::Deserialize;
-use std::sync::Arc;
 
 pub(super) const ROUTER_PREFIX: &str = "/auth";
 
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route("/ws-ticket", web::post().to(ws_ticket))
-        .route("/logout", web::post().to(logout))
-        .route("/password", web::put().to(change_password));
+    cfg.route(
+        "/ws-ticket",
+        web::post().to(crate::response::handler::RetainedHandler(ws_ticket)),
+    )
+    .route("/logout", web::post().to(logout))
+    .route(
+        "/password",
+        web::put().to(crate::response::handler::RetainedHandler(change_password)),
+    );
 }
 
 pub(crate) async fn init_rbac_rules(
     prefix: &str,
-    checker: &NGPermChecker,
+    checker: &dyn PermChecker,
 ) -> WebResult<(), RBACError> {
     checker
         .register(
             Method::POST,
             format!("{prefix}/auth/ws-ticket"),
-            authenticated(),
+            Box::new(authenticated()),
         )
         .await?;
     checker
         .register(
             Method::POST,
             format!("{prefix}/auth/logout"),
-            authenticated(),
+            Box::new(authenticated()),
         )
         .await?;
     checker
         .register(
             Method::PUT,
             format!("{prefix}/auth/password"),
-            authenticated(),
+            Box::new(authenticated()),
         )
         .await?;
     Ok(())
 }
 
 pub async fn login(
-    req: RequestJson<LoginRequest>,
-    state: web::Data<Arc<AppState>>,
+    req: RequestJson<AuthLoginRequest>,
+    state: web::Data<ManagementServices>,
 ) -> RequestInput<WebResult<HttpResponse>> {
     state
-        .gateway
-        .authentication()
-        .login(req.into_inner())
+        .authentication
+        .login(req.into_inner().map(|request| LoginAttempt {
+            request_id: request.request_id,
+            username: request.username,
+            password: request.password,
+        }))
         .await
         .map(|result| {
             result
-                .map(|value| private_json(WebResponse::ok(value)))
+                .map(|value| {
+                    private_json(WebResponse::ok(AuthLoginView {
+                        must_change_password: value.must_change_password,
+                        jti: value.jti,
+                        sub: value.sub,
+                        iss: value.iss,
+                        aud: value.aud,
+                        exp: value.exp,
+                        nbf: value.nbf,
+                        iat: value.iat,
+                        user_id: value.user_id,
+                        username: value.username,
+                        token: value.token,
+                        access_token_expire: value.access_token_expire,
+                    }))
+                })
                 .map_err(WebError::from)
         })
 }
 
 async fn logout(
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<WebResponse<bool>> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    state.gateway.authentication().logout(&principal).await?;
+    state.authentication.logout(&principal).await?;
     Ok(WebResponse::ok(true))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PasswordChange {
-    old_password: String,
-    new_password: String,
 }
 
 async fn change_password(
     context: RequestContext,
-    req: RequestJson<PasswordChange>,
-    state: web::Data<Arc<AppState>>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+    req: RequestJson<AuthPasswordRequest>,
+    state: web::Data<ManagementServices>,
+) -> RequestInput<WebResult<WebResponse<AuthPasswordView>>> {
     let input = req
         .into_inner()
         .map(|value| (value.old_password, value.new_password));
@@ -95,28 +119,21 @@ async fn change_password(
         None => return input.map(|_| Err(WebError::Unauthorized)),
     };
     state
-        .gateway
-        .authentication()
+        .authentication
         .change_password(&principal, input)
         .await
         .map(|result| {
             result
-                .map(|()| WebResponse::ok(true))
+                .map(|()| WebResponse::ok(AuthPasswordView(true)))
                 .map_err(WebError::from)
         })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TicketRequest {
-    endpoint: Endpoint,
 }
 
 async fn ws_ticket(
     request: HttpRequest,
     context: RequestContext,
-    payload: RequestJson<TicketRequest>,
-    state: web::Data<Arc<AppState>>,
+    payload: RequestJson<AuthTicketRequest>,
+    state: web::Data<ManagementServices>,
 ) -> RequestInput<WebResult<HttpResponse>> {
     payload
         .into_inner()
@@ -127,8 +144,8 @@ async fn ws_ticket(
                 .streams
                 .issue(
                     &principal,
-                    &state.gateway.authentication(),
-                    payload.endpoint,
+                    &state.authentication,
+                    payload.endpoint.into(),
                     origin,
                 )
                 .await?;
@@ -136,14 +153,6 @@ async fn ws_ticket(
         })
         .await
 }
-
-decode_json_object!(PasswordChange, true, {
-    F0 / old_password: String => "oldPassword", plain, { return Err(serde::de::Error::custom("missing JSON field")); }, { return Err(serde::de::Error::custom("missing JSON field")); };
-    F1 / new_password: String => "newPassword", plain, { return Err(serde::de::Error::custom("missing JSON field")); }, { return Err(serde::de::Error::custom("missing JSON field")); };
-});
-decode_json_object!(TicketRequest, true, {
-    F0 / endpoint: crate::streams::Endpoint => "endpoint", plain, { return Err(serde::de::Error::custom("missing JSON field")); }, { return Err(serde::de::Error::custom("missing JSON field")); };
-});
 
 /// Private authentication output shares original admission and always disables caching.
 fn private_json<T: serde::Serialize>(value: T) -> HttpResponse {

@@ -6,38 +6,45 @@ mod quota;
 mod rate;
 mod session_quota;
 #[cfg(test)]
-#[path = "../../tests/unit/auth/mod.rs"]
+#[path = "../../tests/unit/auth.rs"]
 pub(crate) mod tests;
 
+use self::{
+    quota::{AuthPermit, AuthQuota, Lane},
+    session_quota::SessionQuota,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use ng_gateway_error::auth::AuthError;
-use ng_gateway_models::web::input::RequestInput;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     authentication::{
         AuthenticatedPrincipal, AuthenticatedSessionLease, AuthenticationAuthority,
         AuthorizationDecision, ControlAuthorizationLease, DispatchAuthorization, IdentityMutation,
         Permission,
     },
     domain::{
-        auth::{Claims, LoginRequest, LoginResponse},
+        auth::{Claims, LoginAttempt, LoginOutcome},
         auth_session::{SessionLimits, SessionRegistration},
+        resource_quota::{
+            auth_admission::AuthAdmissionQuotaSnapshot,
+            authorization_policy::AuthorizationPolicyQuotaSnapshot,
+            login_admission::LoginAdmissionQuotaSnapshot,
+            session_admission::{ActiveSessionQuotaSample, SessionAdmissionQuotaSnapshot},
+            QuotaAmount,
+        },
     },
+    error::auth::AuthError,
+    ports::authentication::AuthenticationStore,
     settings::{
         Authentication, AuthorizationPolicyQuotaLimits, Jwt, NGDbConfig,
         SessionAdmissionQuotaLimits, Settings,
     },
+    web::input::RequestInput,
 };
-use ng_gateway_repository::{
-    auth_identity::AuthIdentityRepository, auth_session::AuthSessionRepository as Sessions,
-};
-use ng_gateway_runtime::{
-    admission::{task::TaskSet, ByteBudget},
-    cancellation::Authority,
-};
+use ng_gateway_native::budget::HostBudgetProvider;
+use ng_gateway_runtime::admission::{task::TaskSet, ByteBudget};
+use ng_gateway_sdk::{admission::ByteBudget as SessionBudget, cancellation::Authority};
 use policy::{PolicyLimit, PolicyQuota, PolicySnapshot};
-use sea_orm::DatabaseConnection;
 use std::{
     collections::HashMap,
     future::Future,
@@ -68,21 +75,12 @@ impl Drop for Keys {
     }
 }
 
-use self::quota::{AuthPermit, AuthQuota, Lane};
-use self::session_quota::SessionQuota;
-use ng_gateway_models::domain::resource_quota::{
-    auth_admission::AuthAdmissionQuotaSnapshot,
-    authorization_policy::AuthorizationPolicyQuotaSnapshot,
-    login_admission::LoginAdmissionQuotaSnapshot,
-    session_admission::{ActiveSessionQuotaSample, SessionAdmissionQuotaSnapshot},
-    QuotaAmount,
-};
-
 struct Inner {
-    db: DatabaseConnection,
+    store: Arc<dyn AuthenticationStore>,
     host_runtime: Handle,
-    /// Existing process admission owns each registered session cancellation root.
     original_runtime: ByteBudget,
+    /// The existing process admission pays for each registered session cancellation root.
+    session_budget: SessionBudget,
     jwt: Jwt,
     limits: Authentication,
     keys: OnceLock<Keys>,
@@ -112,7 +110,7 @@ pub(crate) struct AuthenticationService {
 
 impl AuthenticationService {
     pub(crate) async fn new(
-        db: DatabaseConnection,
+        store: Arc<dyn AuthenticationStore>,
         settings: &Settings,
         host_runtime: Handle,
         original_runtime: ByteBudget,
@@ -137,11 +135,14 @@ impl AuthenticationService {
         let (events, _) = watch::channel(0);
         let jobs = TaskSet::new(&original_runtime, settings.web.authentication.max_pending)
             .map_err(|_| AuthError::Capacity)?;
+        let session_budget =
+            HostBudgetProvider::retained_sdk(&original_runtime).map_err(|_| AuthError::Capacity)?;
         let service = Arc::new(Self {
             inner: Arc::new(Inner {
-                db,
+                store,
                 host_runtime,
                 original_runtime,
+                session_budget,
                 jwt: settings.web.jwt.clone(),
                 limits: settings.web.authentication.clone(),
                 keys: OnceLock::new(),
@@ -170,18 +171,18 @@ impl AuthenticationService {
         });
         let initialize = Arc::clone(&service);
         service.owned(async move {
-            let credential = Sessions::bootstrap_credential(&initialize.inner.db).await?;
-            let installation_id = Sessions::boot_installation_id(&initialize.inner.db).await?;
+            let credential = initialize.inner.store.bootstrap_credential().await?;
+            let installation_id = initialize.inner.store.boot_installation_id().await?;
             // A single admitted initialization owns this blocking job and its file lock.
             let material = tokio::task::spawn_blocking(move || bootstrap::prepare(&directory, external_key.as_deref(), installation_id, credential))
                 .await.map_err(|error| AuthError::Unavailable(format!("identity initializer did not complete: {error}")))??;
             if let Some((user_id, old_hash, new_hash)) = &material.bootstrap_update {
-                if !Sessions::install_bootstrap_hash(&initialize.inner.db, *user_id, old_hash, new_hash).await? {
+                if !initialize.inner.store.install_bootstrap_hash(*user_id, old_hash, new_hash).await? {
                     return Err(AuthError::Unavailable("administrator credential changed during bootstrap".into()));
                 }
                 tracing::info!(path = %material.bootstrap_file.display(), "One-time administrator credentials are stored in the private identity directory");
             }
-            Sessions::bind_signing_identity(&initialize.inner.db, &ng_gateway_utils::hash::sha256_hex(&material.key)).await?;
+            initialize.inner.store.bind_signing_identity(&ng_gateway_utils::hash::sha256_hex(&material.key)).await?;
             initialize.inner.keys.set(Keys { ownership: Some(material.ownership), encoding: EncodingKey::from_secret(&material.key), decoding: DecodingKey::from_secret(&material.key), dummy_hash: material.dummy_hash })
                 .map_err(|_| AuthError::Unavailable("identity was initialized more than once".into()))?;
             initialize.refresh().await
@@ -294,11 +295,11 @@ impl AuthenticationService {
     pub(crate) fn validate_registry_capacity(
         &self,
         max_pending: usize,
-    ) -> ng_gateway_error::NGResult<()> {
+    ) -> ng_gateway_domain::error::NGResult<()> {
         let slots = TaskSet::<()>::storage_bytes(max_pending)?;
         if slots.saturating_add(ByteBudget::control_bytes()?) > self.inner.original_runtime.limit()
         {
-            return Err(ng_gateway_error::NGError::ConfigurationError(
+            return Err(ng_gateway_domain::error::NGError::ConfigurationError(
                 "Authentication job registry cannot fit the process runtime storage limit".into(),
             ));
         }
@@ -353,7 +354,7 @@ impl AuthenticationService {
         }
         self.inner
             .session_quota
-            .active_sessions(&self.inner.db, self.inner.limits.max_sessions)
+            .active_sessions(self.inner.store.as_ref(), self.inner.limits.max_sessions)
             .await
     }
 
@@ -544,14 +545,16 @@ impl AuthenticationService {
         for lease in live {
             let id = Uuid::parse_str(&lease.principal.claims.jti)
                 .map_err(|_| AuthError::InvalidSession)?;
-            let current = Sessions::validate(
-                &self.inner.db,
-                id,
-                principal_id(&lease.principal.claims)?,
-                lease.principal.claims.exp,
-                Utc::now().timestamp(),
-            )
-            .await;
+            let current = self
+                .inner
+                .store
+                .validate(
+                    id,
+                    principal_id(&lease.principal.claims)?,
+                    lease.principal.claims.exp,
+                    Utc::now().timestamp(),
+                )
+                .await;
             if !matches!(&current, Ok(Some(session)) if session.credential_generation == lease.principal.credential_generation && session.bootstrap_required == lease.principal.bootstrap_required)
             {
                 lease.cancellation.cancel();
@@ -597,24 +600,25 @@ impl AuthenticationService {
 
     async fn load_policy(&self) -> Result<Arc<PolicySnapshot>, AuthError> {
         let mut current = self.inner.policy.lock().await;
-        let revision = Sessions::policy_revision(&self.inner.db).await?;
+        let revision = self.inner.store.policy_revision().await?;
         let next = match current
             .as_ref()
             .filter(|snapshot| snapshot.revision == revision)
         {
             Some(snapshot) => Arc::clone(snapshot),
             None => Arc::new(PolicySnapshot::new(
-                Sessions::authorization_snapshot(
-                    &self.inner.db,
-                    self.inner.limits.max_policy_entries,
-                    self.inner.limits.max_policy_bytes,
-                )
-                .await
-                .inspect_err(|error| {
-                    if matches!(error, AuthError::Capacity) {
-                        self.inner.policy_quota.refuse(PolicyLimit::GraphLoad);
-                    }
-                })?,
+                self.inner
+                    .store
+                    .authorization_snapshot(
+                        self.inner.limits.max_policy_entries,
+                        self.inner.limits.max_policy_bytes,
+                    )
+                    .await
+                    .inspect_err(|error| {
+                        if matches!(error, AuthError::Capacity) {
+                            self.inner.policy_quota.refuse(PolicyLimit::GraphLoad);
+                        }
+                    })?,
             )?),
         };
         let mut controls = self.inner.controls.lock().map_err(|_| unavailable())?;
@@ -646,10 +650,10 @@ impl AuthenticationService {
 
     async fn login_inner(
         &self,
-        request: LoginRequest,
+        request: LoginAttempt,
         deadline: Instant,
         retained: &RequestInput<()>,
-    ) -> Result<LoginResponse, AuthError> {
+    ) -> Result<LoginOutcome, AuthError> {
         let username = request.username.ok_or(AuthError::InvalidRequest)?;
         let password = request.password.ok_or(AuthError::InvalidRequest)?;
         if request.request_id.is_nil()
@@ -661,7 +665,7 @@ impl AuthenticationService {
         {
             return Err(AuthError::InvalidRequest);
         }
-        let credential = Sessions::credential(&self.inner.db, &username).await?;
+        let credential = self.inner.store.credential(&username).await?;
         let keys = self.inner.keys.get().ok_or_else(unavailable)?;
         let hash = credential.as_ref().map_or_else(
             || keys.dummy_hash.clone(),
@@ -678,19 +682,21 @@ impl AuthenticationService {
         let expires_at = now
             .checked_add(self.inner.jwt.ttl_seconds)
             .ok_or(AuthError::InvalidRequest)?;
-        let issued = Sessions::issue(
-            &self.inner.db,
-            SessionRegistration {
-                session_id: Uuid::new_v4(),
-                request_id: request.request_id,
-                user_id: credential.user_id,
-                verified_password_hash: credential.password_hash,
-                now,
-                expires_at,
-            },
-            &self.session_limits(),
-        )
-        .await?;
+        let issued = self
+            .inner
+            .store
+            .issue(
+                SessionRegistration {
+                    session_id: Uuid::new_v4(),
+                    request_id: request.request_id,
+                    user_id: credential.user_id,
+                    verified_password_hash: credential.password_hash,
+                    now,
+                    expires_at,
+                },
+                &self.session_limits(),
+            )
+            .await?;
         let session = self.inner.session_quota.resolve(issued)?;
         if Instant::now() >= deadline {
             return Err(AuthError::Capacity);
@@ -709,7 +715,7 @@ impl AuthenticationService {
         };
         let token = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &keys.encoding)
             .map_err(|_| unavailable())?;
-        Ok(LoginResponse {
+        Ok(LoginOutcome {
             must_change_password: session.bootstrap_required,
             jti: claims.jti,
             sub: claims.sub,
@@ -730,8 +736,8 @@ impl AuthenticationService {
 impl AuthenticationAuthority for AuthenticationService {
     async fn login(
         &self,
-        request: RequestInput<LoginRequest>,
-    ) -> RequestInput<Result<LoginResponse, AuthError>> {
+        request: RequestInput<LoginAttempt>,
+    ) -> RequestInput<Result<LoginOutcome, AuthError>> {
         let admission = self
             .inner
             .login_admission
@@ -772,15 +778,12 @@ impl AuthenticationAuthority for AuthenticationService {
             .claims;
         let user_id = principal_id(&claims)?;
         let id = Uuid::parse_str(&claims.jti).map_err(|_| AuthError::InvalidSession)?;
-        let session = Sessions::validate(
-            &self.inner.db,
-            id,
-            user_id,
-            claims.exp,
-            Utc::now().timestamp(),
-        )
-        .await?
-        .ok_or(AuthError::InvalidSession)?;
+        let session = self
+            .inner
+            .store
+            .validate(id, user_id, claims.exp, Utc::now().timestamp())
+            .await?
+            .ok_or(AuthError::InvalidSession)?;
         if claims.iat != session.created_at || claims.nbf != session.created_at {
             return Err(AuthError::InvalidSession);
         }
@@ -800,8 +803,11 @@ impl AuthenticationAuthority for AuthenticationService {
         let service = self.clone();
         self.owned(async move {
             let session_guard = service.inner.session_gate.lock().await;
-            let result =
-                Sessions::revoke(&service.inner.db, id, user_id, Utc::now().timestamp()).await;
+            let result = service
+                .inner
+                .store
+                .revoke(id, user_id, Utc::now().timestamp())
+                .await;
             if let Some(lease) = service
                 .inner
                 .sessions
@@ -846,14 +852,14 @@ impl AuthenticationAuthority for AuthenticationService {
         let username = claims.username.clone();
         let service = self.clone();
         self.owned_input(passwords, move |(old_password, new_password), retained, deadline| async move {
-            let credential = Sessions::credential(&service.inner.db, &username).await?.filter(|credential| credential.user_id == user_id && credential.generation == generation).ok_or(AuthError::InvalidSession)?;
+            let credential = service.inner.store.credential(&username).await?.filter(|credential| credential.user_id == user_id && credential.generation == generation).ok_or(AuthError::InvalidSession)?;
             if !service.verify_password(old_password, credential.password_hash.clone(), deadline, retained.context()).await? { return Err(AuthError::InvalidCredentials); }
             let hash = service.hash_password(new_password, deadline, retained.context()).await?;
             let session_guard = service.inner.session_gate.lock().await;
             let session_id = Uuid::parse_str(&principal_copy.claims.jti).map_err(|_| AuthError::InvalidSession)?;
-            Sessions::validate(&service.inner.db, session_id, user_id, principal_copy.claims.exp, Utc::now().timestamp()).await?.ok_or(AuthError::InvalidSession)?;
+            service.inner.store.validate(session_id, user_id, principal_copy.claims.exp, Utc::now().timestamp()).await?.ok_or(AuthError::InvalidSession)?;
             retained.check().map_err(|_| AuthError::Capacity)?;
-            let result = Sessions::change_password(&service.inner.db, user_id, &credential.password_hash, &hash, generation).await;
+            let result = service.inner.store.change_password(user_id, &credential.password_hash, &hash, generation).await;
             let refreshed = service.refresh_live().await;
             result?; refreshed?;
             if user_id == 1 {
@@ -908,20 +914,22 @@ impl AuthenticationAuthority for AuthenticationService {
                     return Err(AuthError::Capacity);
                 }
                 retained.check().map_err(|_| AuthError::Capacity)?;
-                let result = AuthIdentityRepository::apply(
-                    &service.inner.db,
-                    &principal,
-                    decision.policy_revision,
-                    mutation,
-                    service.inner.limits.max_policy_entries,
-                    service.inner.limits.max_policy_bytes,
-                )
-                .await
-                .inspect_err(|error| {
-                    if matches!(error, AuthError::Capacity) {
-                        service.inner.policy_quota.refuse(PolicyLimit::GraphWrite);
-                    }
-                });
+                let result = service
+                    .inner
+                    .store
+                    .apply_identity(
+                        &principal,
+                        decision.policy_revision,
+                        mutation,
+                        service.inner.limits.max_policy_entries,
+                        service.inner.limits.max_policy_bytes,
+                    )
+                    .await
+                    .inspect_err(|error| {
+                        if matches!(error, AuthError::Capacity) {
+                            service.inner.policy_quota.refuse(PolicyLimit::GraphWrite);
+                        }
+                    });
                 // Even an uncertain commit cannot leave live authority based on an old snapshot.
                 let refreshed = service.refresh_live().await;
                 result?;
@@ -961,13 +969,10 @@ impl AuthenticationAuthority for AuthenticationService {
         .await;
         #[cfg(not(all(test, target_os = "macos")))]
         let session_guard = self.inner.session_gate.lock().await;
-        let validation = Sessions::validate(
-            &self.inner.db,
-            id,
-            user_id,
-            claims.exp,
-            Utc::now().timestamp(),
-        );
+        let validation = self
+            .inner
+            .store
+            .validate(id, user_id, claims.exp, Utc::now().timestamp());
         #[cfg(all(test, target_os = "macos"))]
         let current =
             crate::capability::cold_allocation_tests::in_phase("Auth.session.validate", validation)
@@ -998,7 +1003,7 @@ impl AuthenticationAuthority for AuthenticationService {
         }
         let lease = Arc::new(AuthenticatedSessionLease {
             principal: principal.clone(),
-            cancellation: Authority::new(self.inner.original_runtime.clone())
+            cancellation: Authority::new(self.inner.session_budget.clone())
                 .inspect_err(|_| self.inner.session_quota.refuse_lease_backing())
                 .map_err(|_| AuthError::Capacity)?,
         });
@@ -1020,15 +1025,17 @@ impl AuthenticationAuthority for AuthenticationService {
         // The gate also orders credential mutations against lease registration.
         let session_guard = self.inner.session_gate.lock().await;
         let id = Uuid::parse_str(&principal.claims.jti).map_err(|_| AuthError::InvalidSession)?;
-        let session = Sessions::validate(
-            &self.inner.db,
-            id,
-            principal.user_id,
-            principal.claims.exp,
-            Utc::now().timestamp(),
-        )
-        .await?
-        .ok_or(AuthError::InvalidSession)?;
+        let session = self
+            .inner
+            .store
+            .validate(
+                id,
+                principal.user_id,
+                principal.claims.exp,
+                Utc::now().timestamp(),
+            )
+            .await?
+            .ok_or(AuthError::InvalidSession)?;
         if session.credential_generation != principal.credential_generation
             || session.bootstrap_required
         {

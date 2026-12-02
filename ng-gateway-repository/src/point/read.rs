@@ -1,14 +1,23 @@
 //! Complete point projections retain native rows, query text, and argument receipts.
 
+use crate::persistence::integer_enum::{
+    AccessMode as StoredAccessMode, DataPointType as StoredDataPointType,
+    DataType as StoredDataType,
+};
 use futures_util::StreamExt;
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{
         common::{SortOrder, SortParams},
-        point::PointPageParams,
+        point::PointPageQuery,
     },
     enums::common::{AccessMode, DataPointType, DataType},
+    error::storage::StorageError,
+    ports::topology::{
+        PointFields, PointRows, TopologyJsonDecoder, TopologyJsonError, TopologyPageBounds,
+        TopologyReadError,
+    },
 };
+use ng_gateway_models::query::PageWindowError;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
@@ -31,21 +40,21 @@ const COUNT: &str = "SELECT COUNT(*) FROM point";
 
 /// Preserve native storage errors separately from capacity and invalid paging.
 #[derive(Debug, thiserror::Error)]
-pub enum ReadError {
+pub(crate) enum ReadError {
     /// Original query, acquisition or field error.
     #[error(transparent)]
     Storage(#[from] StorageError),
     /// Actual receiving or native parameter backing exceeded the original domain.
     #[error("point receiving capacity exhausted")]
     Capacity,
-    /// Named repair for zero paging or a SQLite signed offset overflow.
-    #[error("page and pageSize must be positive and their offset must fit SQLite")]
-    InvalidPage,
+    /// The observed count cannot be represented by the page metadata.
+    #[error(transparent)]
+    PageCount(#[from] PageWindowError),
 }
 
 impl From<DbErr> for ReadError {
     fn from(error: DbErr) -> Self {
-        Self::Storage(error.into())
+        Self::Storage(StorageError::database(error))
     }
 }
 
@@ -103,7 +112,7 @@ fn required<T>(value: Option<T>, column: &str) -> Result<T, ReadError> {
 }
 
 /// The first fourteen original field attempts, retaining required NULL until JSON.
-pub struct PointPrefix<'a> {
+struct PointPrefix<'a> {
     /// Point identity.
     pub id: Option<i32>,
     /// Owning device identity.
@@ -134,43 +143,9 @@ pub struct PointPrefix<'a> {
     pub transform_negate: Option<bool>,
 }
 
-/// All fifteen resolved fields; Web only copies the borrowed text after admission.
-pub struct PointFields<'a> {
-    /// Point identity.
-    pub id: i32,
-    /// Owning device identity.
-    pub device_id: i32,
-    /// Borrowed point name.
-    pub name: &'a str,
-    /// Borrowed point key.
-    pub key: &'a str,
-    /// Original point type decoder result.
-    pub r#type: DataPointType,
-    /// Original data type decoder result.
-    pub data_type: DataType,
-    /// Original access mode decoder result.
-    pub access_mode: AccessMode,
-    /// Original nullable unit.
-    pub unit: Option<&'a str>,
-    /// Original nullable minimum.
-    pub min_value: Option<f64>,
-    /// Original nullable maximum.
-    pub max_value: Option<f64>,
-    /// Original nullable transform data type.
-    pub transform_data_type: Option<DataType>,
-    /// Original nullable transform scale.
-    pub transform_scale: Option<f64>,
-    /// Original nullable transform offset.
-    pub transform_offset: Option<f64>,
-    /// Original required transform negation flag.
-    pub transform_negate: bool,
-    /// Required JSON; a JSON null is a value, unlike SQL NULL.
-    pub driver_config: serde_json::Value,
-}
-
 impl<'a> PointPrefix<'a> {
     /// Resolve required NULL in original field order after the final JSON attempt.
-    pub fn finish(
+    fn finish(
         self,
         driver_config: Option<serde_json::Value>,
     ) -> Result<PointFields<'a>, ReadError> {
@@ -195,19 +170,19 @@ impl<'a> PointPrefix<'a> {
 }
 
 /// Borrow one complete selected native row without exposing SQLx to Web.
-pub struct PointRow<'a>(&'a QueryResult);
+struct PointRow<'a>(&'a QueryResult);
 
-impl PointRow<'_> {
+impl<'a> PointRow<'a> {
     /// Attempt all pre-JSON fields in the original derive's declaration order.
-    pub fn prefix(&self) -> Result<PointPrefix<'_>, ReadError> {
+    fn prefix(&self) -> Result<PointPrefix<'a>, ReadError> {
         Ok(PointPrefix {
             id: deferred(self.0, "id")?,
             device_id: deferred(self.0, "device_id")?,
             name: text(self.0, "name")?,
             key: text(self.0, "key")?,
-            r#type: deferred(self.0, "type")?,
-            data_type: deferred(self.0, "data_type")?,
-            access_mode: deferred(self.0, "access_mode")?,
+            r#type: deferred::<StoredDataPointType>(self.0, "type")?.map(Into::into),
+            data_type: deferred::<StoredDataType>(self.0, "data_type")?.map(Into::into),
+            access_mode: deferred::<StoredAccessMode>(self.0, "access_mode")?.map(Into::into),
             unit: text(self.0, "unit")?,
             min_value: self
                 .0
@@ -219,8 +194,9 @@ impl PointRow<'_> {
                 .map_err(DbErr::from)?,
             transform_data_type: self
                 .0
-                .try_get_nullable("", "transform_data_type")
-                .map_err(DbErr::from)?,
+                .try_get_nullable::<Option<StoredDataType>>("", "transform_data_type")
+                .map_err(DbErr::from)?
+                .map(Into::into),
             transform_scale: self
                 .0
                 .try_get_nullable("", "transform_scale")
@@ -234,7 +210,7 @@ impl PointRow<'_> {
     }
 
     /// Borrow final-field JSON after its native SQL type check; SQL NULL stays deferred.
-    pub fn driver_json(&self) -> Result<Option<&[u8]>, ReadError> {
+    fn driver_json(&self) -> Result<Option<&[u8]>, ReadError> {
         let row = native(self.0)?;
         let raw = row.try_get_raw("driver_config").map_err(database)?;
         if raw.is_null() {
@@ -254,8 +230,8 @@ impl PointRow<'_> {
     }
 
     /// Keep full-slice serde diagnostics under the original SQL column error.
-    pub fn json_error(error: serde_json::Error) -> StorageError {
-        StorageError::DBError(DbErr::Query(RuntimeErr::SqlxError(
+    fn json_error(error: serde_json::Error) -> StorageError {
+        StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
             sqlx::Error::ColumnDecode {
                 index: format!("{:?}", "driver_config"),
                 source: Box::new(error),
@@ -263,19 +239,6 @@ impl PointRow<'_> {
             .into(),
         )))
     }
-}
-
-/// Original wire metadata for valid point pages.
-#[derive(Clone, Copy)]
-pub struct PageBounds {
-    /// Count read before the separate row query.
-    pub total: u64,
-    /// Original floating-point ceiling page count.
-    pub pages: u32,
-    /// Positive one-based page.
-    pub page: u32,
-    /// Positive size; never used to preallocate receiving storage.
-    pub page_size: u32,
 }
 
 /// One owned SQL String is destroyed before its exact local backing receipt.
@@ -317,7 +280,7 @@ impl PointSql {
     /// Build only the fixed whitelist/filter syntax, keeping all caller values bound.
     fn page(
         original: &ByteBudget,
-        params: &PointPageParams,
+        params: &PointPageQuery,
         count: bool,
     ) -> Result<Self, ReadError> {
         let prefix = if count { COUNT } else { SELECT };
@@ -383,32 +346,22 @@ impl PointSql {
 }
 
 /// Complete native rows and admitted reference storage for the three Info reads.
-pub struct PointSnapshot {
+pub(crate) struct PointSnapshot {
     /// Complete native rows and their admitted reference backing.
     rows: Buffer<QueryResult>,
     /// Fixed page metadata, present only for the page query.
-    pagination: Option<PageBounds>,
+    pagination: Option<TopologyPageBounds>,
 }
 
 impl PointSnapshot {
     /// Count then read rows without a transaction, preserving all original filters.
-    pub async fn page(
+    pub(crate) async fn page(
         db: DatabaseConnection,
-        params: PointPageParams,
+        params: PointPageQuery,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
-        let page = params
-            .page
-            .page
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let page_size = params
-            .page
-            .page_size
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let offset = i64::try_from(u64::from(page - 1) * u64::from(page_size))
-            .map_err(|_| ReadError::InvalidPage)?;
+        let window = params.window;
+        let page_size = window.page_size();
         Self::sqlite(&db)?;
         let original = receiving.budget();
         let total = {
@@ -429,21 +382,25 @@ impl PointSnapshot {
             u64::try_from(count).map_err(|_| DbErr::Type("negative point count".into()))?
         };
         let sql = PointSql::page(original, &params, false)?;
-        let arguments = Self::arguments(&params, Some((i64::from(page_size), offset)), original)?;
+        let arguments = Self::arguments(
+            &params,
+            Some((i64::from(page_size), window.offset())),
+            original,
+        )?;
         let rows = Self::read_rows(&db, original, sql, arguments).await?;
         Ok(Self {
             rows,
-            pagination: Some(PageBounds {
+            pagination: Some(TopologyPageBounds {
                 total,
-                pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-                page,
+                pages: window.page_count(total)?,
+                page: window.page(),
                 page_size,
             }),
         })
     }
 
     /// Preserve the complete original list in id ASC order.
-    pub async fn list(
+    pub(crate) async fn list(
         db: DatabaseConnection,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
@@ -463,7 +420,7 @@ impl PointSnapshot {
     }
 
     /// Distinguish an absent id from a persisted field failure decoded by Web later.
-    pub async fn detail(
+    pub(crate) async fn detail(
         db: DatabaseConnection,
         id: i32,
         receiving: &Shared<DataLease>,
@@ -490,16 +447,6 @@ impl PointSnapshot {
         }))
     }
 
-    /// Borrow rows until the selected snapshot's native receipts retire.
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = PointRow<'_>> {
-        self.rows.iter().map(PointRow)
-    }
-
-    /// Return page metadata only for paged selections.
-    pub fn pagination(&self) -> Option<PageBounds> {
-        self.pagination
-    }
-
     /// Create a native argument receipt in the actual original receiving domain.
     fn argument_owner(original: &ByteBudget) -> Result<Shared<DataLease>, ReadError> {
         Shared::try_new(original, || {
@@ -510,7 +457,7 @@ impl PointSnapshot {
 
     /// Own every selected SQL parameter before passing it to the native worker.
     fn arguments(
-        params: &PointPageParams,
+        params: &PointPageQuery,
         paging: Option<(i64, i64)>,
         original: &ByteBudget,
     ) -> Result<SqliteArguments, ReadError> {
@@ -659,5 +606,41 @@ impl PointSnapshot {
             )));
         }
         Ok(rows)
+    }
+}
+
+impl PointRows for PointSnapshot {
+    fn pagination(&self) -> Option<TopologyPageBounds> {
+        self.pagination
+    }
+
+    fn fields_at(
+        &self,
+        index: usize,
+        decode: &mut TopologyJsonDecoder<'_>,
+    ) -> Option<Result<PointFields<'_>, TopologyReadError>> {
+        let row = PointRow(self.rows.get(index)?);
+        Some((|| {
+            let prefix = row.prefix()?;
+            let config =
+                row.driver_json()?
+                    .map(decode)
+                    .transpose()
+                    .map_err(|error| match error {
+                        TopologyJsonError::Capacity => TopologyReadError::Capacity,
+                        TopologyJsonError::Decode(error) => PointRow::json_error(error).into(),
+                    })?;
+            Ok(prefix.finish(config)?)
+        })())
+    }
+}
+
+impl From<ReadError> for TopologyReadError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Storage(error) => Self::Storage(error),
+            ReadError::Capacity => Self::Capacity,
+            ReadError::PageCount(error) => Self::PageCount(error),
+        }
     }
 }

@@ -1,10 +1,10 @@
 use anyhow::Result;
 use bytes::BytesMut;
-use ng_proto_iec104::asdu::{Identifier, IDENTIFIER_BYTES};
-use ng_proto_iec104::frame::{Frame, Kind, HEADER_BYTES};
+use ng_proto_iec104::{
+    asdu::{Asdu, Identifier, IDENTIFIER_BYTES},
+    frame::{Apdu, Frame, Kind, HEADER_BYTES},
+};
 use tokio_util::codec::{Decoder, Encoder};
-
-use ng_proto_iec104::{asdu::Asdu, frame::Apdu};
 
 #[derive(Debug, PartialEq, Default)]
 pub struct Codec;
@@ -49,12 +49,12 @@ impl Decoder for Codec {
 
 #[cfg(test)]
 mod tests {
-    use ng_proto_iec104::asdu::TypeId;
-    use ng_proto_iec104::asdu::{Transmission, VariableStructure};
-
     use super::*;
     use bytes::Bytes;
-    use ng_proto_iec104::frame::{Function, Header, Sequence, MAX_FRAME_BYTES};
+    use ng_proto_iec104::{
+        asdu::{Transmission, TypeId, VariableStructure},
+        frame::{Function, Header, Sequence, MAX_FRAME_BYTES},
+    };
 
     /// Invalid framing/ASDU identifier cannot yield success or consume a following message.
     #[test]

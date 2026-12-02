@@ -10,19 +10,15 @@ rust-version = { workspace = true }
 default-run = "ng-gateway-bin"
 
 # Local
-[dependencies.ng-gateway-common]
+[dependencies.ng-gateway-app]
 workspace = true
-[dependencies.ng-gateway-error]
-workspace = true
-[dependencies.ng-gateway-storage]
-workspace = true
-[dependencies.ng-gateway-web]
-workspace = true
-[dependencies.ng-gateway-models]
+[dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-core]
 workspace = true
 [dependencies.ng-gateway-runtime]
+workspace = true
+[dependencies.ng-gateway-sdk]
 workspace = true
 
 # Tokio
@@ -40,7 +36,8 @@ workspace = true
 
 [features]
 # Forward feature for single-binary distribution: embed UI assets into the gateway binary.
-ui-embedded = ["ng-gateway-web/ui-embedded"]
+ui-embedded = ["ng-gateway-app/ui-embedded"]
+phase01-observation = ["ng-gateway-app/phase01-observation"]
 
 [dev-dependencies.tempfile]
 workspace = true
@@ -59,3 +56,5 @@ workspace = true
 [dev-dependencies.async-opcua-types]
 workspace = true
 
+[dev-dependencies.ng-gateway-repository]
+workspace = true

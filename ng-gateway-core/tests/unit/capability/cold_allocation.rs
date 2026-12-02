@@ -4,9 +4,11 @@ use super::{Authority, ByteBudget, Context, CreditMutex, Reservation, Spinlock};
 use ng_gateway_sdk::capability::ResponseReservation;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
+    cell::{Cell, RefCell},
     future::Future,
+    marker::PhantomData,
     ptr,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -32,7 +34,6 @@ impl Allocation {
 #[derive(Clone, Copy)]
 struct Observation {
     active: bool,
-    original: *const ng_gateway_runtime::admission::ByteBudgetState,
     count: usize,
     fail: usize,
     filter: usize,
@@ -41,7 +42,6 @@ struct Observation {
 impl Observation {
     const EMPTY: Self = Self {
         active: false,
-        original: ptr::null(),
         count: 0,
         fail: 0,
         filter: 0,
@@ -50,6 +50,7 @@ impl Observation {
 }
 thread_local! {
     static OBSERVATION: Cell<Observation> = const { Cell::new(Observation::EMPTY) };
+    static ORIGINAL: RefCell<Option<ByteBudget>> = const { RefCell::new(None) };
     static PHASE: Cell<&'static str> = const { Cell::new("unclassified") };
 }
 
@@ -88,14 +89,19 @@ unsafe impl GlobalAlloc for Observer {
                 if !state.active || (state.filter != 0 && state.filter != layout.size()) {
                     return (0, false);
                 }
-                state.count += 1;
+                state.count = state.count.saturating_add(1);
                 let ordinal = state.count;
                 if ordinal <= state.allocations.len() {
-                    // SAFETY: The test retains the exact original budget owner until observation ends.
-                    let used = unsafe { state.original.as_ref() }.map_or(
-                        0,
-                        ng_gateway_runtime::admission::ByteBudgetState::used_bytes,
-                    );
+                    // A live original reference, never a copied counter or raw TLS address.
+                    let used = ORIGINAL
+                        .try_with(|root| {
+                            let root = root.try_borrow().ok()?;
+                            let original = root.as_ref()?.local_state()?;
+                            Some(original.used_bytes())
+                        })
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0);
                     state.allocations[ordinal - 1] = Allocation {
                         size: layout.size(),
                         used,
@@ -148,6 +154,8 @@ fn real_core_reservation_and_sdk_response_outlive_the_last_alias(
     let budget = ByteBudget::try_new(root_bytes.checked_add(4096).expect("test quota total"))
         .expect("test budget admission");
     let initial_used = budget.used_bytes();
+    let sdk = ng_gateway_native::budget::HostBudgetProvider::retained_sdk(&budget)?;
+    let sdk_control = budget.used_bytes() - initial_used;
     let request_bytes = 32;
     let response_limit = 128;
     let reserved_bytes = request_bytes + response_limit;
@@ -155,38 +163,25 @@ fn real_core_reservation_and_sdk_response_outlive_the_last_alias(
     let reservation = Arc::new(Reservation {
         _count: Arc::clone(&count).try_acquire_owned()?,
         bytes: CreditMutex::new_with_raw_mutex(
-            budget
-                .reserve(reserved_bytes)
+            sdk.reserve(reserved_bytes)
                 .ok_or("original credit refused")?,
             Spinlock::new(),
         ),
-        budget: budget.clone(),
+        budget: sdk.clone(),
         request_bytes,
         response_limit,
         telemetry: Arc::new(super::quota::Telemetry::new()),
     });
-    let authority = Authority::new(budget.clone())?;
+    let authority = Authority::new(sdk)?;
     let grant: Arc<dyn ResponseReservation> =
         Arc::clone(&reservation) as Arc<dyn ResponseReservation>;
     let context = Context::new(Instant::now() + Duration::from_secs(5), authority, grant)?;
     let pressure = budget
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("remaining test capacity refused")?;
-    OBSERVATION.with(|cell| {
-        cell.set(Observation {
-            active: true,
-            original: std::ptr::from_ref::<ng_gateway_runtime::admission::ByteBudgetState>(
-                budget.as_ref(),
-            ),
-            ..Observation::EMPTY
-        })
-    });
+    let observation = Window::open(&budget, 0, 0);
     let response = context.respond(&());
-    OBSERVATION.with(|cell| {
-        let mut state = cell.get();
-        state.active = false;
-        cell.set(state);
-    });
+    observation.pause();
     let bytes = bytes::Bytes::from(response?);
     let alias = bytes.clone();
     assert_eq!(budget.used_bytes(), budget.limit());
@@ -196,13 +191,16 @@ fn real_core_reservation_and_sdk_response_outlive_the_last_alias(
     drop(reservation);
     assert_eq!(alias.as_ref(), b"null");
     assert_eq!(count.available_permits(), 0);
-    assert_eq!(budget.used_bytes(), initial_used + reserved_bytes);
+    assert_eq!(
+        budget.used_bytes(),
+        initial_used + sdk_control + reserved_bytes
+    );
     drop(alias);
     assert_eq!(count.available_permits(), 1);
     assert_eq!(budget.used_bytes(), initial_used);
 
     // Keep the allocation trace for diagnostics without asserting private control-block layout.
-    let observation = OBSERVATION.with(|cell| cell.replace(Observation::EMPTY));
+    let observation = observation.finish();
     for (index, allocation) in observation
         .allocations
         .iter()
@@ -220,37 +218,70 @@ fn real_core_reservation_and_sdk_response_outlive_the_last_alias(
     Ok(())
 }
 
+/// Keep the exact owned original in this thread's observation scope.
+pub(crate) struct Window {
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl Window {
+    fn open(budget: &ByteBudget, fail: usize, filter: usize) -> Self {
+        assert!(
+            budget.local_state().is_some(),
+            "allocation observation requires a local budget"
+        );
+        ORIGINAL.with(|root| {
+            let mut root = root.borrow_mut();
+            assert!(root.is_none(), "allocation observation windows cannot nest");
+            *root = Some(budget.clone());
+        });
+        OBSERVATION.with(|cell| {
+            cell.set(Observation {
+                active: true,
+                fail,
+                filter,
+                ..Observation::EMPTY
+            });
+        });
+        Self {
+            _thread: PhantomData,
+        }
+    }
+
+    /// Stop recording allocations but keep observing retirements of tracked addresses.
+    fn pause(&self) {
+        OBSERVATION.with(|cell| {
+            let mut state = cell.get();
+            state.active = false;
+            cell.set(state);
+        });
+    }
+
+    fn finish(self) -> Observation {
+        OBSERVATION.with(|cell| cell.replace(Observation::EMPTY))
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = OBSERVATION.try_with(|cell| cell.set(Observation::EMPTY));
+        let original = ORIGINAL.try_with(|owner| owner.borrow_mut().take());
+        drop(original);
+    }
+}
+
 /// Keep observation thread-local; setup and other concurrently running tests are untouched.
-pub(crate) fn begin_host(budget: &ByteBudget, fail: usize) {
-    OBSERVATION.with(|cell| {
-        cell.set(Observation {
-            active: true,
-            original: std::ptr::from_ref::<ng_gateway_runtime::admission::ByteBudgetState>(
-                budget.as_ref(),
-            ),
-            fail,
-            filter: 64,
-            ..Observation::EMPTY
-        })
-    });
+pub(crate) fn begin_host(budget: &ByteBudget, fail: usize) -> Window {
+    Window::open(budget, fail, 64)
 }
 
 /// Inspect only synchronous query-future construction, without filtering layout sizes.
-pub(crate) fn begin_query_factory(budget: &ByteBudget) {
-    OBSERVATION.with(|cell| {
-        cell.set(Observation {
-            active: true,
-            original: std::ptr::from_ref::<ng_gateway_runtime::admission::ByteBudgetState>(
-                budget.as_ref(),
-            ),
-            ..Observation::EMPTY
-        })
-    });
+pub(crate) fn begin_query_factory(budget: &ByteBudget) -> Window {
+    Window::open(budget, 0, 0)
 }
 
 /// Observe actual native future construction without creating erased heap storage.
-pub(crate) fn end_query_factory(layout: Layout) -> usize {
-    let state = OBSERVATION.with(|cell| cell.replace(Observation::EMPTY));
+pub(crate) fn end_query_factory(window: Window, layout: Layout) -> usize {
+    let state = window.finish();
     assert!(
         state.count <= state.allocations.len(),
         "query factory observer capacity exceeded"
@@ -274,8 +305,8 @@ pub(crate) fn end_query_factory(layout: Layout) -> usize {
 }
 
 /// End the actual host window before formatting evidence or retiring fixture infrastructure.
-pub(crate) fn end_host(phase: &str) -> usize {
-    let state = OBSERVATION.with(|cell| cell.replace(Observation::EMPTY));
+pub(crate) fn end_host(window: Window, phase: &str) -> usize {
+    let state = window.finish();
     for (index, allocation) in state.allocations.iter().take(state.count).enumerate() {
         eprintln!(
             "ACTUAL_HOST_COLD64 phase={phase} ordinal={} size={} original_used={} operation={}",
@@ -290,4 +321,22 @@ pub(crate) fn end_host(phase: &str) -> usize {
         "observer capacity exceeded"
     );
     state.count
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn observer_retires_on_unwind() -> Result<(), Box<dyn std::error::Error>> {
+    let budget = ByteBudget::try_new(4096)?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _window = begin_host(&budget, 0);
+        std::panic::resume_unwind(Box::new("retire allocation observer"));
+    }));
+    // Keep the real original live and reset any stale state before asserting.
+    let after = OBSERVATION.with(|cell| cell.replace(Observation::EMPTY));
+    assert!(result.is_err());
+    assert!(!after.active);
+    assert!(ORIGINAL.with(|root| root.borrow().is_none()));
+    let next = begin_query_factory(&budget).finish();
+    assert_eq!(next.count, 0);
+    Ok(())
 }

@@ -1,23 +1,25 @@
 //! Typed subscription-ID receiving in the original request byte domain.
-use crate::ingress::{
-    decode::{Decode, Failure, Scope},
-    input_error,
+use crate::{
+    ingress::{
+        decode::{Decode, Failure, Scope},
+        input_error,
+    },
+    response::{error::WebError, WebResponse, WebResult},
 };
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_models::{
-    domain::{app_sub::AppSubInfo, common::PageResult},
-    entities::app_sub::Ids as AppSubIds,
-    web::{input::RequestInput, WebResponse},
+use ng_gateway_contracts::management::app_sub::{AppSubPageRecord, AppSubPageView};
+use ng_gateway_domain::{
+    domain::app_sub::AppSubInfo,
+    ports::app_sub::{AppSubJsonError, AppSubReadError, AppSubRows},
+    web::input::RequestInput,
 };
-use ng_gateway_repository::app_sub::read::{AppSubRow, AppSubSnapshot, ReadError};
 use std::io;
 
 /// Preserve native storage errors separately from capacity and invalid paging.
-pub(super) fn failure(error: ReadError) -> WebError {
+pub(super) fn failure(error: AppSubReadError) -> WebError {
     match error {
-        ReadError::Storage(error) => error.into(),
-        ReadError::Capacity => WebError::TooManyRequests,
-        ReadError::InvalidPage => WebError::BadRequest(error.to_string()),
+        AppSubReadError::Storage(error) => error.into(),
+        AppSubReadError::Capacity => WebError::TooManyRequests,
+        AppSubReadError::PageCount(error) => WebError::InternalError(error.message().into()),
     }
 }
 
@@ -27,60 +29,47 @@ fn capacity(_: Failure) -> WebError {
 }
 
 /// Finish typed JSON before priority, then resolve required NULL in original order.
-fn records(
-    snapshot: &AppSubSnapshot,
+fn records<T>(
+    snapshot: &dyn AppSubRows,
     input: &RequestInput<()>,
-) -> WebResult<RequestInput<Vec<AppSubInfo>>> {
+    project: impl Fn(AppSubInfo) -> T,
+) -> WebResult<RequestInput<Vec<T>>> {
     let original = input.origin().allocation_budget();
     let mut domain_error = None;
     let result = input.derive(|| {
         let mut scope = Scope::new(original);
-        let decoded = (|| -> WebResult<Vec<AppSubInfo>> {
+        let decoded = (|| -> WebResult<Vec<T>> {
             let mut records = Vec::new();
-            for row in snapshot.rows() {
-                let prefix = row.prefix().map_err(failure)?;
-                let device_ids = match row.ids_json().map_err(failure)? {
-                    None => None,
-                    Some(bytes) => {
-                        let bytes_work = super::ids::working_bytes(bytes.len())
-                            .ok_or(WebError::TooManyRequests)?;
-                        let mut working = original
-                            .reserve(bytes_work)
-                            .ok_or(WebError::TooManyRequests)?;
-                        let mut parser = serde_json::Deserializer::from_slice(bytes);
-                        let decoded = AppSubIds::decode(&mut scope, &mut parser)
-                            .and_then(|ids| parser.end().map(|()| ids));
-                        match decoded {
-                            Ok(ids) => Some(ids),
-                            Err(error) => {
-                                if scope.was_refused() {
-                                    return Err(WebError::TooManyRequests);
-                                }
-                                // The native diagnostic may own input-related text.
-                                // Keep its admitted working receipt with the error's
-                                // final response owner, without formatting a copy.
-                                input
-                                    .storage_credit()
-                                    .merge(&mut working)
-                                    .map_err(|_| WebError::TooManyRequests)?;
-                                return Err(AppSubRow::json_error(error).into());
+            for index in 0.. {
+                let Some(record) = snapshot.fields_at(index, &mut |bytes| {
+                    let bytes_work =
+                        super::ids::working_bytes(bytes.len()).ok_or(AppSubJsonError::Capacity)?;
+                    let mut working = original
+                        .reserve(bytes_work)
+                        .ok_or(AppSubJsonError::Capacity)?;
+                    let mut parser = serde_json::Deserializer::from_slice(bytes);
+                    let decoded = Vec::<i32>::decode(&mut scope, &mut parser)
+                        .and_then(|ids| parser.end().map(|()| ids));
+                    match decoded {
+                        Ok(ids) => Ok(ids),
+                        Err(error) => {
+                            if scope.was_refused() {
+                                return Err(AppSubJsonError::Capacity);
                             }
+                            // Keep the original diagnostic backing through the final response.
+                            input
+                                .storage_credit()
+                                .merge(&mut working)
+                                .map_err(|_| AppSubJsonError::Capacity)?;
+                            Err(AppSubJsonError::Decode(error))
                         }
                     }
+                }) else {
+                    break;
                 };
-                let priority = row.priority().map_err(failure)?;
-                let fields = prefix.finish(device_ids, priority).map_err(failure)?;
+                let record = record.map_err(failure)?;
                 scope
-                    .push(
-                        &mut records,
-                        AppSubInfo {
-                            id: fields.id,
-                            app_id: fields.app_id,
-                            all_devices: fields.all_devices,
-                            device_ids: fields.device_ids,
-                            priority: fields.priority,
-                        },
-                    )
+                    .push(&mut records, project(record))
                     .map_err(capacity)?;
             }
             Ok(records)
@@ -96,30 +85,22 @@ fn records(
     result.map_err(|error| domain_error.unwrap_or_else(|| input_error(error)))
 }
 
-/// Retain the original receipt for successful DTOs and native decode failures.
-pub(super) fn receive_records(
-    snapshot: AppSubSnapshot,
+/// Preserve the original list shape and id ordering through final output aliases.
+pub(super) fn receive_list(
+    snapshot: &dyn AppSubRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<Vec<AppSubInfo>>> {
-    match records(&snapshot, &input) {
-        Ok(records) => records.map(Ok),
+) -> RequestInput<WebResult<WebResponse<Vec<AppSubInfo>>>> {
+    match records(snapshot, &input, std::convert::identity) {
+        Ok(records) => records.map(|rows| Ok(WebResponse::ok(rows))),
         Err(error) => input.map(|()| Err(error)),
     }
 }
 
-/// Preserve the original list shape and id ordering through final output aliases.
-pub(super) fn receive_list(
-    snapshot: AppSubSnapshot,
-    input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<Vec<AppSubInfo>>>> {
-    receive_records(snapshot, input).map(|result| result.map(WebResponse::ok))
-}
-
-/// Publish the original page metadata without allocating from the requested size.
+/// Build the subscription page and move device identifiers within the original lease.
 pub(super) fn receive_page(
-    snapshot: AppSubSnapshot,
+    snapshot: &dyn AppSubRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<PageResult<AppSubInfo>>>> {
+) -> RequestInput<WebResult<WebResponse<AppSubPageView>>> {
     let Some(page) = snapshot.pagination() else {
         return input.map(|()| {
             Err(WebError::InternalError(
@@ -127,15 +108,23 @@ pub(super) fn receive_page(
             ))
         });
     };
-    receive_records(snapshot, input).map(|result| {
-        result.map(|records| {
-            WebResponse::ok(PageResult {
+    let records = records(snapshot, &input, |row| AppSubPageRecord {
+        id: row.id,
+        app_id: row.app_id,
+        all_devices: row.all_devices,
+        device_ids: row.device_ids,
+        priority: row.priority,
+    });
+    match records {
+        Ok(records) => records.map(|records| {
+            Ok(WebResponse::ok(AppSubPageView {
                 records,
                 total: page.total,
                 pages: page.pages,
                 page: page.page,
                 page_size: page.page_size,
-            })
-        })
-    })
+            }))
+        }),
+        Err(error) => input.map(|()| Err(error)),
+    }
 }

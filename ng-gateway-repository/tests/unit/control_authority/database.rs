@@ -4,6 +4,7 @@ use ng_gateway_runtime::{
     allocation::Shared,
 };
 use ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT;
+use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{
     sqlx::{
         self,
@@ -25,6 +26,7 @@ pub(super) struct Fixture {
     pub(super) original: ByteBudget,
     rows: ByteBudget,
     native: NativeJoinScope,
+    _installed: InstalledSqlite,
 }
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
@@ -32,8 +34,9 @@ impl Fixture {
         let native = NativeJoinScope::new(&tokio::runtime::Handle::current(), &native_budget, 2)?;
         // Real boot branding seeds include the current UI logo and favicon BLOBs.
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
+        let installed = InstalledSqlite::new().await?;
+        let options = SqliteConnectOptions::new()
+            .filename(installed.path())
             .admitted_on(&native)
             .row_data_budget(&rows)
             .max_value_bytes(8 * 1024 * 1024)
@@ -46,7 +49,6 @@ impl Fixture {
             .connect_with(options)
             .await?;
         let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
         let encoding: String = sqlx::query_scalar("PRAGMA encoding")
             .fetch_one(db.get_sqlite_connection_pool())
             .await?;
@@ -59,6 +61,7 @@ impl Fixture {
             original: ByteBudget::try_new(64 * 1024 * 1024)?,
             rows,
             native,
+            _installed: installed,
         })
     }
     pub(super) fn receiving(&self) -> TestResult<Shared<DataLease>> {
@@ -129,6 +132,7 @@ impl Fixture {
     }
     pub(super) async fn close(self) -> TestResult {
         let Self {
+            _installed,
             db,
             original,
             rows,

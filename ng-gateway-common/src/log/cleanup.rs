@@ -13,8 +13,10 @@
 //! - never deleting files whose `mtime` is unknown (`modified_at_ms == 0`)
 //! - never deleting files modified within a recent grace window
 
-use ng_gateway_error::{lifecycle::ProcessFailure, NGError, NGResult};
-use ng_gateway_models::settings::Settings;
+use ng_gateway_domain::{
+    error::{lifecycle::ProcessFailure, NGError, NGResult},
+    settings::Settings,
+};
 use ng_gateway_runtime::{
     admission::{future::AdmittedFuture, ByteBudget, ByteLease},
     allocation::Buffer,
@@ -394,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_respects_protected_active_files() -> io::Result<()> {
+    fn cleanup_preserves_active_files() -> io::Result<()> {
         let now = 1_700_000_000_000;
         let plan = policy(
             vec![
@@ -624,7 +626,6 @@ mod tests {
     #[test]
     fn cleanup_join_failure_uses_preadmitted_evidence_through_last_alias(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::error::Error;
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
@@ -643,8 +644,8 @@ mod tests {
             let held = budget.reserve(budget.limit() - budget.used_bytes()).ok_or("cannot fill original quota")?;
             let first = match worker.stop().await { Err(NGError::Process(failure)) => failure, other => return Err(format!("typed cleanup join failure missing: {other:?}").into()) };
             let again = match worker.stop().await { Err(NGError::Process(failure)) => failure, other => return Err(format!("repeated cleanup failure missing: {other:?}").into()) };
-            assert!(std::ptr::eq(first.source().ok_or("first source missing")?, again.source().ok_or("repeated source missing")?));
-            assert!(matches!(first.source().and_then(|cause| cause.downcast_ref::<NGError>()), Some(NGError::JoinError(error)) if error.is_panic()));
+            assert!(std::ptr::eq(std::error::Error::source(&first).ok_or("first source missing")?, std::error::Error::source(&again).ok_or("repeated source missing")?));
+            assert!(matches!(std::error::Error::source(&first).and_then(|cause| cause.downcast_ref::<NGError>()), Some(NGError::JoinError(error)) if error.is_panic()));
             drop(held);
             drop(worker);
             let retained = budget.used_bytes();
@@ -652,7 +653,7 @@ mod tests {
             assert_eq!(budget.used_bytes(), retained);
             drop(again);
             assert!(budget.used_bytes() < retained);
-            Ok::<(), Box<dyn Error>>(())
+            Ok::<(), Box<dyn std::error::Error>>(())
         })?;
         drop(runtime);
         assert_eq!(

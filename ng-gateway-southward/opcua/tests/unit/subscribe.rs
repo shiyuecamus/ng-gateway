@@ -3,11 +3,11 @@
 use super::*;
 use crate::types::{DeviceMeta, OpcUaPoint};
 use bytes::Bytes;
-use ng_gateway_sdk::{
+use ng_gateway_models::{
     sample::{Freshness, QualityValidity},
-    southward::types::{AccessMode, DataType},
-    transform::Transform,
+    value::data_type::DataType,
 };
+use ng_gateway_sdk::{southward::types::AccessMode, transform::Transform};
 use opcua_types::{ByteString, StatusCode, Variant};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -225,7 +225,7 @@ fn callback_binary_actual_owner_retires_before_its_staging_lease() -> DriverResu
         retired: Arc::clone(&retired),
     });
     assert!(!retired.load(Ordering::Acquire));
-    let canonical: ng_gateway_sdk::value::binary::BinaryValue = backing.as_ref().into();
+    let canonical: ng_gateway_models::value::binary::BinaryValue = backing.as_ref().into();
     drop(backing);
     assert!(retired.load(Ordering::Acquire));
     for envelope in &mut batch.data {

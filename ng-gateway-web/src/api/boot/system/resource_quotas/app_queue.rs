@@ -6,30 +6,39 @@ use crate::{
     extractors::ValidatedPath,
     ingress::{input_error, RequestArrival, RequestJson},
     middleware::RequestContext,
-    AppState,
+    response::{error::WebError, WebResponse, WebResult},
+    ManagementServices,
 };
 use actix_web::web;
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_models::{
+use ng_gateway_contracts::management::{
+    app_queue::{
+        AppQueueChangeRequest, AppQueueChangeView, AppQueueEditRequest, AppQueueEditView,
+        AppQueueOwnerView, AppQueuePatchView, AppQueuePhaseView, AppQueueReceiptView, DropPolicy,
+    },
+    connection::DecimalU64,
+};
+use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, Permission},
     domain::{
         common::PathId,
-        configuration::ConfigurationState,
         resource_quota::{
             northward_app_queue::{
-                AppQueueQuotaCatalog, AppQueueQuotaChangeRequest, AppQueueQuotaChangeStatus,
-                AppQueueQuotaEdit, AppQueueQuotaPreview,
+                AppQueueQuotaCatalog, AppQueueQuotaChangeRequest, AppQueueQuotaEdit,
+                AppQueueQuotaPatch, AppQueueQuotaPhase, AppQueueQuotaPreview, AppQueueQuotaReceipt,
             },
-            QuotaPublicationGrant,
+            QuotaAmount,
         },
     },
     enums::common::EntityType,
+    ports::{
+        app::{AppQueueKey, AppQueueScope, AppQueueStatus},
+        runtime_quotas::QuotaPublicationGrant,
+    },
     rbac::SYSTEM_ADMIN_ROLE_CODE,
-    web::{input::RequestInput, WebResponse},
+    web::input::RequestInput,
 };
-use ng_gateway_repository::{app::AppRepository, app_queue_quota::AppQueueQuotaRecord};
-use sea_orm::DatabaseConnection;
-use std::sync::Arc;
+use ng_gateway_models::change::Patch;
+use ng_gateway_sdk::northward::types::DropPolicy as RuntimeDropPolicy;
 use uuid::Uuid;
 
 pub(super) const CATALOG: &str = "/apps/{id}/delivery-queue/catalog";
@@ -50,7 +59,7 @@ fn scope_activation_permission() -> Permission {
 }
 
 pub(in crate::api::boot) async fn initial_policy_grant(
-    state: &AppState,
+    state: &ManagementServices,
     principal: &AuthenticatedPrincipal,
 ) -> WebResult<QuotaPublicationGrant> {
     let permission = Permission::All(vec![
@@ -60,12 +69,7 @@ pub(in crate::api::boot) async fn initial_policy_grant(
         app::create_permission(),
         scope_activation_permission(),
     ]);
-    changes::current_grant(
-        state.gateway.authentication().as_ref(),
-        principal,
-        &permission,
-    )
-    .await
+    changes::current_grant(state.authentication.as_ref(), principal, &permission).await
 }
 
 pub(super) fn read_receipt_permission() -> Permission {
@@ -86,13 +90,13 @@ pub(super) fn preview_permission() -> Permission {
 pub(super) async fn catalog(
     path: ValidatedPath<PathId>,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<WebResponse<AppQueueQuotaCatalog>> {
     if path.id <= 0 {
         return Err(WebError::BadRequest("App ID must be positive".into()));
     }
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let authority = state.gateway.authentication();
+    let authority = state.authentication.as_ref();
     let can_preview = authority
         .authorize(
             principal.user_id,
@@ -110,8 +114,9 @@ pub(super) async fn catalog(
             )
             .await?
             .allowed;
-    let db = ng_gateway_repository::get_db_connection().await?;
-    let source = AppRepository::queue_quota(&db, path.id)
+    let source = state
+        .app_queue_reader()?
+        .source(path.id)
         .await?
         .ok_or_else(|| WebError::NotFound(EntityType::App.to_string()))?;
     Ok(WebResponse::ok(AppQueueQuotaCatalog {
@@ -128,10 +133,10 @@ pub(super) async fn catalog(
 /// Compare the stored revision and validate changes without publishing an application.
 pub(super) async fn preview(
     path: ValidatedPath<PathId>,
-    input: RequestJson<AppQueueQuotaEdit>,
+    input: RequestJson<AppQueueEditRequest>,
     arrival: RequestArrival,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> RequestInput<WebResult<WebResponse<AppQueueQuotaPreview>>> {
     let input = input.into_inner();
     let app_id = path.id;
@@ -144,17 +149,18 @@ pub(super) async fn preview(
     arrival
         .run_input(input, move |edit, witness| async move {
             let grant = changes::current_grant(
-                state.gateway.authentication().as_ref(),
+                state.authentication.as_ref(),
                 &principal,
                 &preview_permission(),
             )
             .await?;
             witness.check().map_err(input_error)?;
-            let db = ng_gateway_repository::get_db_connection().await?;
-            let current = AppRepository::queue_quota(&db, app_id)
+            let current = state
+                .app_queue_reader()?
+                .source(app_id)
                 .await?
                 .ok_or_else(|| WebError::NotFound(EntityType::App.to_string()))?;
-            let runtime = state.gateway.northward_app_queue_quota(app_id);
+            let runtime = state.runtime_quotas.northward_app_queue_quota(app_id);
             if runtime
                 .as_ref()
                 .is_some_and(|value| value.configuration_revision.0 > current.desired_revision.0)
@@ -164,7 +170,9 @@ pub(super) async fn preview(
                 ));
             }
             grant.check()?;
-            Ok(WebResponse::ok(current.preview(edit, runtime)?))
+            Ok(WebResponse::ok(
+                current.preview(policy_edit(edit), runtime)?,
+            ))
         })
         .await
 }
@@ -172,11 +180,11 @@ pub(super) async fn preview(
 /// Commit one scoped edit through the original bounded app configuration worker.
 pub(super) async fn change(
     path: ValidatedPath<PathId>,
-    input: RequestJson<AppQueueQuotaChangeRequest>,
+    input: RequestJson<AppQueueChangeRequest>,
     arrival: RequestArrival,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
-) -> RequestInput<WebResult<WebResponse<AppQueueQuotaChangeStatus>>> {
+    state: web::Data<ManagementServices>,
+) -> RequestInput<WebResult<WebResponse<AppQueueChangeView>>> {
     let input = input.into_inner();
     let app_id = path.id;
     if let Err(error) = valid_scope(app_id, input.request_id) {
@@ -188,30 +196,40 @@ pub(super) async fn change(
     arrival
         .run_input(input, move |request, witness| async move {
             let grant = changes::current_grant(
-                state.gateway.authentication().as_ref(),
+                state.authentication.as_ref(),
                 &principal,
                 &change_permission(),
             )
             .await?;
             let request_id = request.request_id;
+            let request = AppQueueQuotaChangeRequest {
+                request_id,
+                edit: policy_edit(request.edit),
+            };
             state
-                .gateway
+                .app_commands
                 .change_app_queue_quota(app_id, principal.user_id, witness.map(|()| request), grant)
                 .await
                 .into_parts()
                 .value?;
             let _grant = changes::current_grant(
-                state.gateway.authentication().as_ref(),
+                state.authentication.as_ref(),
                 &principal,
                 &read_receipt_permission(),
             )
             .await?;
-            let db = ng_gateway_repository::get_db_connection().await?;
-            let record =
-                AppQueueQuotaRecord::by_request(&db, app_id, principal.user_id, request_id)
-                    .await?
-                    .ok_or(WebError::ServiceUnavailable)?;
-            Ok(WebResponse::ok(read_status(&state, &db, record).await?))
+            let record = state
+                .app_queue_reader()?
+                .status(
+                    AppQueueScope {
+                        app_id,
+                        actor_id: principal.user_id,
+                    },
+                    AppQueueKey::Request(request_id),
+                )
+                .await?
+                .ok_or(WebError::ServiceUnavailable)?;
+            Ok(WebResponse::ok(change_view(&state, record)))
         })
         .await
 }
@@ -220,17 +238,22 @@ pub(super) async fn change(
 pub(super) async fn by_request(
     path: web::Path<(i32, Uuid)>,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<Option<AppQueueQuotaChangeStatus>>> {
+    state: web::Data<ManagementServices>,
+) -> WebResult<WebResponse<Option<AppQueueChangeView>>> {
     let (app_id, request_id) = path.into_inner();
     valid_scope(app_id, request_id)?;
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let db = ng_gateway_repository::get_db_connection().await?;
-    let status =
-        match AppQueueQuotaRecord::by_request(&db, app_id, principal.user_id, request_id).await? {
-            Some(record) => Some(read_status(&state, &db, record).await?),
-            None => None,
-        };
+    let status = state
+        .app_queue_reader()?
+        .status(
+            AppQueueScope {
+                app_id,
+                actor_id: principal.user_id,
+            },
+            AppQueueKey::Request(request_id),
+        )
+        .await?
+        .map(|record| change_view(&state, record));
     Ok(WebResponse::ok(status))
 }
 
@@ -238,42 +261,128 @@ pub(super) async fn by_request(
 pub(super) async fn status(
     path: web::Path<(i32, Uuid)>,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
-) -> WebResult<WebResponse<AppQueueQuotaChangeStatus>> {
+    state: web::Data<ManagementServices>,
+) -> WebResult<WebResponse<AppQueueChangeView>> {
     let (app_id, operation_id) = path.into_inner();
     valid_scope(app_id, operation_id)?;
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
-    let db = ng_gateway_repository::get_db_connection().await?;
-    let record = AppQueueQuotaRecord::by_operation(&db, app_id, principal.user_id, operation_id)
+    let record = state
+        .app_queue_reader()?
+        .status(
+            AppQueueScope {
+                app_id,
+                actor_id: principal.user_id,
+            },
+            AppQueueKey::Operation(operation_id),
+        )
         .await?
         .ok_or_else(|| WebError::NotFound("App queue change".into()))?;
-    Ok(WebResponse::ok(read_status(&state, &db, record).await?))
+    Ok(WebResponse::ok(change_view(&state, record)))
 }
 
-async fn read_status(
-    state: &AppState,
-    db: &DatabaseConnection,
-    record: AppQueueQuotaRecord,
-) -> WebResult<AppQueueQuotaChangeStatus> {
-    let receipt = record.receipt();
-    let desired = record.desired();
-    let running = AppRepository::queue_quota(db, receipt.app_id)
-        .await?
-        .filter(|source| {
-            source.enabled
-                && source.state == ConfigurationState::Active
-                && source.desired_revision == receipt.desired_revision
-                && source.applied_revision == Some(receipt.desired_revision)
-                && source.policy == desired
-        })
-        .and_then(|source| {
-            state.gateway.northward_app_queue_policy_witness(
-                source.app_id,
-                receipt.desired_revision,
-                desired,
-            )
-        });
-    Ok(AppQueueQuotaChangeStatus { receipt, running })
+fn change_view(state: &ManagementServices, status: AppQueueStatus) -> AppQueueChangeView {
+    let receipt = status.receipt;
+    let running = status.current.and_then(|source| {
+        state.runtime_quotas.northward_app_queue_policy_witness(
+            source.app_id,
+            receipt.desired_revision,
+            source.policy,
+        )
+    });
+    AppQueueChangeView {
+        receipt: receipt_view(receipt),
+        running: running.map(|value| AppQueueOwnerView {
+            owner_id: value.owner_id,
+            policy_revision: DecimalU64(value.policy_revision.0),
+        }),
+    }
+}
+
+// Translate only at the HTTP boundary. The repository keeps its original intent codec.
+fn policy_edit(edit: AppQueueEditRequest) -> AppQueueQuotaEdit {
+    let patch = edit.patch;
+    AppQueueQuotaEdit {
+        expected_revision: QuotaAmount(edit.expected_revision.0),
+        patch: AppQueueQuotaPatch {
+            capacity: edited(patch.capacity).map(|amount| QuotaAmount(amount.0)),
+            drop_policy: edited(patch.drop_policy).map(|policy| match policy {
+                DropPolicy::Discard => RuntimeDropPolicy::Discard,
+                DropPolicy::Block => RuntimeDropPolicy::Block,
+            }),
+            block_duration: edited(patch.block_duration).map(|amount| QuotaAmount(amount.0)),
+            buffer_enabled: edited(patch.buffer_enabled),
+            buffer_capacity: edited(patch.buffer_capacity).map(|amount| QuotaAmount(amount.0)),
+            buffer_expire_ms: edited(patch.buffer_expire_ms).map(|amount| QuotaAmount(amount.0)),
+            latest_capacity: edited(patch.latest_capacity).map(|amount| QuotaAmount(amount.0)),
+            latest_max_bytes: edited(patch.latest_max_bytes).map(|amount| QuotaAmount(amount.0)),
+            delivery_max_in_flight: edited(patch.delivery_max_in_flight)
+                .map(|amount| QuotaAmount(amount.0)),
+            delivery_max_payload_bytes: edited(patch.delivery_max_payload_bytes)
+                .map(|amount| QuotaAmount(amount.0)),
+            delivery_timeout_ms: edited(patch.delivery_timeout_ms)
+                .map(|amount| QuotaAmount(amount.0)),
+            delivery_retry_ms: edited(patch.delivery_retry_ms).map(|amount| QuotaAmount(amount.0)),
+            reply_capacity: edited(patch.reply_capacity).map(|amount| QuotaAmount(amount.0)),
+            reply_max_bytes: edited(patch.reply_max_bytes).map(|amount| QuotaAmount(amount.0)),
+            reply_max_in_flight: edited(patch.reply_max_in_flight)
+                .map(|amount| QuotaAmount(amount.0)),
+        },
+    }
+}
+
+fn edited<T>(value: Patch<T>) -> Option<T> {
+    match value {
+        Patch::Keep => None,
+        Patch::Set(value) => Some(value),
+    }
+}
+
+fn receipt_view(value: AppQueueQuotaReceipt) -> AppQueueReceiptView {
+    let patch = value.edit.patch;
+    AppQueueReceiptView {
+        operation_id: value.operation_id,
+        request_id: value.request_id,
+        app_id: value.app_id,
+        edit: AppQueueEditView {
+            expected_revision: DecimalU64(value.edit.expected_revision.0),
+            patch: AppQueuePatchView {
+                capacity: patch.capacity.map(|amount| DecimalU64(amount.0)),
+                drop_policy: patch.drop_policy.map(|policy| match policy {
+                    RuntimeDropPolicy::Discard => DropPolicy::Discard,
+                    RuntimeDropPolicy::Block => DropPolicy::Block,
+                }),
+                block_duration: patch.block_duration.map(|amount| DecimalU64(amount.0)),
+                buffer_enabled: patch.buffer_enabled,
+                buffer_capacity: patch.buffer_capacity.map(|amount| DecimalU64(amount.0)),
+                buffer_expire_ms: patch.buffer_expire_ms.map(|amount| DecimalU64(amount.0)),
+                latest_capacity: patch.latest_capacity.map(|amount| DecimalU64(amount.0)),
+                latest_max_bytes: patch.latest_max_bytes.map(|amount| DecimalU64(amount.0)),
+                delivery_max_in_flight: patch
+                    .delivery_max_in_flight
+                    .map(|amount| DecimalU64(amount.0)),
+                delivery_max_payload_bytes: patch
+                    .delivery_max_payload_bytes
+                    .map(|amount| DecimalU64(amount.0)),
+                delivery_timeout_ms: patch.delivery_timeout_ms.map(|amount| DecimalU64(amount.0)),
+                delivery_retry_ms: patch.delivery_retry_ms.map(|amount| DecimalU64(amount.0)),
+                reply_capacity: patch.reply_capacity.map(|amount| DecimalU64(amount.0)),
+                reply_max_bytes: patch.reply_max_bytes.map(|amount| DecimalU64(amount.0)),
+                reply_max_in_flight: patch.reply_max_in_flight.map(|amount| DecimalU64(amount.0)),
+            },
+        },
+        desired_revision: DecimalU64(value.desired_revision.0),
+        phase: match value.phase {
+            AppQueueQuotaPhase::DesiredCommitted => AppQueuePhaseView::DesiredCommitted,
+            AppQueueQuotaPhase::Applied => AppQueuePhaseView::Applied,
+            AppQueueQuotaPhase::SavedDisabled => AppQueuePhaseView::SavedDisabled,
+            AppQueueQuotaPhase::ApplyFailed => AppQueuePhaseView::ApplyFailed,
+            AppQueueQuotaPhase::AuthorityChanged => AppQueuePhaseView::AuthorityChanged,
+            AppQueueQuotaPhase::VerificationPending => AppQueuePhaseView::VerificationPending,
+        },
+        applied_owner_id: value.applied_owner_id,
+        created_at_ms: DecimalU64(value.created_at_ms.0),
+        updated_at_ms: DecimalU64(value.updated_at_ms.0),
+    }
 }
 
 fn valid_scope(app_id: i32, id: Uuid) -> WebResult<()> {

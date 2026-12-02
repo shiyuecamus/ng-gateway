@@ -6,14 +6,15 @@ use crate::{
 };
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use ng_gateway_sdk::{
-    control_binding::{ControlBinding, ControlFootprint},
-    southward::{
-        model::ConnectionPolicy,
-        types::{CollectionType, DataType, ReportType, Status},
-        validation::{ActionInputLimits, ActionInputs},
-        RuntimeParameter,
-    },
+use ng_gateway_models::{
+    control::binding::{ControlBinding, ControlFootprint},
+    value::data_type::DataType,
+};
+use ng_gateway_sdk::southward::{
+    model::ConnectionPolicy,
+    types::{CollectionType, ReportType, Status},
+    validation::{ActionInputLimits, ActionInputs},
+    RuntimeParameter,
 };
 use ng_proto_dlt645::{
     address::Address,
@@ -31,12 +32,12 @@ use ng_gateway_test_support::control_context;
 #[test]
 fn clear_commands_require_an_explicit_boolean_execute_value_before_preparation(
 ) -> ng_gateway_sdk::error::DriverResult<()> {
-    let original = ng_gateway_runtime::admission::ByteBudget::try_new(1024 * 1024)
+    let original = ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024)
         .map_err(|_| DriverError::DataAdmission)?;
-    let receiving = ng_gateway_runtime::allocation::Shared::try_new(&original, || {
-        ng_gateway_runtime::admission::DataLease::from(
-            ng_gateway_runtime::admission::ByteLease::new(original.clone()),
-        )
+    let receiving = ng_gateway_sdk::allocation::Shared::try_new(&original, || {
+        ng_gateway_sdk::admission::DataLease::from(ng_gateway_sdk::admission::ByteLease::new(
+            original.clone(),
+        ))
     })
     .map_err(|_| DriverError::DataAdmission)?;
     let handle = Dl645Handle::new(Arc::new(Dl645Channel {

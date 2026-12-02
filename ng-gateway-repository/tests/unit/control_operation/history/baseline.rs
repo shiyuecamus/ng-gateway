@@ -1,11 +1,11 @@
 //! Original retained reads for differential fixtures; no registration/control behavior.
 use crate::control_operation::{
-    event_from_row, load, operation_from_row, statement, validate_identity, ControlError,
+    load, operation_from_row, positive, statement, uuid, validate_identity, ControlError,
 };
-use ng_gateway_models::domain::control::{
+use ng_gateway_domain::domain::control::{
     ControlCapacity, ControlOperation, ControlOperationEvent,
 };
-use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, QueryResult};
 use uuid::Uuid;
 
 /// The caller owns the original transaction and its later commit/rollback boundary.
@@ -50,4 +50,38 @@ pub(super) async fn identity(
     .map(operation_from_row)
     .transpose()
     .map(|stored| stored.map(|stored| stored.operation.operation_id))
+}
+
+/// Preserve the original row decoding as an independent test oracle.
+fn event_from_row(row: QueryResult) -> Result<ControlOperationEvent, ControlError> {
+    Ok(ControlOperationEvent {
+        operation_id: uuid(&row.try_get::<String>("", "operation_id")?)?,
+        sequence: positive(row.try_get("", "sequence")?)?,
+        completion_fingerprint: row.try_get("", "completion_fingerprint")?,
+        cancellation: row
+            .try_get::<Option<String>>("", "cancellation_json")?
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?,
+        previous_state: row
+            .try_get::<Option<String>>("", "previous_state")?
+            .map(|value| value.parse())
+            .transpose()
+            .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+        state: row
+            .try_get::<String>("", "state")?
+            .parse()
+            .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+        phase: row
+            .try_get::<Option<String>>("", "phase")?
+            .map(|value| value.parse())
+            .transpose()
+            .map_err(|error: serde::de::value::Error| DbErr::Type(error.to_string()))?,
+        actor: row.try_get("", "actor")?,
+        reason: row.try_get("", "reason")?,
+        evidence: row
+            .try_get::<Option<String>>("", "evidence")?
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?,
+        recorded_at: row.try_get("", "recorded_at")?,
+    })
 }

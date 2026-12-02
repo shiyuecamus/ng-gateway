@@ -7,9 +7,7 @@ use super::SouthwardTransportMeter;
 pub struct NoopSouthwardTransportMeter;
 
 impl SouthwardTransportMeter for NoopSouthwardTransportMeter {
-    #[inline]
     fn add_bytes_in(&self, _bytes: u64) {}
 
-    #[inline]
     fn add_bytes_out(&self, _bytes: u64) {}
 }

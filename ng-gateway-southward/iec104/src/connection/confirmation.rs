@@ -4,16 +4,16 @@ use super::{
     application, state::ConnectionConfig, Connection, Error, OutboundI, Priority, Request,
     TransportWritten,
 };
+use ng_gateway_models::{control::phase::ControlSendPhase, value::text::BoundedText};
 use ng_gateway_sdk::{
-    control::{ControlContext, ControlOutcome, ControlSendPhase, ProtocolCompletion},
+    control::{ControlContext, ControlOutcome, ProtocolCompletion},
     error::{DriverError, DriverResult},
-    value::text::BoundedText,
 };
-use ng_proto_iec104::{asdu::Asdu, frame::Apdu};
 use ng_proto_iec104::{
+    asdu::Asdu,
     command::{Message, Request as CommandRequest, MAX_BYTES},
     confirmation::{Confirmation, Operation, Target, Transaction},
-    frame::{Sequence, MIN_INFORMATION_BYTES},
+    frame::{Apdu, Sequence, MIN_INFORMATION_BYTES},
 };
 use serde_json::{json, Value};
 use std::{

@@ -19,7 +19,6 @@ pub struct Dl645Session {
 
 impl Dl645Session {
     /// Create an attempt session from a connected protocol session.
-    #[inline]
     pub fn new(handle: Arc<Dl645Handle>, proto_session: Arc<dyn Bus>) -> Self {
         Self {
             handle,
@@ -33,7 +32,6 @@ impl Session for Dl645Session {
     type Handle = Dl645Handle;
     type Error = DriverError;
 
-    #[inline]
     fn handle(&self) -> &Arc<Self::Handle> {
         &self.handle
     }

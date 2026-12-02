@@ -1,0 +1,6 @@
+[build]
+warnings = "allow"
+rustdocflags = "--force-warn unused-imports"
+
+[target.'cfg(unix)']
+rustflags = ["-vAunused-variables", "--allow=clippy::let_unit_value", "--cap-lints=warn"]

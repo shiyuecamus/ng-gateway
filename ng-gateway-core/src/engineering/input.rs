@@ -1,50 +1,21 @@
 //! Strict XML encoding normalization while retaining original asset identity.
 
 use bytes::Bytes;
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::domain::engineering::{AssetSource, XmlEncoding};
+use ng_engineering_iec61850::nsd_input::{self, NamespaceFacts};
+use ng_gateway_domain::{
+    domain::engineering::{AssetSource, XmlEncoding},
+    error::engineering::EngineeringError,
+};
 use ng_gateway_sdk::engineering::{AssetDigest, NsdIdentity, NsdRole};
 use ng_proto_iec61850::{
     engineering::Model,
     nsd,
-    scl::{Document, Limits, Profile},
+    scl::{
+        encoding::{Encoding, Error as EncodingError, NormalizedXml},
+        Document, Limits, Profile,
+    },
 };
-use quick_xml::{events::Event, Reader};
 use sha2::{Digest, Sha256};
-use std::str;
-
-/// The real protocol-to-SDK adapter borrows one complete original identity owner.
-pub(super) struct NamespaceFacts<'a>(pub &'a nsd::Identity);
-
-impl From<NamespaceFacts<'_>> for NsdIdentity {
-    /// Convert exact original facts without assigning a namespace to applicability files.
-    fn from(value: NamespaceFacts<'_>) -> Self {
-        match value.0 {
-            nsd::Identity::Data(data) => {
-                let component = &data.component;
-                Self::Data {
-                    namespace: component.namespace.id.to_string(),
-                    namespace_type: data.purpose.map(|purpose| purpose.to_string()),
-                    version: component.namespace.version,
-                    revision: component.namespace.revision,
-                    release: component.release,
-                    publication_stage: component.publication_stage.to_string(),
-                }
-            }
-            nsd::Identity::Service(component) => Self::Service {
-                namespace: component.namespace.id.to_string(),
-                version: component.namespace.version,
-                revision: component.namespace.revision,
-                release: component.release,
-                publication_stage: component.publication_stage.to_string(),
-            },
-            nsd::Identity::Applicability(application) => Self::Applicability {
-                version: application.version,
-                date: application.date.to_string(),
-            },
-        }
-    }
-}
 
 /// An immutable source owns bytes and one validated provenance variant.
 pub(super) struct Source {
@@ -88,53 +59,20 @@ impl Source {
             return Err(EngineeringError::Capacity("original XML bytes"));
         }
         let digest = AssetDigest::from(<[u8; 32]>::from(Sha256::digest(&original)));
-        let (encoding, offset, explicit_endianness) = if original.starts_with(&[0xff, 0xfe]) {
-            (XmlEncoding::Utf16Le, 2, false)
-        } else if original.starts_with(&[0xfe, 0xff]) {
-            (XmlEncoding::Utf16Be, 2, false)
-        } else if original.starts_with(&[b'<', 0, b'?', 0]) {
-            (XmlEncoding::Utf16Le, 0, true)
-        } else if original.starts_with(&[0, b'<', 0, b'?']) {
-            (XmlEncoding::Utf16Be, 0, true)
-        } else {
-            (XmlEncoding::Utf8, 0, false)
-        };
-        let canonical = if encoding == XmlEncoding::Utf8 {
-            None
-        } else {
-            let encoded = &original[offset..];
-            if !encoded.len().is_multiple_of(2) {
-                return Err(EngineeringError::InvalidInput(
-                    "UTF-16 source has an incomplete code unit".into(),
-                ));
-            }
-            let units = encoded.as_chunks::<2>().0.iter().map(|bytes| {
-                let pair = [bytes[0], bytes[1]];
-                if encoding == XmlEncoding::Utf16Le {
-                    u16::from_le_bytes(pair)
-                } else {
-                    u16::from_be_bytes(pair)
-                }
-            });
-            let mut decoded = String::new();
-            decoded
-                .try_reserve_exact(encoded.len().min(limits.max_input_bytes))
-                .map_err(|_| EngineeringError::Capacity("canonical XML allocation"))?;
-            for character in char::decode_utf16(units) {
-                let character = character.map_err(|_| {
-                    EngineeringError::InvalidInput("UTF-16 source has an unpaired surrogate".into())
-                })?;
-                if decoded.len().saturating_add(character.len_utf8()) > limits.max_input_bytes {
-                    return Err(EngineeringError::Capacity("canonical UTF-8 XML bytes"));
-                }
-                decoded.push(character);
-            }
-            Some(canonical_declaration(decoded, encoding, explicit_endianness)?.into_bytes())
-        };
-        let parsing_bytes = canonical.as_deref().unwrap_or(&original);
-        let profile = Document::parse(parsing_bytes, limits)
+        let normalized =
+            NormalizedXml::new(&original, limits.max_input_bytes).map_err(|error| match error {
+                EncodingError::Capacity(resource) => EngineeringError::Capacity(resource),
+                EncodingError::Invalid(reason) => EngineeringError::InvalidInput(reason.into()),
+            })?;
+        let profile = Document::parse(normalized.bytes(), limits)
             .map_err(protocol_error)?
             .profile();
+        let encoding = match normalized.encoding() {
+            Encoding::Utf8 => XmlEncoding::Utf8,
+            Encoding::Utf16Le => XmlEncoding::Utf16Le,
+            Encoding::Utf16Be => XmlEncoding::Utf16Be,
+        };
+        let canonical = normalized.into_normalization();
         Ok(Self {
             original,
             digest,
@@ -174,11 +112,7 @@ impl Source {
         limits: nsd::Limits,
         checkpoint: &mut dyn FnMut() -> Result<(), nsd::Error>,
     ) -> Result<(Self, nsd::Document), nsd::Error> {
-        let kernel_role = match role {
-            NsdRole::Data => nsd::Role::Data,
-            NsdRole::Service => nsd::Role::Service,
-            NsdRole::Applicability => nsd::Role::Applicability,
-        };
+        let kernel_role = nsd_input::role(role);
         let namespace = nsd::Document::parse(&original, kernel_role, limits, checkpoint)?;
         let metadata = AssetSource::Nsd {
             schema: namespace.format().identifier().into(),
@@ -224,13 +158,7 @@ impl Source {
             ParsedSource::Scl {
                 encoding, profile, ..
             } => AssetSource::Scl {
-                profile: match profile {
-                    Profile::Edition1 => "2003",
-                    Profile::Edition2 => "2007B",
-                    Profile::Edition2_1 => "2007B4",
-                    Profile::Edition2_2 => "2007C5",
-                }
-                .into(),
+                profile: profile.identifier().into(),
                 encoding: *encoding,
             },
             ParsedSource::Mms { metadata } | ParsedSource::Nsd { metadata } => metadata.clone(),
@@ -280,67 +208,4 @@ pub(super) fn diagnostic(value: &str, maximum: usize) -> String {
 /// Keep protocol rejection semantics at the engineering boundary, without logging input.
 pub(super) fn protocol_error(error: ng_proto_iec61850::scl::error::Error) -> EngineeringError {
     EngineeringError::InvalidInput(diagnostic(&error.to_string(), 4096))
-}
-
-/// Rewrite only the validated encoding value after transcoding, never the source asset.
-fn canonical_declaration(
-    mut text: String,
-    encoding: XmlEncoding,
-    explicit_endianness: bool,
-) -> Result<String, EngineeringError> {
-    let mut reader = Reader::from_str(&text);
-    let first = reader
-        .read_event()
-        .map_err(|_| EngineeringError::InvalidInput("invalid UTF-16 XML declaration".into()))?;
-    let Event::Decl(declaration) = first else {
-        if explicit_endianness {
-            return Err(EngineeringError::InvalidInput(
-                "UTF-16 without a BOM requires its explicit encoding declaration".into(),
-            ));
-        }
-        return Ok(text);
-    };
-    let encoding_value = declaration.encoding().transpose().map_err(|_| {
-        EngineeringError::InvalidInput("malformed UTF-16 encoding declaration".into())
-    })?;
-    let Some(value) = encoding_value else {
-        if explicit_endianness {
-            return Err(EngineeringError::InvalidInput(
-                "UTF-16 without a BOM requires explicit UTF-16LE/BE".into(),
-            ));
-        }
-        return Ok(text);
-    };
-    let expected = match encoding {
-        XmlEncoding::Utf16Le => "UTF-16LE",
-        XmlEncoding::Utf16Be => "UTF-16BE",
-        XmlEncoding::Utf8 => "UTF-8",
-    };
-    if !(value.eq_ignore_ascii_case(expected)
-        || value.eq_ignore_ascii_case("UTF-16") && !explicit_endianness)
-    {
-        return Err(EngineeringError::InvalidInput(
-            "XML encoding declaration contradicts its UTF-16 byte order".into(),
-        ));
-    }
-    let declaration_end = reader.buffer_position() as usize;
-    let value_pointer = value.as_ptr() as usize;
-    let base_pointer = text.as_ptr() as usize;
-    // The slice reader borrows declaration values. Pointer subtraction verifies
-    // its span before replacement; no unsafe dereference or external span is used.
-    let begin = value_pointer
-        .checked_sub(base_pointer)
-        .filter(|start| *start < declaration_end)
-        .ok_or_else(|| {
-            EngineeringError::InvalidInput("encoding value has no original declaration span".into())
-        })?;
-    let end = begin
-        .checked_add(value.len())
-        .filter(|end| *end <= declaration_end)
-        .ok_or_else(|| {
-            EngineeringError::InvalidInput("encoding declaration span overflow".into())
-        })?;
-    drop(value);
-    text.replace_range(begin..end, "UTF-8");
-    Ok(text)
 }

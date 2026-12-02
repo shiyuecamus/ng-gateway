@@ -1,14 +1,17 @@
+#[path = "support/common.rs"]
 mod common;
 use ng_gateway_test_support::control_context;
 
 use chrono::{TimeZone, Utc};
-use common::{build_init_context, build_test_topology_for_version, init_tracing};
-use ng_driver_dlt645::connector::Dl645Connector;
-use ng_driver_dlt645::types::{Dl645Action, Dl645FunctionCode, Dl645Parameter, Dl645Version};
+use common::{build_init_context, build_versioned_topology, init_tracing};
+use ng_driver_dlt645::{
+    connector::Dl645Connector,
+    types::{Dl645Action, Dl645FunctionCode, Dl645Parameter, Dl645Version},
+};
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     southward::{
         supervised::SupervisedDriver,
-        types::DataType,
         validation::{ActionInputLimits, ActionInputs},
         Driver, RuntimeAction,
     },
@@ -28,7 +31,7 @@ async fn wait_connected(driver: &Dl645Driver) {
     tokio::time::timeout(Duration::from_secs(10), async move {
         loop {
             let state = conn_rx.borrow().clone();
-            if state.is_connected() {
+            if state.phase.is_connected() {
                 break;
             }
             if conn_rx.changed().await.is_err() {
@@ -53,13 +56,8 @@ where
     let device_address = "000000000000";
     let empty_dis: [&str; 0] = [];
 
-    let (channel, device, points) = build_test_topology_for_version(
-        Dl645Version::V2007,
-        host,
-        port,
-        device_address,
-        &empty_dis,
-    );
+    let (channel, device, points) =
+        build_versioned_topology(Dl645Version::V2007, host, port, device_address, &empty_dis);
 
     let (ctx, device_arc, _runtime_points) = build_init_context(channel, device, points);
 

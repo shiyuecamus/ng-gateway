@@ -6,6 +6,9 @@ trigger: always_on
 正在通过rust实现一个高性能，高吞吐量，高并发的物联网平台(ng)和物联网网关(ng-gateway)
 
 ### 通用规则 (General Rules)
+
+架构重构 Phase-01 在主仓和 UI 子模块直接实现、验收与修复。主仓构建复用一个 Cargo `target`，测试所需的临时目录随运行清理。保留可重跑的源码、固定输入与一份当前结果摘要。六项完成条件全部通过后关闭本阶段。范围和外部依赖见[主仓退出标准](../../ng-gateway-xtask/policy/phase-01/exit-criteria.md)。
+
 **沟通语言**：所有回复均使用**中文**，技术术语（如 crate 名、协议名）可保留英文
 **代码生成**：所有的生成的代码(struct，trait，function，field，enum等等)必须包含标准的rust英文注释，确保代码通过内联注释和 Rustdoc 进行了详细记录，并且使用英文
 **模块管理**：优先考虑模块化、干净的代码组织和高效的资源管理

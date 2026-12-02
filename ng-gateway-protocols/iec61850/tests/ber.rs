@@ -21,7 +21,7 @@ fn decode(bytes: &[u8]) -> Result<Element<'_>, ProtocolError> {
 }
 
 #[test]
-fn signed_128_bit_values_round_trip_without_narrowing() -> Result<(), ProtocolError> {
+fn signed_i128_round_trip() -> Result<(), ProtocolError> {
     for value in [
         i128::MIN,
         i128::MIN + 1,

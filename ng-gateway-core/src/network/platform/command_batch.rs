@@ -1,15 +1,16 @@
 //! Bounded output and actual process retirement for the existing native command batch.
 
-use super::input_failure;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use super::{interface_commands::InterfaceCommands, native_input};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_domain::{
+    error::{NGError, NGResult},
+    web::input::RequestInput,
+};
 use ng_gateway_runtime::admission::{
     output::{Buffer, Output},
     ByteLease,
 };
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use ng_gateway_runtime::allocation::Shared;
 #[cfg(unix)]
 use nix::{
@@ -24,7 +25,7 @@ use std::{
     io::{self, Write},
     process::{ExitStatus, Stdio},
 };
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use tokio::runtime::Handle;
 use tokio::{
     io::AsyncReadExt,
@@ -33,18 +34,21 @@ use tokio::{
 use tracing::{debug, error, warn};
 
 /// One existing native slot owns the complete batch and every child wait.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub(super) async fn run(program: &'static str, commands: InterfaceCommands) -> NGResult<()> {
     let context = commands.context();
     let original = context.origin().allocation_budget().clone();
-    let request =
-        Shared::try_new(&original, move || context.map(|()| commands)).map_err(input_failure)?;
+    let request = Shared::try_new(&original, move || context.map(|()| commands))
+        .map_err(NGError::network_admission)?;
     let completed = native_input(request, move |request| {
         // The host's PreparedBlockingTask enters the original owning runtime.
         let runtime = Handle::try_current().map_err(|_| NGError::ServiceUnavailable)?;
         let context = request.context();
-        let owner = context.origin().output_owner().map_err(input_failure)?;
-        let mut views = request.views().map_err(input_failure)?;
+        let owner = context
+            .origin()
+            .output_owner()
+            .map_err(NGError::network_admission)?;
+        let mut views = request.views().map_err(NGError::network_admission)?;
         runtime.block_on(async {
             for command in request.iter() {
                 for (slot, text) in views.iter_mut().zip(command.strings()) {
@@ -132,7 +136,7 @@ pub(in crate::network) fn lossy_text(context: &RequestInput<()>, bytes: &[u8]) -
             Ok((text, credit))
         })
         .map(|value| value.into_parts().value)
-        .map_err(input_failure)
+        .map_err(NGError::network_admission)
 }
 
 fn diagnostic(context: &RequestInput<()>, bytes: Buffer) -> NGResult<String> {
@@ -155,7 +159,7 @@ fn diagnostic(context: &RequestInput<()>, bytes: Buffer) -> NGResult<String> {
             Ok((text, credit))
         })
         .map(|value| value.into_parts().value)
-        .map_err(input_failure)
+        .map_err(NGError::network_admission)
 }
 
 fn io_failure(
@@ -179,7 +183,7 @@ fn io_failure(
         },
         Err(error) => {
             warn!(%cause, "network command diagnostic backing refused");
-            input_failure(error)
+            NGError::network_admission(error)
         }
     }
 }
@@ -216,7 +220,7 @@ fn status_failure(
         },
         Err(error) => {
             warn!(code = ?status.code(), "network command status backing refused");
-            input_failure(error)
+            NGError::network_admission(error)
         }
     }
 }
@@ -251,16 +255,16 @@ pub(in crate::network) async fn read_child(
     args: &[&str],
     environment: &[(&str, &str)],
 ) -> NGResult<Buffer> {
-    context.check().map_err(input_failure)?;
-    owner.check_output().map_err(input_failure)?;
-    let mut stdout = Buffer::new(owner.clone()).map_err(input_failure)?;
-    let mut stderr = Buffer::new(owner.clone()).map_err(input_failure)?;
+    context.check().map_err(NGError::network_admission)?;
+    owner.check_output().map_err(NGError::network_admission)?;
+    let mut stdout = Buffer::new(owner.clone()).map_err(NGError::network_admission)?;
+    let mut stderr = Buffer::new(owner.clone()).map_err(NGError::network_admission)?;
     // Two fixed read stages are bounded by the one existing native slot.
     let _staging: ByteLease = context
         .origin()
         .allocation_budget()
         .reserve(std::mem::size_of::<[[u8; 8192]; 2]>())
-        .ok_or_else(|| input_failure(io::ErrorKind::OutOfMemory.into()))?;
+        .ok_or_else(|| NGError::network_admission(io::ErrorKind::OutOfMemory.into()))?;
     // Command owns its program/argument/environment OsString copies until its real child wait.
     // Admit their visible records and text before constructing those receiving representations.
     let records = std::alloc::Layout::array::<OsString>(
@@ -290,7 +294,7 @@ pub(in crate::network) async fn read_child(
     let _command_credit = owner
         .allocation_budget()
         .reserve(copies)
-        .ok_or_else(|| input_failure(io::ErrorKind::OutOfMemory.into()))?;
+        .ok_or_else(|| NGError::network_admission(io::ErrorKind::OutOfMemory.into()))?;
     let line = CommandLine { program, args };
     debug!(command = %line, "Running network configuration command");
     let mut command = Command::new(program);
@@ -379,7 +383,7 @@ pub(in crate::network) async fn read_child(
                     | io::ErrorKind::BrokenPipe
                     | io::ErrorKind::TimedOut
             ) {
-                Err(input_failure(primary))
+                Err(NGError::network_admission(primary))
             } else {
                 Err(io_failure(context, owner, &line, primary))
             }
@@ -397,6 +401,10 @@ mod native_input_tests {
         },
         execution::{RuntimeContext, RuntimeOwner},
     };
+    #[cfg(unix)]
+    use nix::sys::signal::kill;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},
@@ -487,7 +495,6 @@ mod native_input_tests {
     #[test]
     fn native_nonzero_status_diagnostic_keeps_error_family_text_and_receipt(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::process::ExitStatusExt;
         let original = ByteBudget::try_new(64 * 1024)?;
         let root = original.used_bytes();
         let (context, owner, gate) = fixture(&original)?;
@@ -552,7 +559,6 @@ mod native_input_tests {
 
     #[cfg(unix)]
     fn assert_reaped(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-        use nix::sys::signal::kill;
         let pid: i32 = std::fs::read_to_string(path)?.trim().parse()?;
         assert_eq!(
             kill(Pid::from_raw(pid), None),
@@ -629,8 +635,8 @@ mod native_input_tests {
             .ok_or("text pressure")?;
         assert!(matches!(
             lossy_text(&context, b" \t\xffx\n"),
-            Err(NGError::WebError(
-                ng_gateway_error::web::WebError::TooManyRequests
+            Err(NGError::NetworkAdmission(
+                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
             ))
         ));
         drop(pressure);
@@ -665,8 +671,8 @@ mod native_input_tests {
         ], &[]));
         assert!(matches!(
             result,
-            Err(NGError::WebError(
-                ng_gateway_error::web::WebError::TooManyRequests
+            Err(NGError::NetworkAdmission(
+                ng_gateway_domain::error::network::NetworkAdmissionError::Capacity(_)
             ))
         ));
         assert_reaped(std::path::Path::new(path))?;
@@ -714,8 +720,8 @@ mod native_input_tests {
             cancelled?;
             assert!(matches!(
                 result,
-                Err(NGError::WebError(
-                    ng_gateway_error::web::WebError::ServiceUnavailable
+                Err(NGError::NetworkAdmission(
+                    ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
                 ))
             ));
             Ok::<(), Box<dyn std::error::Error>>(())
@@ -829,12 +835,12 @@ mod native_input_tests {
             if timed_out {
                 assert!(matches!(
                     stopped,
-                    Err(NGError::WebError(
-                        ng_gateway_error::web::WebError::RequestTimeout
+                    Err(NGError::NetworkAdmission(
+                        ng_gateway_domain::error::network::NetworkAdmissionError::Deadline(_)
                     ))
                 ));
             } else {
-                assert!(matches!(stopped, Err(NGError::WebError(_))));
+                assert!(matches!(stopped, Err(NGError::NetworkAdmission(_))));
             }
             assert_reaped(&pid)?;
             drop(owner);

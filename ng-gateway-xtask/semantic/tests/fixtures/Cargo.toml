@@ -1,0 +1,4 @@
+[workspace]
+members = ["consumer", "nominal", "shapes"]
+default-members = ["consumer"]
+resolver = "2"

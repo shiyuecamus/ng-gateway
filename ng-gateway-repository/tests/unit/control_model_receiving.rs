@@ -1,9 +1,14 @@
 //! Inert complete metadata reads only: no resolution, dispatch, control or Session runs.
 use crate::{
-    action::ActionRepository, channel_configuration::ChannelConfigurationRepository,
+    action::read::{receive_by_id, SqliteActionReader},
+    channel_configuration::{
+        read::{ActivationEvidence, SqliteChannelActivationReader},
+        ChannelConfigurationRepository,
+    },
     driver::DriverRepository,
+    persistence::{action, configuration_state::ConfigurationState, driver},
 };
-use ng_gateway_error::storage::StorageError;
+use ng_gateway_domain::{error::storage::StorageError, ports::driver_read::DriverReadError};
 use ng_gateway_runtime::{
     admission::{native::NativeJoinScope, ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Buffer, Shared},
@@ -14,7 +19,7 @@ use sea_orm::{
         sqlite::{SqliteConnectOptions, SqlitePoolOptions},
         ConnectOptions,
     },
-    DatabaseConnection, SqlxSqliteConnector,
+    DatabaseConnection, EntityTrait, SqlxSqliteConnector,
 };
 use serde::Serialize;
 use std::{io, mem::discriminant};
@@ -152,9 +157,9 @@ fn action_error(error: crate::action::read::ReadError) -> StorageError {
     }
 }
 /// Capacity is deliberately kept outside the native storage baseline.
-fn driver_error(error: crate::driver::read::ReadError) -> StorageError {
+fn driver_error(error: DriverReadError) -> StorageError {
     match error {
-        crate::driver::read::ReadError::Storage(error) => error,
+        DriverReadError::Storage(error) => error,
         other => panic!("unexpected receiving failure: {other}"),
     }
 }
@@ -172,15 +177,27 @@ async fn action_complete_native_values_and_trailing_json_first_errors() -> TestR
         let fixture = Fixture::new("action", &ACTION, &overrides).await?;
         let original = ByteBudget::try_new(16 * 1024 * 1024)?;
         let receipt = receiving(&original)?;
-        equivalent(
-            ActionRepository::find_by_id(&fixture.db, 1).await,
-            ActionRepository::read_by_id(&fixture.db, 1, &receipt)
-                .await
-                .map_err(action_error),
-        )?;
-        assert!(ActionRepository::read_by_id(&fixture.db, 2, &receipt)
-            .await?
-            .is_none());
+        let expected = action::Entity::find_by_id(1)
+            .one(&fixture.db)
+            .await
+            .map_err(StorageError::database);
+        let received = receive_by_id(&fixture.db, 1, &receipt).await;
+        let reader = SqliteActionReader::new(fixture.db.clone());
+        match (&received, reader.control_device_id(1, &receipt).await) {
+            (Ok(Some(model)), Ok(Some(device_id))) => assert_eq!(model.device_id, device_id),
+            (Err(full), Err(projected)) => {
+                assert_eq!(discriminant(full), discriminant(&projected));
+                assert_eq!(full.to_string(), projected.to_string());
+            }
+            _ => {
+                return Err(
+                    io::Error::other("control device read differs from full receiving").into(),
+                )
+            }
+        }
+        equivalent(expected, received.map_err(action_error))?;
+        assert!(receive_by_id(&fixture.db, 2, &receipt).await?.is_none());
+        drop(reader);
         fixture.close().await?;
     }
     Ok(())
@@ -201,7 +218,10 @@ async fn driver_complete_native_values_metadata_dates_and_deferred_null() -> Tes
         let original = ByteBudget::try_new(16 * 1024 * 1024)?;
         let receipt = receiving(&original)?;
         equivalent(
-            DriverRepository::find_by_id(&fixture.db, 1).await,
+            driver::Entity::find_by_id(1)
+                .one(&fixture.db)
+                .await
+                .map_err(StorageError::database),
             DriverRepository::read_by_id(&fixture.db, 1, &receipt)
                 .await
                 .map_err(driver_error),
@@ -229,10 +249,22 @@ async fn configuration_full_decode_precedes_original_validation() -> TestResult 
         let fixture = Fixture::new("channel_configuration", &CONFIG, &overrides).await?;
         let original = ByteBudget::try_new(16 * 1024 * 1024)?;
         let receipt = receiving(&original)?;
+        let reader = SqliteChannelActivationReader::new(fixture.db.clone());
         let expected = ChannelConfigurationRepository::get(&fixture.db, 1).await;
-        let actual = ChannelConfigurationRepository::read(&fixture.db, 1, &receipt).await;
+        let actual = reader.read(1, &receipt).await;
         match (expected, actual) {
-            (Ok(a), Ok(b)) => assert_eq!(a.as_ref(), b.as_deref()),
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.as_ref(), b.as_ref().map(ActivationEvidence::model));
+                if let Some((model, evidence)) = a.as_ref().zip(b.as_ref()) {
+                    let revision = model.desired_revision_value()?;
+                    assert_eq!(
+                        evidence.active_at(revision)?,
+                        model.state == ConfigurationState::Active
+                            && model.applied_revision_value()? == Some(revision)
+                    );
+                    assert!(!evidence.active_at(revision + 1)?);
+                }
+            }
             (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
             _ => {
                 return Err(
@@ -240,11 +272,7 @@ async fn configuration_full_decode_precedes_original_validation() -> TestResult 
                 )
             }
         }
-        assert!(
-            ChannelConfigurationRepository::read(&fixture.db, 2, &receipt)
-                .await?
-                .is_none()
-        );
+        assert!(reader.read(2, &receipt).await?.is_none());
         fixture.close().await?;
     }
     Ok(())
@@ -257,16 +285,28 @@ async fn complete_action_owner_refuses_recovers_and_retires_after_last_alias() -
     let original = ByteBudget::try_new(2 * 1024 * 1024)?;
     let baseline = original.used_bytes();
     let receipt = receiving(&original)?;
+    let reader = SqliteActionReader::new(fixture.db.clone());
     let occupied = Buffer::try_new(&original, original.limit() - original.used_bytes(), |_| {
         0_u8
     })?;
     assert!(matches!(
-        ActionRepository::read_by_id(&fixture.db, 1, &receipt).await,
+        receive_by_id(&fixture.db, 1, &receipt).await,
+        Err(crate::action::read::ReadError::Capacity)
+    ));
+    assert!(matches!(
+        reader.control_device_id(1, &receipt).await,
         Err(crate::action::read::ReadError::Capacity)
     ));
     drop(occupied);
     let row_baseline = fixture.rows.used_bytes();
-    let value = ActionRepository::read_by_id(&fixture.db, 1, &receipt)
+    let control_baseline = original.used_bytes();
+    assert_eq!(reader.control_device_id(1, &receipt).await?, Some(7));
+    assert_eq!(reader.control_device_id(2, &receipt).await?, None);
+    assert_eq!(fixture.rows.used_bytes(), row_baseline);
+    assert_eq!(original.used_bytes(), control_baseline);
+    assert_eq!(receipt.bytes(), 0);
+    drop(reader);
+    let value = receive_by_id(&fixture.db, 1, &receipt)
         .await?
         .ok_or("missing action")?;
     assert_eq!(fixture.rows.used_bytes(), row_baseline);
@@ -314,10 +354,11 @@ async fn configuration_diagnostic_capacity_recovers_and_preserves_native_state_e
 {
     let payload = format!("'{}'", "x".repeat(64 * 1024));
     let fixture = Fixture::new("channel_configuration", &CONFIG, &[("state", &payload)]).await?;
+    let reader = SqliteChannelActivationReader::new(fixture.db.clone());
     let small = ByteBudget::try_new(4096)?;
     let receipt = receiving(&small)?;
     assert!(matches!(
-        ChannelConfigurationRepository::read(&fixture.db, 1, &receipt).await,
+        reader.read(1, &receipt).await,
         Err(crate::channel_configuration::read::ReadError::Capacity)
     ));
     assert_eq!(receipt.bytes(), 0);
@@ -329,7 +370,8 @@ async fn configuration_diagnostic_capacity_recovers_and_preserves_native_state_e
         .await
         .err()
         .ok_or("state accepted")?;
-    let actual = ChannelConfigurationRepository::read(&fixture.db, 1, &receipt)
+    let actual = reader
+        .read(1, &receipt)
         .await
         .err()
         .ok_or("state accepted")?;

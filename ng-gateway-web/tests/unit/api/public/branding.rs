@@ -1,37 +1,41 @@
-//! Real SQLite and Web ownership tests for the branding response helper.
-//! The owned title is admitted before construction and moved without a clone.
-//!
-//! Include as a child test module of `api::public::branding`. The test route below
-//! injects a real database; it does not exercise the global NGAppContext or claim
-//! coverage of the production route registration or multipart upload admission.
+//! The installed branding reader and its original Web response ownership.
 
-use super::{asset_response, BRANDING_FAVICON_URL, BRANDING_LOGO_URL};
-use crate::ingress::owner::{Direction, Origin, Owner};
+use super::{
+    asset_response, configure_public_branding_routes, BRANDING_FAVICON_URL, BRANDING_LOGO_URL,
+};
+use crate::{
+    ingress::owner::{Direction, Origin, Owner},
+    BrandingReads,
+};
 use actix_web::{
     body::MessageBody,
     dev::Decompress,
     error::PayloadError,
     http::{header, StatusCode},
-    middleware::{from_fn, Compress},
-    test, web, App, HttpRequest, HttpResponse,
+    test, web, App, HttpResponse,
 };
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
-use ng_gateway_error::{storage::StorageError, web::WebError, WebResult};
-use ng_gateway_models::domain::branding::BrandingPublicConfig;
-use ng_gateway_repository::branding::{BrandingAssetKind, BrandingRepository};
+use ng_gateway_domain::{
+    lifecycle::ApplicationReadiness,
+    ports::branding::{BrandingAssetKind, BrandingAssetView, BrandingReader},
+    settings::Sqlite,
+};
+use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
-    admission::{native::NativeJoinScope, output::Output, ByteBudget, DataLease},
+    admission::{output::Output, ByteBudget},
     allocation::{Buffer as OwnedBuffer, Shared},
     cancellation::Authority,
     execution::{RuntimeContext, RuntimeOwner},
 };
+use ng_gateway_test_support::sqlite::{sqlite_row_limit, InstalledSqlite};
 use sea_orm::{
     sqlx::{
         self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+        sqlite::{SqliteResultLimitError, SqliteRow},
+        Connection,
     },
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, RuntimeErr, SqlxSqliteConnector,
+    DatabaseConnection,
 };
 use std::{io, time::Instant};
 
@@ -97,67 +101,139 @@ impl ResponseOwner {
     }
 }
 
-/// SQLx uses the actual native join owner and a distinct retained-row data budget.
+const ROW_BUDGET_BYTES: usize = 1024 * 1024;
+
+/// The production installation owns the native scope, its pool and the retained-row domain.
 struct DatabaseFixture {
+    repository: SqliteRepository,
     db: DatabaseConnection,
-    native: NativeJoinScope,
-    rows: ByteBudget,
+    probe_bytes: i64,
+    _installed: InstalledSqlite,
 }
 
 impl DatabaseFixture {
     async fn new(logo: &[u8], favicon: &[u8], updated_at: Option<&str>) -> TestResult<Self> {
-        let native = TEST_EXECUTION.with(|execution| {
-            NativeJoinScope::new(execution.handle(), execution.allocation_budget(), 2)
-        })?;
-        let rows = ByteBudget::try_new(64 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
-            .admitted_on(&native)
-            .row_data_budget(&rows)
-            .max_value_bytes(1024 * 1024)
-            .max_result_rows(4)
-            .max_result_bytes(64 * 1024);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        let initializer = ng_gateway_models::initializer::initializers()
-            .into_iter()
-            .find(|initializer| initializer.name() == "branding")
-            .ok_or_else(|| io::Error::other("branding schema initializer missing"))?;
-        db.execute(&initializer.to_create_table_stmt(DatabaseBackend::Sqlite))
-            .await?;
-        sqlx::query(
-            "INSERT INTO branding(id,app_title,logo_mime,logo_bytes,favicon_mime,\
-             favicon_bytes,updated_at) VALUES(1,'fixture','image/png',?,'image/x-icon',?,?)",
+        let installed = InstalledSqlite::new().await?;
+        let path = installed
+            .path()
+            .to_str()
+            .ok_or("SQLite test path is not UTF-8")?;
+        let config = Sqlite {
+            path: path.into(),
+            auto_create: false,
+            max_connections: 1,
+            max_value_bytes: u32::try_from(ROW_BUDGET_BYTES)?,
+            max_result_bytes: ROW_BUDGET_BYTES,
+            result_storage_bytes: ROW_BUDGET_BYTES,
+            ..Sqlite::default()
+        };
+        let original = TEST_EXECUTION.with(|execution| execution.allocation_budget().clone());
+        let (repository, db) =
+            InstalledSqlite::open_with_pool(&config, original, [0x41; 32].into()).await?;
+        let updated = sqlx::query(
+            "UPDATE branding SET app_title='fixture',logo_mime='image/png',logo_bytes=?,\
+             favicon_mime='image/x-icon',favicon_bytes=?,updated_at=? WHERE id=1",
         )
         .bind(logo)
         .bind(favicon)
         .bind(updated_at)
         .execute(db.get_sqlite_connection_pool())
         .await?;
-        Ok(Self { db, native, rows })
+        assert_eq!(updated.rows_affected(), 1);
+        let probe_bytes = Self::find_row_boundary(&db).await?;
+        Self::worker_fence(&db).await?;
+        Ok(Self {
+            repository,
+            db,
+            probe_bytes,
+            _installed: installed,
+        })
+    }
+
+    /// Calibrate the maximum physically retained row with the actual installed pool.
+    async fn find_row_boundary(db: &DatabaseConnection) -> TestResult<i64> {
+        let mut admitted = i64::try_from(ROW_BUDGET_BYTES - 4096)?;
+        let mut refused = i64::try_from(ROW_BUDGET_BYTES)?;
+        while refused - admitted > 1 {
+            let probe = admitted + (refused - admitted) / 2;
+            match Self::probe_row(db, probe).await {
+                Ok(row) => {
+                    drop(row);
+                    admitted = probe;
+                }
+                Err(sqlx::Error::Decode(cause))
+                    if matches!(
+                        cause.downcast_ref::<SqliteResultLimitError>(),
+                        Some(SqliteResultLimitError::RetainedData {
+                            limit: ROW_BUDGET_BYTES
+                        })
+                    ) =>
+                {
+                    refused = probe
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(admitted)
+    }
+
+    async fn probe_row(db: &DatabaseConnection, bytes: i64) -> Result<SqliteRow, sqlx::Error> {
+        sqlx::query("SELECT zeroblob(?)")
+            .bind(bytes)
+            .fetch_one(db.get_sqlite_connection_pool())
+            .await
+    }
+
+    /// Synchronize the installed single connection before observing process allocation credit.
+    async fn worker_fence(db: &DatabaseConnection) -> TestResult {
+        let mut connection = db.get_sqlite_connection_pool().acquire().await?;
+        // The native worker replies to Ping after retiring the preceding result sender.
+        connection.ping().await?;
+        Ok(())
+    }
+
+    /// Hold an actual row in the same private budget used by the installed branding reader.
+    async fn retain_row(&self) -> TestResult<SqliteRow> {
+        Self::probe_row(&self.db, self.probe_bytes)
+            .await
+            .map_err(Into::into)
     }
 
     /// Explicit timestamps make the same-snapshot assertion independent of wall time.
     async fn replace_logo(&self, mime: &str, bytes: &[u8], updated_at: Option<&str>) -> TestResult {
-        sqlx::query("UPDATE branding SET logo_mime=?,logo_bytes=?,updated_at=? WHERE id=1")
-            .bind(mime)
-            .bind(bytes)
-            .bind(updated_at)
-            .execute(self.db.get_sqlite_connection_pool())
-            .await?;
+        let updated =
+            sqlx::query("UPDATE branding SET logo_mime=?,logo_bytes=?,updated_at=? WHERE id=1")
+                .bind(mime)
+                .bind(bytes)
+                .bind(updated_at)
+                .execute(self.db.get_sqlite_connection_pool())
+                .await?;
+        assert_eq!(updated.rows_affected(), 1);
         Ok(())
     }
 
     async fn close(self) -> TestResult {
-        let Self { db, native, rows } = self;
-        db.close().await?;
-        native.shutdown().await?;
-        assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
-        Ok(())
+        self.repository.close().await.map_err(Into::into)
     }
+}
+
+/// Use the installed borrowing port and finish the synchronous output before its row retires.
+async fn receive_asset<R>(
+    reader: &dyn BrandingReader,
+    kind: BrandingAssetKind,
+    mut receive: impl for<'a> FnMut(BrandingAssetView<'a>) -> TestResult<R>,
+) -> TestResult<R> {
+    let mut result = None;
+    reader
+        .asset(kind, &mut |view| {
+            assert!(
+                result.is_none(),
+                "the selected singleton was received twice"
+            );
+            result = Some(receive(view));
+        })
+        .await?;
+    result.ok_or_else(|| io::Error::other("branding asset missing"))?
 }
 
 /// Pressure is real retained data, not an assumed private allocator cell size.
@@ -183,37 +259,50 @@ fn response_bytes(response: HttpResponse) -> io::Result<Bytes> {
 async fn branding_row_and_output_budgets_refuse_recover_and_follow_last_alias() -> TestResult {
     let expected = vec![0x5a; 8192];
     let database = DatabaseFixture::new(&expected, b"icon", Some("1970-01-01 00:00:01")).await?;
-    let row_baseline = database.rows.used_bytes();
-    assert_eq!(row_baseline, ByteBudget::control_bytes()?);
-    let row_pressure = occupy_except(&database.rows, 0)?;
-    let refused = BrandingRepository::asset(&database.db, BrandingAssetKind::Logo).await;
+    let reader = database.repository.branding_reader();
+    let row_pressure = database.retain_row().await?;
+    let mut received = false;
+    let refused = reader
+        .asset(BrandingAssetKind::Logo, &mut |_| received = true)
+        .await;
+    assert!(!received);
     assert!(matches!(
         refused,
-        Err(StorageError::DBError(DbErr::Query(RuntimeErr::SqlxError(error))))
-            if matches!(error.as_ref(), sqlx::Error::Decode(cause)
-                if matches!(cause.downcast_ref::<sqlx::sqlite::SqliteResultLimitError>(),
-                    Some(sqlx::sqlite::SqliteResultLimitError::RetainedData { .. })))
+        Err(error) if matches!(sqlite_row_limit(&error),
+            Some(SqliteResultLimitError::RetainedData { limit: ROW_BUDGET_BYTES }))
     ));
     drop(row_pressure);
-    assert_eq!(database.rows.used_bytes(), row_baseline);
-    let asset = BrandingRepository::asset(&database.db, BrandingAssetKind::Logo)
-        .await?
-        .ok_or_else(|| io::Error::other("branding asset missing"))?;
-    let retained_row = database.rows.used_bytes();
-    assert!(retained_row >= row_baseline + expected.len());
+    let updated_at = receive_asset(reader.as_ref(), BrandingAssetKind::Logo, |asset| {
+        assert_eq!(asset.bytes, expected.as_slice());
+        assert_eq!(asset.mime, "image/png");
+        assert_eq!(
+            asset.updated_at.map(|value| value.timestamp_millis()),
+            Some(1000)
+        );
+        Ok(asset.updated_at)
+    })
+    .await?;
+    // The worker can still own the result sender after the selected row is released.
+    DatabaseFixture::worker_fence(&database.db).await?;
 
     let response_owner = ResponseOwner::new()?;
+    let output = &response_owner.output;
     let original = response_owner.owner.allocation_budget().clone();
-    let output_baseline = original.used_bytes();
     let request = test::TestRequest::with_uri("/branding/logo").to_http_request();
-
+    let output_baseline = original.used_bytes();
+    // Reuse the verified fixture to measure the output boundary without concurrent SQLite work.
+    let view = || BrandingAssetView {
+        bytes: &expected,
+        mime: "image/png",
+        updated_at,
+    };
     // Buffer starts with 128 bytes and admits replacement before releasing them.
     let refused_pressure = occupy_except(&original, expected.len() + 127)?;
     let pressured = original.used_bytes();
-    let refused = response_owner
-        .output
+    assert_eq!(original.limit() - pressured, expected.len() + 127);
+    let refused = output
         .clone()
-        .sync_scope(|| asset_response(&request, &asset, "public, max-age=3600"))?;
+        .sync_scope(|| asset_response(&request, view(), "public, max-age=3600"))?;
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         refused
@@ -227,23 +316,26 @@ async fn branding_row_and_output_budgets_refuse_recover_and_follow_last_alias() 
         br#"{"message":"Too many requests"}"#
     );
     assert_eq!(original.used_bytes(), pressured);
-    assert_eq!(database.rows.used_bytes(), retained_row);
     drop(refused_pressure);
     assert_eq!(original.used_bytes(), output_baseline);
 
     let accepted_pressure = occupy_except(&original, expected.len() + 128)?;
-    let accepted = response_owner
-        .output
+    assert_eq!(
+        original.limit() - original.used_bytes(),
+        expected.len() + 128
+    );
+    let accepted = output
         .clone()
-        .sync_scope(|| asset_response(&request, &asset, "public, max-age=3600"))?;
+        .sync_scope(|| asset_response(&request, view(), "public, max-age=3600"))?;
     assert_eq!(accepted.status(), StatusCode::OK);
     let bytes = response_bytes(accepted)?;
     assert_eq!(&bytes[..], expected.as_slice());
     drop(accepted_pressure);
     assert_eq!(original.used_bytes(), output_baseline + expected.len());
-    drop(asset);
-    assert_eq!(database.rows.used_bytes(), row_baseline);
 
+    // The response still owns its bytes, but the original SQLite domain can admit pressure again.
+    drop(database.retain_row().await?);
+    DatabaseFixture::worker_fence(&database.db).await?;
     let clone = bytes.clone();
     let slice = bytes.slice(17..31);
     drop(bytes);
@@ -253,6 +345,7 @@ async fn branding_row_and_output_budgets_refuse_recover_and_follow_last_alias() 
     assert_eq!(&slice[..], &expected[17..31]);
     drop(slice);
     assert_eq!(original.used_bytes(), output_baseline);
+    drop(reader);
     response_owner.shutdown().await?;
     database.close().await
 }
@@ -261,20 +354,19 @@ async fn branding_row_and_output_budgets_refuse_recover_and_follow_last_alias() 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn branding_snapshot_cache_null_timestamp_and_empty_body_keep_wire_semantics() -> TestResult {
     let database = DatabaseFixture::new(b"old-logo", b"", Some("1970-01-01 00:00:01")).await?;
-    let old = BrandingRepository::asset(&database.db, BrandingAssetKind::Logo)
-        .await?
-        .ok_or_else(|| io::Error::other("old logo missing"))?;
-    database
-        .replace_logo("image/webp", b"new-logo-body", Some("1970-01-01 00:00:02"))
-        .await?;
+    let reader = database.repository.branding_reader();
     let response_owner = ResponseOwner::new()?;
+    let output = &response_owner.output;
     let original = response_owner.owner.allocation_budget().clone();
     let output_baseline = original.used_bytes();
     let request = test::TestRequest::with_uri("/branding/logo").to_http_request();
-    let response = response_owner
-        .output
-        .clone()
-        .sync_scope(|| asset_response(&request, &old, "public, max-age=3600"))?;
+    let response = receive_asset(reader.as_ref(), BrandingAssetKind::Logo, |view| {
+        output
+            .clone()
+            .sync_scope(|| asset_response(&request, view, "public, max-age=3600"))
+            .map_err(Into::into)
+    })
+    .await?;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response
@@ -298,15 +390,58 @@ async fn branding_snapshot_cache_null_timestamp_and_empty_body_keep_wire_semanti
         Some("W/\"1000-8\"")
     );
     assert_eq!(&response_bytes(response)?[..], b"old-logo");
+    DatabaseFixture::worker_fence(&database.db).await?;
     assert_eq!(original.used_bytes(), output_baseline);
 
-    let current = BrandingRepository::asset(&database.db, BrandingAssetKind::Logo)
-        .await?
-        .ok_or_else(|| io::Error::other("new logo missing"))?;
-    let response = response_owner
-        .output
-        .clone()
-        .sync_scope(|| asset_response(&request, &current, "public, max-age=3600"))?;
+    let conditional = test::TestRequest::with_uri("/branding/logo")
+        .insert_header((header::IF_NONE_MATCH, "W/\"1000-8\""))
+        .to_http_request();
+    let verify_not_modified = |view: BrandingAssetView<'_>| -> TestResult {
+        let response = output
+            .clone()
+            .sync_scope(|| asset_response(&conditional, view, "public, max-age=3600"))?;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some("W/\"1000-8\"")
+        );
+        assert!(response_bytes(response)?.is_empty());
+        Ok(())
+    };
+    let updated_at = receive_asset(reader.as_ref(), BrandingAssetKind::Logo, |view| {
+        assert_eq!(view.bytes, b"old-logo");
+        assert_eq!(view.mime, "image/png");
+        let updated_at = view.updated_at;
+        verify_not_modified(view)?;
+        Ok(updated_at)
+    })
+    .await?;
+    DatabaseFixture::worker_fence(&database.db).await?;
+    assert_eq!(original.used_bytes(), output_baseline);
+    let pressure = occupy_except(&original, 0)?;
+    verify_not_modified(BrandingAssetView {
+        bytes: b"old-logo",
+        mime: "image/png",
+        updated_at,
+    })?;
+    assert_eq!(original.used_bytes(), original.limit());
+    drop(pressure);
+    assert_eq!(original.used_bytes(), output_baseline);
+
+    database
+        .replace_logo("image/webp", b"new-logo-body", Some("1970-01-01 00:00:02"))
+        .await?;
+    let response = receive_asset(reader.as_ref(), BrandingAssetKind::Logo, |view| {
+        output
+            .clone()
+            .sync_scope(|| asset_response(&conditional, view, "public, max-age=3600"))
+            .map_err(Into::into)
+    })
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response
             .headers()
@@ -323,100 +458,68 @@ async fn branding_snapshot_cache_null_timestamp_and_empty_body_keep_wire_semanti
     );
     assert_eq!(&response_bytes(response)?[..], b"new-logo-body");
 
-    let conditional = test::TestRequest::with_uri("/branding/logo")
-        .insert_header((header::IF_NONE_MATCH, "W/\"1000-8\""))
-        .to_http_request();
-    let pressure = occupy_except(&original, 0)?;
-    let response = response_owner
-        .output
-        .clone()
-        .sync_scope(|| asset_response(&conditional, &old, "public, max-age=3600"))?;
-    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
-    assert_eq!(
-        response
-            .headers()
-            .get(header::ETAG)
-            .and_then(|value| value.to_str().ok()),
-        Some("W/\"1000-8\"")
-    );
-    assert!(response_bytes(response)?.is_empty());
-    assert_eq!(original.used_bytes(), original.limit());
-    drop(pressure);
-    assert_eq!(original.used_bytes(), output_baseline);
-    drop((old, current));
-
     sqlx::query("UPDATE branding SET updated_at=NULL WHERE id=1")
         .execute(database.db.get_sqlite_connection_pool())
         .await?;
-    let empty = BrandingRepository::asset(&database.db, BrandingAssetKind::Favicon)
-        .await?
-        .ok_or_else(|| io::Error::other("favicon missing"))?;
-    assert!(empty.updated_at()?.is_none());
     let request = test::TestRequest::with_uri("/branding/favicon.ico").to_http_request();
+    let verify_empty_favicon = |view: BrandingAssetView<'_>| -> TestResult {
+        let response = output
+            .clone()
+            .sync_scope(|| asset_response(&request, view, "no-cache"))?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("image/x-icon")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some("W/\"0-0\"")
+        );
+        assert!(response_bytes(response)?.is_empty());
+        Ok(())
+    };
+    receive_asset(reader.as_ref(), BrandingAssetKind::Favicon, |view| {
+        assert!(view.updated_at.is_none());
+        assert!(view.bytes.is_empty());
+        assert_eq!(view.mime, "image/x-icon");
+        verify_empty_favicon(view)
+    })
+    .await?;
+    DatabaseFixture::worker_fence(&database.db).await?;
+    assert_eq!(original.used_bytes(), output_baseline);
     let pressure = occupy_except(&original, 0)?;
-    let response = response_owner
-        .output
-        .clone()
-        .sync_scope(|| asset_response(&request, &empty, "no-cache"))?;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok()),
-        Some("image/x-icon")
-    );
-    assert_eq!(
-        response
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .and_then(|value| value.to_str().ok()),
-        Some("no-cache")
-    );
-    assert_eq!(
-        response
-            .headers()
-            .get(header::ETAG)
-            .and_then(|value| value.to_str().ok()),
-        Some("W/\"0-0\"")
-    );
-    assert!(response_bytes(response)?.is_empty());
+    verify_empty_favicon(BrandingAssetView {
+        bytes: b"",
+        mime: "image/x-icon",
+        updated_at: None,
+    })?;
     assert_eq!(original.used_bytes(), original.limit());
     drop(pressure);
-    drop(empty);
     assert_eq!(original.used_bytes(), output_baseline);
+    drop(reader);
     response_owner.shutdown().await?;
     database.close().await
 }
 
-/// This test-only route uses the production response helper and real repository.
-async fn fixture_logo(
-    request: HttpRequest,
-    db: web::Data<DatabaseConnection>,
-) -> WebResult<HttpResponse> {
-    let asset = BrandingRepository::asset(db.get_ref(), BrandingAssetKind::Logo)
-        .await?
-        .ok_or_else(|| WebError::InternalError("fixture branding missing".into()))?;
-    asset_response(&request, &asset, "public, max-age=3600")
-}
+struct Ready;
 
-/// This metadata fixture follows the real borrowed DTO and admitted JSON writer path.
-async fn fixture_metadata(db: web::Data<DatabaseConnection>) -> WebResult<HttpResponse> {
-    let metadata = BrandingRepository::metadata(db.get_ref())
-        .await?
-        .ok_or_else(|| WebError::InternalError("fixture branding missing".into()))?;
-    let body = BrandingPublicConfig {
-        title: metadata.title()?,
-        logo_url: BRANDING_LOGO_URL,
-        favicon_url: BRANDING_FAVICON_URL,
-        updated_at: metadata.updated_at()?,
-    };
-    ng_gateway_error::web::json_response(
-        Output::current()?,
-        HttpResponse::Ok().insert_header((header::CACHE_CONTROL, "no-cache")),
-        &body,
-    )
-    .map_err(WebError::from)
+impl ApplicationReadiness for Ready {
+    fn is_ready(&self) -> bool {
+        true
+    }
 }
 
 /// Real Compress preserves supported image MIME and encodes the public metadata JSON.
@@ -425,47 +528,29 @@ async fn fixture_metadata(db: web::Data<DatabaseConnection>) -> WebResult<HttpRe
 async fn branding_real_compress_pipeline_preserves_body_and_native_owner() -> TestResult {
     let source = vec![0x4f; 8192];
     let database = DatabaseFixture::new(&source, b"icon", None).await?;
-    let original = TEST_EXECUTION.with(|execution| execution.allocation_budget().clone());
-    let title_bytes = "界".len() * 128;
-    let credit = original
-        .reserve(title_bytes)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
-    let title_owner = Shared::try_new(&original, move || DataLease::from(credit))?;
-    let mut title = String::new();
-    title.try_reserve_exact(title_bytes)?;
-    assert_eq!(title.capacity(), title_bytes);
-    for _ in 0..128 {
-        title.push('界');
-    }
-    BrandingRepository::update_title(&database.db, title, &title_owner).await?;
-    drop(title_owner);
-    let row_baseline = database.rows.used_bytes();
+    let updated = sqlx::query("UPDATE branding SET app_title=? WHERE id=1")
+        .bind("界".repeat(128))
+        .execute(database.db.get_sqlite_connection_pool())
+        .await?;
+    assert_eq!(updated.rows_affected(), 1);
     let owner = web_owner()?;
+    let readiness = Shared::try_new(owner.allocation_budget(), || Ready)?
+        .map(|ready| ready as &dyn ApplicationReadiness);
     let app = test::init_service(
         App::new()
             .app_data(owner.clone())
-            .app_data(web::Data::new(database.db.clone()))
-            .service(
-                web::resource("/fixture-branding-logo")
-                    .wrap(from_fn(crate::ingress::bind_output))
-                    .wrap(Compress::default())
-                    .wrap(from_fn(crate::ingress::capture_arrival))
-                    .route(web::get().to(fixture_logo)),
-            )
-            .service(
-                web::resource("/fixture-branding.json")
-                    .wrap(from_fn(crate::ingress::bind_output))
-                    .wrap(Compress::default())
-                    .wrap(from_fn(crate::ingress::capture_arrival))
-                    .route(web::get().to(fixture_metadata)),
-            ),
+            .app_data(web::Data::new(BrandingReads {
+                repository: database.repository.branding_reader(),
+                readiness,
+            }))
+            .configure(configure_public_branding_routes),
     )
     .await;
 
     let response = test::call_service(
         &app,
         test::TestRequest::get()
-            .uri("/fixture-branding-logo")
+            .uri(BRANDING_LOGO_URL)
             .insert_header((header::ACCEPT_ENCODING, "gzip"))
             .to_request(),
     )
@@ -473,12 +558,34 @@ async fn branding_real_compress_pipeline_preserves_body_and_native_owner() -> Te
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
     assert_eq!(&test::read_body(response).await[..], source.as_slice());
-    assert_eq!(database.rows.used_bytes(), row_baseline);
+    drop(database.retain_row().await?);
+
+    for path in [BRANDING_FAVICON_URL, "/favicon.ico"] {
+        let response =
+            test::call_service(&app, test::TestRequest::get().uri(path).to_request()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .ok_or("favicon MIME missing")?,
+            "image/x-icon"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .ok_or("favicon cache policy missing")?,
+            "no-cache"
+        );
+        assert_eq!(&test::read_body(response).await[..], b"icon");
+        drop(database.retain_row().await?);
+    }
 
     let response = test::call_service(
         &app,
         test::TestRequest::get()
-            .uri("/fixture-branding.json")
+            .uri("/branding.json")
             .insert_header((header::ACCEPT_ENCODING, "gzip"))
             .to_request(),
     )
@@ -508,7 +615,7 @@ async fn branding_real_compress_pipeline_preserves_body_and_native_owner() -> Te
     let headers = response.headers().clone();
     let compressed = test::read_body(response).await;
     assert!(!compressed.is_empty());
-    assert_eq!(database.rows.used_bytes(), row_baseline);
+    drop(database.retain_row().await?);
 
     // Use the existing public decoder; no new codec dependency or hand-written parser.
     let decoded = {

@@ -10,6 +10,7 @@ use super::{
     trust,
     types::{OpcUaChannel, OpcUaChannelConfig, SecurityMode},
 };
+use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
@@ -32,18 +33,17 @@ use opcua_client::{
     },
     ClientBuilder, ConnectionSource, IdentityToken, Session as UaSession, SessionEventLoop,
 };
-use opcua_core::comms::frame_reader::FrameReader;
 use opcua_core::{
     comms::{
+        frame_reader::FrameReader,
         tcp_codec::{FrameSizeLimit, TcpCodec},
         url::{hostname_port_from_url, EndpointUrl},
     },
     constants::DEFAULT_OPC_UA_SERVER_PORT,
 };
 use opcua_crypto::{rsa_key::RsaSignatureAlgorithm, SecurityPolicy as UaSecurityPolicy};
-use opcua_types::admission::shared::SharedDecoded;
-use opcua_types::admission::{DecodeScope, Decoded};
 use opcua_types::{
+    admission::{shared::SharedDecoded, DecodeScope, Decoded},
     DecodingOptions, EndpointDescription, Error as UaError, MessageSecurityMode, StatusCode,
     UserTokenType,
 };
@@ -297,7 +297,6 @@ pub(super) struct MeteredTcpConnector {
 }
 
 impl MeteredTcpConnector {
-    #[inline]
     pub fn new(
         endpoint_url: EndpointUrl,
         transport_meter: Arc<dyn SouthwardTransportMeter>,
@@ -639,16 +638,18 @@ impl NgConnector for OpcUaConnector {
                 "OPC UA trust preparation requires a multithreaded driver runtime".into(),
             ));
         }
+        let allocation_budget =
+            native_budget(&ctx.pending_ingress).map_err(|_| DriverError::DataAdmission)?;
         let (pki_dir, client_certificate_sha256) = tokio::task::block_in_place(|| {
             let pki_dir = trust::prepare(
                 channel.id,
                 &channel.config,
-                DecodeScope::new(&ctx.pending_ingress),
+                DecodeScope::new(&allocation_budget),
             )?;
             let digest = Self::materialize_client_certificate(
                 &channel.config,
                 &pki_dir,
-                &ctx.pending_ingress,
+                &allocation_budget,
             )?;
             Ok::<_, DriverError>((pki_dir, digest))
         })?;
@@ -657,6 +658,7 @@ impl NgConnector for OpcUaConnector {
             Arc::clone(&channel),
             Arc::clone(&ctx.ingress),
             &ctx,
+            allocation_budget.clone(),
         )?);
         Ok(Self {
             channel,
@@ -665,7 +667,7 @@ impl NgConnector for OpcUaConnector {
             pki_dir,
             client_certificate_sha256,
             certificate_reads: Arc::new(Semaphore::new(MAX_PUBLIC_CERTIFICATE_READS)),
-            allocation_budget: ctx.pending_ingress.clone(),
+            allocation_budget,
         })
     }
 
@@ -702,15 +704,16 @@ impl NgConnector for OpcUaConnector {
                 "certificate work requires the multithreaded plugin runtime".into(),
             ));
         }
+        let allocation = native_budget(context.allocation_budget()).map_err(|_| {
+            DriverError::ResourceExhausted {
+                resource: "OPC UA public certificate work".into(),
+            }
+        })?;
         let identity = context
             .observe(async {
                 // No detached File::open/read worker can outlive this poll and its read permit.
                 tokio::task::block_in_place(|| {
-                    read_public_identity(
-                        &self.pki_dir,
-                        self.client_certificate_sha256,
-                        context.allocation_budget(),
-                    )
+                    read_public_identity(&self.pki_dir, self.client_certificate_sha256, &allocation)
                 })
             })
             .await?;

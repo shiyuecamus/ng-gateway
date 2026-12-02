@@ -18,20 +18,20 @@ use super::{
     producer::{build_producer_config, ProducerOwner},
     session::{KafkaSession, KafkaSessionArgs},
 };
+use ng_gateway_northward_codec::downlink::{DownlinkKind, DownlinkRouteTable};
+use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
-    northward::{
-        downlink::{DownlinkKind, DownlinkRouteTable},
-        runtime_api::NorthwardRuntimeApi,
-        NorthwardIngress, NorthwardInitContext,
-    },
+    northward::event_ingress::NorthwardEventSender,
+    northward::{runtime_api::NorthwardRuntimeApi, NorthwardInitContext},
     retry::RetryPolicy,
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
+
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -43,7 +43,7 @@ pub struct KafkaConnector {
     app_id: i32,
     app_name: String,
     runtime: Arc<dyn NorthwardRuntimeApi>,
-    events_tx: mpsc::Sender<NorthwardIngress>,
+    events_tx: NorthwardEventSender,
     original: ByteBudget,
     retry_policy: RetryPolicy,
     downlink: Option<ConsumerPlan>,
@@ -77,6 +77,8 @@ impl KafkaConnector {
             routes: table,
             headers: routes.header_limits,
         });
+        let original = native_budget(&ctx.allocation_budget)
+            .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
 
         Ok(Self {
             config,
@@ -84,7 +86,7 @@ impl KafkaConnector {
             app_name: ctx.app_name,
             runtime: ctx.runtime,
             events_tx: ctx.events_tx,
-            original: ctx.allocation_budget,
+            original,
             retry_policy: ctx.retry_policy,
             downlink,
         })
@@ -97,7 +99,6 @@ impl Connector for KafkaConnector {
     type Handle = KafkaHandle;
     type Session = KafkaSession;
 
-    #[inline]
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where
         Self: Sized,
@@ -144,7 +145,7 @@ impl Connector for KafkaConnector {
                 self.app_name.clone(),
                 Arc::clone(&self.runtime),
                 outbound_tx,
-                ng_gateway_runtime::cancellation::Cancellation::from(&ctx.cancel),
+                ng_gateway_sdk::cancellation::Cancellation::from(&ctx.cancel),
                 self.original.clone(),
             )),
             producer,

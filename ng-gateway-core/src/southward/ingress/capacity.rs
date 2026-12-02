@@ -1,14 +1,14 @@
 //! Live thresholds on the original authoritative southward state reservation.
 
 use chrono::Utc;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         southward_retained_state::{
             ChannelRetainedStateQuotaSnapshot, SouthwardRetainedStateQuotaSnapshot,
         },
         QuotaAmount, QuotaPolicyWitness, QuotaUsage,
     },
+    error::{NGError, NGResult},
     settings::SouthwardRetainedStateLimits,
 };
 use ng_gateway_runtime::admission::ByteBudget;

@@ -1,10 +1,11 @@
 //! Typed gateway configuration; all wire facts are owned by ng-proto-cjt188.
 
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::ConnectionPolicy,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         DriverConfig, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
     transform::Transform,

@@ -11,15 +11,13 @@ use super::{
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    southward::{
-        model::SouthwardInitContext,
-        transport::tcp::{Connector as TcpConnector, Endpoint},
-    },
+    southward::model::SouthwardInitContext,
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
+use ng_gateway_southward_transport::tcp::{Connector as TcpConnector, Endpoint};
 use std::{
     sync::Arc,
     time::{Duration, Instant},

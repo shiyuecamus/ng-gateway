@@ -1,42 +1,14 @@
 [package]
 name = "ng-gateway-error"
-edition = { workspace = true }
-publish = { workspace = true }
-version = { workspace = true }
-rust-version = { workspace = true }
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+description = "Stable Gateway request and native-extension failure contracts"
 
-[dependencies.ng-gateway-sdk]
-workspace = true
-
-[dependencies.ng-gateway-runtime]
-workspace = true
-
-# Error Handling
-[dependencies.thiserror]
-workspace = true
-[dependencies.anyhow]
-workspace = true
-
-# ORM
-[dependencies.sea-orm]
-workspace = true
-
-# Asynchronous Runtime
-[dependencies.tokio]
-workspace = true
-
-# Configuration Management
-[dependencies.config]
-workspace = true
-
-# Serialization Support
-[dependencies.serde]
-workspace = true
-[dependencies.serde_json]
-workspace = true
-[dependencies.actix-web]
-workspace = true
-[dependencies.actix-multipart]
-workspace = true
-
-# TLS
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

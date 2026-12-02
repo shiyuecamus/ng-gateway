@@ -6,14 +6,14 @@
 //! Path's default 404. No custom PathConfig/QueryConfig handler is installed on
 //! this closed management surface; custom response bodies are not generalized.
 
+use crate::response::error::output_failure;
 use actix_web::{
     body::BoxBody,
     http::{header, StatusCode},
     Error, HttpResponse, ResponseError,
 };
 use bytes::Bytes;
-use ng_gateway_error::web::output_failure;
-use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_domain::web::input::RequestInput;
 use ng_gateway_runtime::admission::output::Buffer as OutputBuffer;
 use std::{fmt, io, io::Write as _};
 

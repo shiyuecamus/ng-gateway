@@ -1,7 +1,7 @@
 //! Numeric observations of the original TLS worker and signer reservations.
 
 use super::{crypto::Compiled, Error, Result};
-use ng_gateway_models::domain::resource_quota::{
+use ng_gateway_domain::domain::resource_quota::{
     web_tls::{
         WebTlsPemFootprint, WebTlsPemQuotaSnapshot, WebTlsQuotaMode, WebTlsQuotaPolicy,
         WebTlsQuotaSnapshot, WebTlsQuotaSource, WebTlsWorkQuotaSnapshot,

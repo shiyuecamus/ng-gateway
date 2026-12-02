@@ -1,8 +1,8 @@
 //! Actual data receiving for saved-connection results and restore fingerprints.
 
-use ng_gateway_models::domain::network::SavedWifiConnection;
+use ng_gateway_domain::domain::network::SavedWifiConnection;
 #[cfg(any(test, target_os = "macos"))]
-use ng_gateway_models::domain::network::{IpConfig, IpMethod, Ipv4Config, StaticIpConfig};
+use ng_gateway_domain::domain::network::{IpConfig, IpMethod, Ipv4Config, StaticIpConfig};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Buffer},
@@ -10,6 +10,22 @@ use ng_gateway_runtime::{
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use std::{alloc::Layout, net::IpAddr};
 use std::{fmt, io};
+
+/// Stream a native SSID with the same replacement characters as UTF-8 lossy decoding.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) struct SsidBytes<'a>(pub(super) &'a [u8]);
+#[cfg(any(test, target_os = "linux"))]
+impl fmt::Display for SsidBytes<'_> {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for chunk in self.0.utf8_chunks() {
+            output.write_str(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                output.write_str("\u{fffd}")?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Exact text is admitted before its physical String is created.
 pub(in crate::network) fn text(credit: &mut ByteLease, value: &str) -> io::Result<String> {
@@ -135,35 +151,7 @@ impl SavedConnections {
 
     #[cfg(any(test, target_os = "linux"))]
     pub(super) fn lossy(&mut self, bytes: &[u8]) -> io::Result<String> {
-        struct Lossy<'a>(&'a [u8]);
-        impl fmt::Display for Lossy<'_> {
-            fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-                for chunk in self.0.utf8_chunks() {
-                    output.write_str(chunk.valid())?;
-                    if !chunk.invalid().is_empty() {
-                        output.write_str("\u{fffd}")?;
-                    }
-                }
-                Ok(())
-            }
-        }
-        self.formatted(format_args!("{}", Lossy(bytes)))
-    }
-
-    #[cfg(any(test, target_os = "windows"))]
-    pub(super) fn wide(&mut self, units: &[u16]) -> io::Result<String> {
-        struct Wide<'a>(&'a [u16]);
-        impl fmt::Display for Wide<'_> {
-            fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-                for value in
-                    char::decode_utf16(self.0.iter().copied().take_while(|value| *value != 0))
-                {
-                    fmt::Write::write_char(output, value.unwrap_or(char::REPLACEMENT_CHARACTER))?;
-                }
-                Ok(())
-            }
-        }
-        self.formatted(format_args!("{}", Wide(units)))
+        self.formatted(format_args!("{}", SsidBytes(bytes)))
     }
 
     #[cfg(any(test, target_os = "macos"))]
@@ -337,7 +325,7 @@ impl SavedConnections {
 #[cfg(test)]
 mod native_input_tests {
     use super::*;
-    use ng_gateway_models::domain::network::{Ipv4AddressInfo, WifiSecurity};
+    use ng_gateway_domain::domain::network::{Ipv4AddressInfo, WifiSecurity};
 
     #[test]
     fn fingerprint_has_independent_exact_data_lifetime_and_same_domain_recovery() -> io::Result<()>
@@ -445,13 +433,10 @@ mod native_input_tests {
     }
 
     #[test]
-    fn native_utf16_and_settings_arrays_preserve_original_lossy_and_dns_semantics(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn networkmanager_settings_keep_values() -> Result<(), Box<dyn std::error::Error>> {
         let original = ByteBudget::try_new(64 * 1024)?;
         let before = original.used_bytes();
         let mut result = SavedConnections::new(&original);
-        let units = [0x41, 0xd83d, 0xde00, 0xd800, 0x42, 0, 0x43];
-        assert_eq!(result.wide(&units)?, String::from_utf16_lossy(&units[..5]));
         let bytes = zbus::Array::from(vec![0x61u8, 0xff, 0x62]);
         assert_eq!(
             result.native_ssid(&bytes)?,

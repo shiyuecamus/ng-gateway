@@ -3,10 +3,10 @@
 use chrono::Utc;
 #[cfg(target_os = "macos")]
 use libc;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     core::metrics::SystemInfoSnapshot,
     domain::resource_quota::{ProcessRssObservation, QuotaAmount},
+    error::{NGError, NGResult},
 };
 use prometheus::{Gauge, IntCounter, Registry};
 #[cfg(target_os = "macos")]
@@ -254,7 +254,6 @@ impl SystemMetrics {
     }
 
     /// Snapshot network bytes counters (best-effort).
-    #[inline]
     pub(crate) fn snapshot_network_bytes(&self) -> (u64, u64) {
         (
             self.network_bytes_sent_total.get(),
@@ -267,7 +266,6 @@ impl SystemMetrics {
     /// # Notes
     /// - Uses deltas between successive observations to maintain "since process start" counters.
     /// - Safe to call from both scrape-time refresh and control-plane snapshots.
-    #[inline]
     fn update_network_counters(
         state: &mut SystemState,
         sent_counter: &IntCounter,
@@ -336,11 +334,10 @@ fn register_int_counter(
 /// `CacheDeleteCopyAvailableSpaceForVolume ... Not Valid`.
 /// These logs are emitted by macOS frameworks and are not actionable for the gateway itself.
 /// To avoid the noise, we compute disk usage directly from `/` without scanning all volumes.
-#[inline]
 fn root_disk_ratio() -> Option<f64> {
     #[cfg(target_os = "macos")]
     {
-        let (total, used) = disk_total_used_bytes_macos()?;
+        let (total, used) = disk_usage_bytes()?;
         if total == 0 {
             return None;
         }
@@ -368,11 +365,10 @@ fn root_disk_ratio() -> Option<f64> {
 /// # Platform notes
 /// - **macOS**: use `statfs("/")` to avoid volume enumeration side effects.
 /// - **Others**: fall back to `sysinfo::Disks` aggregation.
-#[inline]
 fn disk_total_used_bytes() -> (u64, u64) {
     #[cfg(target_os = "macos")]
     {
-        disk_total_used_bytes_macos().unwrap_or_default()
+        disk_usage_bytes().unwrap_or_default()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -391,7 +387,7 @@ fn disk_total_used_bytes() -> (u64, u64) {
 ///
 /// This avoids scanning all mount points/volumes, which can emit noisy system logs on macOS.
 #[cfg(target_os = "macos")]
-fn disk_total_used_bytes_macos() -> Option<(u64, u64)> {
+fn disk_usage_bytes() -> Option<(u64, u64)> {
     let c_path = CString::new("/").ok()?;
     let mut s: libc::statfs = unsafe { mem::zeroed() };
     let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut s as *mut libc::statfs) };
@@ -413,6 +409,17 @@ fn disk_total_used_bytes_macos() -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn root_disk_reports_bytes() -> NGResult<()> {
+        let (total, used) = disk_usage_bytes().ok_or_else(|| {
+            NGError::InvalidStateError("The actual Darwin root statfs call failed".into())
+        })?;
+        assert!(total > 0);
+        assert!(used <= total);
+        Ok(())
+    }
 
     #[test]
     fn resident_memory_becomes_available_only_after_the_original_process_probe() -> NGResult<()> {

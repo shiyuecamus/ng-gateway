@@ -3,23 +3,26 @@
 //! This module contains handlers for processing incoming MQTT messages
 //! from ThingsBoard platform, including RPC requests, attribute updates, etc.
 
-use crate::incoming::MessageInput;
-use crate::types::{
-    TbAttributeChanged, TbControlIntent, TbGatewayRpcRequest, TbPointControlIntent,
-    TbSubDeviceRpcRequest,
+use crate::{
+    incoming::MessageInput,
+    types::{
+        TbAttributeChanged, TbControlIntent, TbGatewayRpcRequest, TbPointControlIntent,
+        TbSubDeviceRpcRequest,
+    },
 };
 use chrono::Utc;
 use ng_gateway_sdk::{
     error::NorthwardError,
     mqtt::router::HandlerResult,
+    northward::event_ingress::NorthwardEventSender,
     northward::{
         model::{Command, POINT_WRITE_RPC_METHOD},
         types::TargetType,
-        NorthwardEvent, NorthwardIngress,
+        NorthwardEvent,
     },
 };
+
 use serde_json::json;
-use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 /// Handle sub-device shared attributes changed (Gateway API).
@@ -68,7 +71,7 @@ pub async fn handle_gateway_device_attributes(input: MessageInput) -> HandlerRes
 /// Topic: `v1/devices/me/rpc/request/+`
 pub async fn handle_device_rpc_request(
     input: MessageInput,
-    events_tx: &mpsc::Sender<NorthwardIngress>,
+    events_tx: &NorthwardEventSender,
 ) -> HandlerResult {
     let topic = &input.topic;
     debug!("Handling device RPC request on topic: {topic}");
@@ -118,7 +121,7 @@ pub async fn handle_device_rpc_request(
 /// Topic: `v1/gateway/rpc`
 pub async fn handle_gateway_rpc(
     input: MessageInput,
-    events_tx: &mpsc::Sender<NorthwardIngress>,
+    events_tx: &NorthwardEventSender,
 ) -> HandlerResult {
     debug!("Handling gateway RPC (subdevice RPC)");
 
@@ -189,13 +192,14 @@ mod tests {
         sync::Arc,
         time::{Duration, Instant},
     };
+    use tokio::sync::mpsc;
     use uuid::Uuid;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     /// One explicit isolated fixture domain; production always receives the host's original domain.
     fn input(topic: &str, bytes: &[u8]) -> Result<MessageInput, Box<dyn std::error::Error>> {
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(16 * 1024 * 1024)?;
+        let original = ng_gateway_sdk::admission::ByteBudget::try_new(16 * 1024 * 1024)?;
         Ok(MessageInput::new(
             MessageInput::reserve(&original, topic, bytes, 1024 * 1024)?,
             topic,
@@ -209,6 +213,7 @@ mod tests {
         params: Value,
     ) -> Result<Command, Box<dyn std::error::Error>> {
         let (tx, mut rx) = mpsc::channel(1);
+        let tx = NorthwardEventSender::from(tx);
         handle_gateway_rpc(
             input(
                 "v1/gateway/rpc",
@@ -231,6 +236,7 @@ mod tests {
         params: Value,
     ) -> Result<Command, Box<dyn std::error::Error>> {
         let (tx, mut rx) = mpsc::channel(1);
+        let tx = NorthwardEventSender::from(tx);
         handle_gateway_rpc(input("v1/gateway/rpc", &serde_json::to_vec(&json!({
                 "device": device, "data": {"id": id, "method": "ng.point.write", "params": params}
             }))?)?, &tx)
@@ -365,6 +371,7 @@ mod tests {
     #[tokio::test]
     async fn gateway_management_allows_no_business_key_and_closed_host_is_reported() -> TestResult {
         let (tx, mut rx) = mpsc::channel(1);
+        let tx = NorthwardEventSender::from(tx);
         handle_device_rpc_request(
             input(
                 "v1/devices/me/rpc/request/23",
@@ -417,7 +424,7 @@ mod tests {
         );
         let handle = ThingsBoardHandle::new(
             config,
-            ng_gateway_runtime::admission::ByteBudget::try_new(1024 * 1024)?,
+            ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024)?,
             outbound,
         )?;
         let response = ClientRpcResponse::error(
@@ -431,7 +438,7 @@ mod tests {
         let ticket = handle
             .submit_delivery(DeliveryRequest {
                 delivery_id,
-                data: Arc::new(NorthwardData::RpcResponse(response)),
+                data: Arc::new(NorthwardData::RpcResponse(response)).into(),
                 deadline: Instant::now() + Duration::from_secs(1),
                 max_payload_bytes: 4096,
             })
@@ -456,13 +463,14 @@ mod tests {
     #[tokio::test]
     async fn received_command_and_reply_retain_original_capacity_across_queue_and_wire_round_trip(
     ) -> TestResult {
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
+        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
         let baseline = original.used_bytes();
         let payload=br#"{"device":"meter","data":{"id":17,"method":"setOutput","params":{"idempotencyKey":"operator-a","parameters":{"value":true}}}}"#;
         let context = MessageInput::reserve(&original, "v1/gateway/rpc", payload, 16384)?;
         let ingress = context.received_at;
         let input = MessageInput::new(context, "v1/gateway/rpc", payload)?;
         let (sender, mut receiver) = mpsc::channel(1);
+        let sender = NorthwardEventSender::from(sender);
         handle_gateway_rpc(input, &sender).await?;
         let held = original.used_bytes();
         assert!(held > baseline);
@@ -478,7 +486,7 @@ mod tests {
             .ok_or("missing original receiving receipt")?;
         assert!(receiving.is_admitted_by(&original));
         assert!(
-            !receiving.is_admitted_by(&ng_gateway_runtime::admission::ByteBudget::try_new(
+            !receiving.is_admitted_by(&ng_gateway_sdk::admission::ByteBudget::try_new(
                 original.limit()
             )?)
         );
@@ -522,11 +530,12 @@ mod tests {
     /// Cancelling a blocked send retires only its own parsed input, not an earlier queued command.
     #[tokio::test]
     async fn cancelled_handler_send_releases_only_its_original_input_capacity() -> TestResult {
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
+        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
         let baseline = original.used_bytes();
         let payload = br#"{"method":"getStatus","params":{}}"#;
         let topic = "v1/devices/me/rpc/request/17";
         let (sender, receiver) = mpsc::channel(1);
+        let sender = NorthwardEventSender::from(sender);
         let first = MessageInput::new(
             MessageInput::reserve(&original, topic, payload, 16384)?,
             topic,
@@ -557,7 +566,7 @@ mod tests {
     #[tokio::test]
     async fn received_quota_refusal_precedes_parse_and_original_parse_error_is_preserved(
     ) -> TestResult {
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
+        let original = ng_gateway_sdk::admission::ByteBudget::try_new(4 * 1024 * 1024)?;
         let baseline = original.used_bytes();
         let malformed = br#"{"device":null,"data":{"id":17,"method":"setOutput","params":broken}"#;
         let pressure = original
@@ -580,6 +589,7 @@ mod tests {
             malformed,
         )?;
         let (sender, mut receiver) = mpsc::channel(1);
+        let sender = NorthwardEventSender::from(sender);
         assert!(
             matches!(handle_gateway_rpc(message,&sender).await,Err(NorthwardError::InvalidMessageFormat {reason}) if reason==format!("Failed to parse gateway RPC request: {expected}"))
         );

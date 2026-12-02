@@ -5,10 +5,27 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+sqlite = [
+    "dep:ng-gateway-domain",
+    "dep:ng-gateway-repository",
+    "dep:ng-gateway-storage",
+    "dep:sea-orm",
+    "dep:serde",
+    "dep:tempfile",
+]
+
 [dependencies]
+ng-gateway-models.workspace = true
 async-trait.workspace = true
 ng-gateway-runtime.workspace = true
 ng-gateway-sdk.workspace = true
 serde_json.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
+ng-gateway-domain = { workspace = true, optional = true }
+ng-gateway-repository = { workspace = true, optional = true }
+ng-gateway-storage = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+sea-orm = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }

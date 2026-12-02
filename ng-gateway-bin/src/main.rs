@@ -16,19 +16,35 @@
 /// mismatch (host frees with jemalloc what the cdylib allocated with
 /// system malloc), leading to immediate SEGFAULT on driver/plugin load.
 /// macOS's built-in allocator is already efficient, so no action is needed.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "phase01-observation")))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+#[cfg(all(target_os = "linux", feature = "phase01-observation"))]
+#[global_allocator]
+static GLOBAL: ng_gateway_core::performance_observer::ObservedAllocator<
+    tikv_jemallocator::Jemalloc,
+> = ng_gateway_core::performance_observer::ObservedAllocator::new(tikv_jemallocator::Jemalloc);
+
+#[cfg(all(not(target_os = "linux"), feature = "phase01-observation"))]
+#[global_allocator]
+static GLOBAL: ng_gateway_core::performance_observer::ObservedAllocator<std::alloc::System> =
+    ng_gateway_core::performance_observer::ObservedAllocator::new(std::alloc::System);
+
 use clap::Parser;
-use ng_gateway_common::{permission::NGPermChecker, NGAppContext};
-use ng_gateway_core::gateway::NGGateway;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{settings::Settings, settings::DEFAULT_CONFIG_FILE_NAME};
+use ng_gateway_app::application::Application;
+use ng_gateway_domain::{
+    error::{lifecycle::StartupInterrupted, NGError, NGResult},
+    lifecycle::host_build::HostBuildFingerprint,
+    settings::{Settings, DEFAULT_CONFIG_FILE_NAME},
+};
 use ng_gateway_runtime::{admission::ByteBudget, execution::RuntimeOwner};
-use ng_gateway_storage::{NGCacheProvider, NGDbManager};
-use ng_gateway_web::NGWebServer;
-use std::{env::current_dir, path::PathBuf};
+use ng_gateway_sdk::sdk::SDK_BUILD_ID;
+use std::{
+    env::current_dir,
+    fs,
+    path::{Path, PathBuf},
+};
 use tokio::runtime::Builder;
 
 /// NG Gateway - High-performance IoT gateway platform
@@ -47,6 +63,9 @@ struct Cli {
     /// in the current working directory.
     #[arg(short, long, env = "NG_CONFIG")]
     config: Option<PathBuf>,
+    /// Validate the selected TOML and environment before constructing any runtime owners.
+    #[arg(long)]
+    check_config: bool,
 }
 
 /// Load the original process policy before constructing its asynchronous runtime.
@@ -72,17 +91,48 @@ fn main() -> NGResult<()> {
         }
     };
 
+    if cli.check_config {
+        return check_configuration(&config_path);
+    }
     let settings = Settings::new(config_path.to_string_lossy().into_owned())?;
+    #[cfg(feature = "phase01-observation")]
+    ng_gateway_core::collector::preparation_observer::initialize()
+        .map_err(|cause| NGError::StdError(Box::new(cause)))?;
+    let host_build = SDK_BUILD_ID
+        .parse::<HostBuildFingerprint>()
+        .map_err(|cause| NGError::StdError(Box::new(cause)))?;
     let runtime_storage = ByteBudget::try_new(settings.general.runtime.storage_bytes)?;
     let owner = RuntimeOwner::build(Builder::new_multi_thread().enable_all(), runtime_storage)?;
     let execution = owner.context().clone();
-    owner.runtime().block_on(async {
-        NGAppContext::init::<NGDbManager, NGCacheProvider, NGWebServer, NGGateway, NGPermChecker>(
-            settings, execution,
-        )
-        .await?;
-        NGAppContext::wait_for_exit().await
-    })
+    let outcome = owner.runtime().block_on(async {
+        let application = Application::start(settings, execution, host_build).await;
+        match application {
+            Ok(application) => application.wait_for_exit().await?.into_result(),
+            Err(NGError::StartupInterrupted(StartupInterrupted::RetiredAfterReady)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    });
+    drop(owner);
+    #[cfg(feature = "phase01-observation")]
+    if outcome.is_ok() {
+        ng_gateway_app::observations::write()
+            .map_err(|cause| NGError::StdError(Box::new(cause)))?;
+    }
+    outcome
+}
+
+/// Validate one concrete configuration file through the startup settings loader.
+fn check_configuration(path: &Path) -> NGResult<()> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(NGError::ConfigurationError(format!(
+            "Configuration input must be a regular file: {}",
+            path.display()
+        )));
+    }
+    let contents = fs::read_to_string(path)?;
+    Settings::from_toml(path.to_path_buf(), &contents)?;
+    println!("Configuration is valid");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -98,32 +148,28 @@ mod tests {
         let original = ByteBudget::try_new(settings.general.runtime.storage_bytes)?;
         let owner = RuntimeOwner::build(&mut Builder::new_current_thread(), original.clone())?;
         let ordinary = Builder::new_current_thread().build()?;
-        let refused = ordinary.block_on(NGAppContext::init::<
-            NGDbManager,
-            NGCacheProvider,
-            NGWebServer,
-            NGGateway,
-            NGPermChecker,
-        >(settings.clone(), owner.context().clone()));
+        let refused = ordinary.block_on(Application::start(
+            settings.clone(),
+            owner.context().clone(),
+            [0x41; 32].into(),
+        ));
         assert!(matches!(
             refused,
             Err(NGError::ProcessState(
-                ng_gateway_error::lifecycle::ProcessStateError::AdmissionOwnerMismatch
+                ng_gateway_domain::error::lifecycle::ProcessStateError::AdmissionOwnerMismatch
             ))
         ));
         let foreign = ByteBudget::try_new(original.limit())?;
         let other = RuntimeOwner::build(&mut Builder::new_current_thread(), foreign)?;
-        let refused = owner.runtime().block_on(NGAppContext::init::<
-            NGDbManager,
-            NGCacheProvider,
-            NGWebServer,
-            NGGateway,
-            NGPermChecker,
-        >(settings, other.context().clone()));
+        let refused = owner.runtime().block_on(Application::start(
+            settings,
+            other.context().clone(),
+            [0x41; 32].into(),
+        ));
         assert!(matches!(
             refused,
             Err(NGError::ProcessState(
-                ng_gateway_error::lifecycle::ProcessStateError::AdmissionOwnerMismatch
+                ng_gateway_domain::error::lifecycle::ProcessStateError::AdmissionOwnerMismatch
             ))
         ));
         drop((ordinary, other, owner));

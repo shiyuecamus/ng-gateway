@@ -9,24 +9,23 @@ use ng_gateway_common::{
         ExtensionStorePolicyObservation, SOURCE_OBSERVATION_RESERVATION_BYTES,
     },
 };
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{
         resource_alarm::{
             AppAlarmClock, QuotaAlarmHealth, QuotaAlarmPriorSample, QuotaAlarmResource,
         },
         resource_quota::{web_http_ingress::QuotaManagementSource, QuotaAmount},
     },
+    error::{NGError, NGResult},
     lifecycle::StartupContext,
     settings::{ExtensionStoreSettings, Settings},
 };
-use ng_gateway_repository::resource_alarm::{AppAlarmSweepCursor, QuotaAlarmStore};
+use ng_gateway_repository::resource_alarm::{AppAlarmSweepCursor, SqliteQuotaAlarms};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::Shared,
 };
 use parking_lot::Mutex as StateLock;
-use sea_orm::DatabaseConnection;
 use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -209,7 +208,7 @@ impl QuotaAlarmMonitor {
     /// Verify the boot schema and retain the actual observer immediately after activation.
     pub(super) async fn start(
         &self,
-        db: &DatabaseConnection,
+        alarms: Arc<SqliteQuotaAlarms>,
         hub: HostExtensionStoreHub,
         runtime: &Handle,
         context: &StartupContext,
@@ -223,7 +222,7 @@ impl QuotaAlarmMonitor {
             ));
         }
         context.check()?;
-        QuotaAlarmStore::verify(db).await?;
+        alarms.verify().await?;
         context.check()?;
         if self.cancellation.is_cancelled() {
             return Err(NGError::ServiceUnavailable);
@@ -236,7 +235,7 @@ impl QuotaAlarmMonitor {
         task.running = Some(
             runtime.spawn(
                 sample(
-                    db.clone(),
+                    alarms,
                     hub,
                     self.cancellation.clone(),
                     Arc::clone(&self.health),
@@ -279,7 +278,7 @@ impl Drop for QuotaAlarmMonitor {
 }
 
 async fn sample(
-    db: DatabaseConnection,
+    alarms: Arc<SqliteQuotaAlarms>,
     hub: HostExtensionStoreHub,
     cancel: CancellationToken,
     health: Arc<StateLock<Health>>,
@@ -330,16 +329,16 @@ async fn sample(
             .management
             .get()
             .and_then(|source| source.sample_quota_management());
-        match QuotaAlarmStore::observe(
-            &db,
-            &facts,
-            recent_prior(last_extension),
-            source_policy,
-            management_facts
-                .as_ref()
-                .map(|sample| (sample, recent_prior(last_management))),
-        )
-        .await
+        match alarms
+            .observe(
+                &facts,
+                recent_prior(last_extension),
+                source_policy,
+                management_facts
+                    .as_ref()
+                    .map(|sample| (sample, recent_prior(last_management))),
+            )
+            .await
         {
             Ok(observation) => {
                 last_extension = Some((sampled_at, QuotaAlarmPriorSample::from(&facts)));
@@ -352,7 +351,7 @@ async fn sample(
                     .filter(|_| observation.management_current)
                     .map(|sample| sample.ingress.sampled_at);
                 if let Some(at) = durable_management_at {
-                    metrics.record_quota_management_alarm_observation(
+                    metrics.record_management_alarm(
                         at.timestamp(),
                         observation.management_history_saturated,
                     );
@@ -407,7 +406,7 @@ async fn sample(
             break;
         }
         match sample_app_catalog(
-            &db,
+            &alarms,
             &sources,
             &cancel,
             &metrics,
@@ -421,7 +420,7 @@ async fn sample(
             }
             Ok(_) => {}
             Err(error) => {
-                metrics.record_app_quota_alarm_fault();
+                metrics.record_app_alarm_fault();
                 if sources.note_app_storage(true) {
                     warn!(%error, "Application quota alarm observation could not be persisted");
                 }
@@ -434,7 +433,7 @@ async fn sample(
 /// Advance one or more committed pages within the original observation interval.
 /// The first page retains its opportunity even when the preceding observers were slow.
 async fn sample_app_catalog(
-    db: &DatabaseConnection,
+    alarms: &SqliteQuotaAlarms,
     sources: &AlarmSources,
     cancel: &CancellationToken,
     metrics: &NGMetricsHub,
@@ -448,11 +447,12 @@ async fn sample_app_catalog(
         let Some(clock) = sources.app_clock() else {
             return Ok(false);
         };
-        *cursor = QuotaAlarmStore::observe_app_page(db, *cursor, clock, |app_id| {
-            let actor = sources.apps.get(&app_id)?;
-            actor.value().queue_quota_snapshot()
-        })
-        .await?;
+        *cursor = alarms
+            .observe_app_page(*cursor, clock, |app_id| {
+                let actor = sources.apps.get(&app_id)?;
+                actor.value().queue_quota_snapshot()
+            })
+            .await?;
         if cursor.is_none() || interval_started.elapsed() >= SAMPLE_INTERVAL {
             break;
         }
@@ -463,10 +463,10 @@ async fn sample_app_catalog(
     let Some(clock) = sources.app_clock() else {
         return Ok(false);
     };
-    let notifications = QuotaAlarmStore::app_notifications(db, clock).await?;
+    let notifications = alarms.app_notifications(clock).await?;
     if cancel.is_cancelled() {
         return Ok(false);
     }
-    metrics.record_app_quota_alarm_observation(Utc::now().timestamp(), notifications);
+    metrics.record_app_quota_alarm(Utc::now().timestamp(), notifications);
     Ok(true)
 }

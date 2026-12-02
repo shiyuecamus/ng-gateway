@@ -105,15 +105,15 @@ pub struct OpcuaServerPluginConfig {
     #[serde(default = "OpcuaServerPluginConfig::default_write_max_pending")]
     pub write_max_pending: usize,
     /// Total retained value bytes reserved until a host response releases each request.
-    #[serde(default = "OpcuaServerPluginConfig::default_write_max_pending_value_bytes")]
+    #[serde(default = "OpcuaServerPluginConfig::default_pending_value_bytes")]
     pub write_max_pending_value_bytes: usize,
     /// Maximum input value size before copying or converting an OPC UA value.
-    #[serde(default = "OpcuaServerPluginConfig::default_write_max_value_bytes")]
+    #[serde(default = "OpcuaServerPluginConfig::default_write_value_bytes")]
     pub write_max_value_bytes: usize,
 
     /// Days-to-expiry threshold below which the certificate-expiry monitor
     /// emits a `Warning` log; below 3 days it escalates to `Critical`.
-    #[serde(default = "OpcuaServerPluginConfig::default_cert_expiry_warn_days")]
+    #[serde(default = "OpcuaServerPluginConfig::default_cert_warn_days")]
     pub cert_expiry_warn_days: u32,
 }
 
@@ -146,10 +146,10 @@ impl OpcuaServerPluginConfig {
     fn default_write_max_pending() -> usize {
         64
     }
-    fn default_write_max_pending_value_bytes() -> usize {
+    fn default_pending_value_bytes() -> usize {
         4 * 1024 * 1024
     }
-    fn default_write_max_value_bytes() -> usize {
+    fn default_write_value_bytes() -> usize {
         64 * 1024
     }
     fn default_bind_addr() -> String {
@@ -162,7 +162,7 @@ impl OpcuaServerPluginConfig {
     fn default_write_timeout_ms() -> u64 {
         5_000
     }
-    fn default_cert_expiry_warn_days() -> u32 {
+    fn default_cert_warn_days() -> u32 {
         30
     }
 }
@@ -189,9 +189,9 @@ impl Default for OpcuaServerPluginConfig {
             drop_policy: DropPolicy::DiscardOldest,
             write_timeout_ms: Self::default_write_timeout_ms(),
             write_max_pending: Self::default_write_max_pending(),
-            write_max_pending_value_bytes: Self::default_write_max_pending_value_bytes(),
-            write_max_value_bytes: Self::default_write_max_value_bytes(),
-            cert_expiry_warn_days: Self::default_cert_expiry_warn_days(),
+            write_max_pending_value_bytes: Self::default_pending_value_bytes(),
+            write_max_value_bytes: Self::default_write_value_bytes(),
+            cert_expiry_warn_days: Self::default_cert_warn_days(),
         }
     }
 }
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_noncanonical_certificate_configuration() {
+    fn reject_noncanonical_certificate_config() {
         let base = serde_json::json!({
             "bind_addr": "0.0.0.0:4840",
             "advertised_endpoints": ["opc.tcp://gateway.local:4840/"],
@@ -259,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_non_string_elements_in_array() {
+    fn reject_invalid_endpoint_elements() {
         let json = serde_json::json!({
             "bind_addr": "0.0.0.0:4840",
             "advertised_endpoints": [42],
@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_arbitrary_string_instead_of_endpoints() {
+    fn endpoint_list_requires_sequence() {
         let json = serde_json::json!({
             "bind_addr": "0.0.0.0:4840",
             "advertised_endpoints": "not json",

@@ -1,15 +1,15 @@
 //! Exact registered route rules backed by current persisted user authority.
 
+use crate::response::WebResponse;
 use actix_service::{Service, Transform};
 use actix_web::{
     body::{EitherBody, MessageBody},
     dev::{ServiceRequest, ServiceResponse},
+    web::Data,
     Error, HttpMessage, HttpResponse,
 };
 use futures_util::{future::LocalBoxFuture, FutureExt};
-use ng_gateway_models::{
-    authentication::AuthenticatedPrincipal, rbac::AuthorizationContext, web::WebResponse,
-};
+use ng_gateway_domain::{authentication::AuthenticatedPrincipal, rbac::AuthorizationContext};
 use std::{
     cell::RefCell,
     future::{ready, Ready},
@@ -82,17 +82,14 @@ where
                         .map_into_right_body())
                 }
             };
-            let Some(state) = req
-                .app_data::<actix_web::web::Data<Arc<crate::AppState>>>()
-                .cloned()
-            else {
+            let Some(state) = req.app_data::<Data<crate::ManagementServices>>().cloned() else {
                 return Ok(req
                     .into_response(HttpResponse::ServiceUnavailable().finish())
                     .map_into_right_body());
             };
             let context = AuthorizationContext {
                 principal,
-                authority: state.gateway.authentication(),
+                authority: Arc::clone(&state.authentication),
             };
             let perm_checker = Arc::clone(&state.permissions);
             match perm_checker.check(action, &path, context).await {

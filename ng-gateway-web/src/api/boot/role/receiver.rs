@@ -1,62 +1,62 @@
 //! Admitted complete RoleInfo receiving; native SQL diagnostics stay in Repository.
-use crate::ingress::{
-    decode::{Failure, Scope},
-    input_error,
+use crate::{
+    ingress::{
+        decode::{Failure, Scope},
+        input_error,
+    },
+    response::{error::WebError, WebResponse, WebResult},
 };
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_models::json_bound::value_bound_from_slice;
-use ng_gateway_models::{
-    domain::{common::PageResult, role::RoleInfo},
-    web::{input::RequestInput, WebResponse},
+use ng_gateway_contracts::management::role::{RolePageRecord, RolePageView};
+use ng_gateway_domain::{
+    domain::role::RoleInfo,
+    json_bound::value_bound_from_slice,
+    ports::role::{RoleJsonError, RoleReadError, RoleRows},
+    web::input::RequestInput,
 };
-use ng_gateway_repository::role::read::{ReadError, RoleRow, RoleSnapshot};
-use serde_json::Value;
 use std::io;
 /// Separate capacity/paging from the unchanged storage error category.
-pub(in crate::api::boot) fn failure(error: ReadError) -> WebError {
+pub(in crate::api::boot) fn failure(error: RoleReadError) -> WebError {
     match error {
-        ReadError::Storage(error) => error.into(),
-        ReadError::Capacity => WebError::TooManyRequests,
-        ReadError::InvalidPage => WebError::BadRequest(error.to_string()),
+        RoleReadError::Storage(error) => error.into(),
+        RoleReadError::Capacity => WebError::TooManyRequests,
+        RoleReadError::PageCount(error) => WebError::InternalError(error.message().into()),
     }
 }
 fn capacity(_: Failure) -> WebError {
     WebError::TooManyRequests
 }
-fn decode(
-    snapshot: &RoleSnapshot,
+fn decode<T>(
+    snapshot: &dyn RoleRows,
     input: &RequestInput<()>,
-) -> WebResult<RequestInput<Vec<RoleInfo>>> {
+    project: impl Fn(RoleInfo) -> T,
+) -> WebResult<RequestInput<Vec<T>>> {
     let original = input.origin().allocation_budget();
     let mut domain_error = None;
     let result = input.derive(|| {
         let mut scope = Scope::new(original);
-        let decoded = (|| -> WebResult<Vec<RoleInfo>> {
+        let decoded = (|| -> WebResult<Vec<T>> {
             let mut records = Vec::new();
-            for row in snapshot.rows() {
-                let prefix = row.prefix().map_err(failure)?;
-                let additional_info = match row.additional_json().map_err(failure)? {
-                    None => None,
-                    Some(bytes) => {
-                        let work = bytes
-                            .len()
-                            .checked_mul(10)
-                            .and_then(|n| n.checked_add(4096))
-                            .ok_or(WebError::TooManyRequests)?;
-                        let _working = original.reserve(work).ok_or(WebError::TooManyRequests)?;
-                        let bound =
-                            value_bound_from_slice(bytes, 0).map_err(RoleRow::json_error)?;
-                        scope.reserve::<Failure>(bound.peak).map_err(capacity)?;
-                        let value: Value =
-                            serde_json::from_slice(bytes).map_err(RoleRow::json_error)?;
-                        scope
-                            .release::<Failure>(bound.peak - bound.retained)
-                            .map_err(capacity)?;
-                        Some(value)
-                    }
+            for index in 0.. {
+                let Some(fields) = snapshot.fields_at(index, &mut |bytes| {
+                    let work = bytes
+                        .len()
+                        .checked_mul(10)
+                        .and_then(|n| n.checked_add(4096))
+                        .ok_or(RoleJsonError::Capacity)?;
+                    let _working = original.reserve(work).ok_or(RoleJsonError::Capacity)?;
+                    let bound = value_bound_from_slice(bytes, 0).map_err(RoleJsonError::Decode)?;
+                    scope
+                        .reserve::<Failure>(bound.peak)
+                        .map_err(|_| RoleJsonError::Capacity)?;
+                    let value = serde_json::from_slice(bytes).map_err(RoleJsonError::Decode)?;
+                    scope
+                        .release::<Failure>(bound.peak - bound.retained)
+                        .map_err(|_| RoleJsonError::Capacity)?;
+                    Ok(value)
+                }) else {
+                    break;
                 };
-                let dates = row.dates().map_err(failure)?;
-                let fields = prefix.finish(additional_info, dates).map_err(failure)?;
+                let fields = fields.map_err(failure)?;
                 let value = RoleInfo {
                     id: fields.id,
                     name: scope.string::<Failure>(fields.name).map_err(capacity)?,
@@ -68,7 +68,7 @@ fn decode(
                     created_at: fields.created_at,
                     updated_at: fields.updated_at,
                 };
-                scope.push(&mut records, value).map_err(capacity)?;
+                scope.push(&mut records, project(value)).map_err(capacity)?;
             }
             Ok(records)
         })();
@@ -84,26 +84,19 @@ fn decode(
 }
 /// Fully decode every selected field before any role/user projection.
 pub(in crate::api::boot) fn receive_records(
-    snapshot: RoleSnapshot,
+    snapshot: &dyn RoleRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<Vec<RoleInfo>>> {
-    match decode(&snapshot, &input) {
+    match decode(snapshot, &input, std::convert::identity) {
         Ok(value) => value.map(Ok),
         Err(error) => input.map(|()| Err(error)),
     }
 }
-/// Retain the original list shape without adding ordering.
-pub(in crate::api::boot) fn receive_list(
-    snapshot: RoleSnapshot,
-    input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<Vec<RoleInfo>>>> {
-    receive_records(snapshot, input).map(|result| result.map(WebResponse::ok))
-}
-/// Preserve original page metadata for valid paging.
+/// Build the role page wire payload inside the original receiving lease.
 pub(in crate::api::boot) fn receive_page(
-    snapshot: RoleSnapshot,
+    snapshot: &dyn RoleRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<PageResult<RoleInfo>>>> {
+) -> RequestInput<WebResult<WebResponse<RolePageView>>> {
     let Some(page) = snapshot.pagination() else {
         return input.map(|()| {
             Err(WebError::InternalError(
@@ -111,28 +104,33 @@ pub(in crate::api::boot) fn receive_page(
             ))
         });
     };
-    receive_records(snapshot, input).map(|result| {
-        result.map(|records| {
-            WebResponse::ok(PageResult {
+    let records = decode(snapshot, &input, |role| RolePageRecord {
+        id: role.id,
+        name: role.name,
+        code: role.code,
+        sort: role.sort,
+        r#type: role.r#type as i16,
+        status: role.status as i16,
+        additional_info: role.additional_info,
+        created_at: role.created_at,
+        updated_at: role.updated_at,
+    });
+    match records {
+        Ok(records) => records.map(|records| {
+            Ok(WebResponse::ok(RolePageView {
                 records,
                 total: page.total,
                 pages: page.pages,
                 page: page.page,
                 page_size: page.page_size,
-            })
-        })
-    })
-}
-/// Finish the original singular detail result after complete decoding.
-pub(in crate::api::boot) fn receive_detail(
-    snapshot: RoleSnapshot,
-    input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<RoleInfo>>> {
-    receive_role(snapshot, input).map(|result| result.map(WebResponse::ok))
+            }))
+        }),
+        Err(error) => input.map(|()| Err(error)),
+    }
 }
 /// Retain a singular typed value for the actual profile/role consumer.
 pub(in crate::api::boot) fn receive_role(
-    snapshot: RoleSnapshot,
+    snapshot: &dyn RoleRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<RoleInfo>> {
     receive_records(snapshot, input).map(|result| {
@@ -150,11 +148,11 @@ pub(in crate::api::boot) fn receive_role(
 /// Move full decoded roles into a newly admitted SimpleRole vector; code is not cloned.
 pub(in crate::api::boot) fn simple_roles(
     input: RequestInput<Vec<RoleInfo>>,
-) -> RequestInput<WebResult<Vec<ng_gateway_models::domain::role::SimpleRole>>> {
+) -> RequestInput<WebResult<Vec<ng_gateway_domain::domain::role::SimpleRole>>> {
     let parts = input.into_parts();
     let original = parts.retention.origin().allocation_budget().clone();
     let mut scope = Scope::new(&original);
-    let result = (|| -> WebResult<Vec<ng_gateway_models::domain::role::SimpleRole>> {
+    let result = (|| -> WebResult<Vec<ng_gateway_domain::domain::role::SimpleRole>> {
         let mut values = Vec::new();
         for role in parts.value {
             scope.push(&mut values, role.into()).map_err(capacity)?;

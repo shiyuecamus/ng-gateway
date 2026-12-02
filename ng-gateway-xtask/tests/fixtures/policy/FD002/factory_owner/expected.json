@@ -1,0 +1,13 @@
+[
+  { "function": "standalone", "owner": "free", "return": "Policy", "crate": "factory-owner", "body": "record", "severity": "hard" },
+  { "function": "parallel_default", "owner": "free", "return": "Policy", "crate": "factory-owner", "body": "default", "severity": "hard" },
+  { "function": "fixture", "owner": "inherent", "return": "Policy", "crate": "factory-owner", "body": "record", "severity": null },
+  { "function": "external_owner", "owner": "free", "return": "Policy", "crate": "foreign-owner", "body": "record", "severity": null },
+  { "function": "tuple_factory", "owner": "free", "return": "Budget", "crate": "factory-owner", "body": "tuple_struct", "severity": "hard" },
+  { "function": "enum_factory", "owner": "free", "return": "Mode", "crate": "factory-owner", "body": "tuple_variant", "severity": "hard" },
+  { "function": "unit_factory", "owner": "free", "return": "Mode", "crate": "factory-owner", "body": "unit_variant", "severity": "hard" },
+  { "function": "application_default", "owner": "free", "return": "Mode", "crate": "factory-owner", "body": "other", "severity": "review" },
+  { "function": "reserving", "owner": "free", "return": "Policy", "crate": "factory-owner", "body": "other", "severity": "review" },
+  { "function": "fallible", "owner": "free", "return": "result::Result", "crate": "core", "body": "other", "severity": null },
+  { "function": "generic", "owner": "free", "return": null, "crate": null, "body": "default", "severity": null }
+]

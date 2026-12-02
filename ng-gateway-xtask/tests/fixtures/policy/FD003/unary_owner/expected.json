@@ -1,0 +1,9 @@
+[
+  { "function": "local_field", "association": "free", "operand": "Flag", "crate": "unary-owner", "usage": "direct_field" },
+  { "function": "classify_mode", "association": "free", "operand": "Mode", "crate": "unary-owner", "usage": "matched_operand" },
+  { "function": "observe_field", "association": "free", "operand": "Flag", "crate": "unary-owner", "usage": "other" },
+  { "function": "indirect_field", "association": "free", "operand": "Proxy", "crate": "unary-owner", "usage": "indirect_field" },
+  { "function": "globally_enabled", "association": "free", "operand": "Flag", "crate": "unary-owner", "usage": "unused" },
+  { "function": "foreign_field", "association": "free", "operand": "Flag", "crate": "foreign-owner", "usage": "direct_field" },
+  { "function": "ready", "association": "inherent", "operand": "Flag", "crate": "unary-owner", "usage": "direct_field" }
+]

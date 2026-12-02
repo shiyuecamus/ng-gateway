@@ -1,7 +1,8 @@
 //! The single S7 transport owner drives scoped reader/writer futures and native state.
-use super::write_guard::{Guarded, WriteBudget};
 use super::{
-    handshake, Connection, ConnectionConfig, ConnectionLifecycle, InflightEntry, ReceivedResponse,
+    handshake,
+    write_guard::{Guarded, WriteBudget},
+    Connection, ConnectionConfig, ConnectionLifecycle, InflightEntry, ReceivedResponse,
     SessionRequest, Transport,
 };
 use crate::{
@@ -15,7 +16,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
-use ng_gateway_runtime::cancellation::Cancellation;
+use ng_gateway_sdk::cancellation::Cancellation;
 use ng_proto_s7::{
     error::Error as NativeError,
     reassembly::Assembly,

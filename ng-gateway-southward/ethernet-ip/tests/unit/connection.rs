@@ -5,16 +5,18 @@ use crate::{
     test_support::wire::handshake,
     types::{EthernetIpChannel, EthernetIpDevice, EthernetIpPoint},
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     error::{DriverError, DriverResult},
     southward::{
         model::ConnectionPolicy,
         preparation::{Prepared, Resources},
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
     },
     transform::Transform,
 };
+
 use rust_ethernet_ip::EipClient;
 use std::{io, sync::Arc};
 use tokio::net::{TcpListener, TcpStream};

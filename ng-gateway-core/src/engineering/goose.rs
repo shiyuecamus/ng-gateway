@@ -2,8 +2,7 @@
 
 use super::view::PageBudget;
 use ng_engineering_iec61850::{Applicability, ApplicabilityInput};
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{
         engineering::{AssetInfo, AssetSource, ComparisonStatus},
         engineering_goose::{
@@ -12,6 +11,7 @@ use ng_gateway_models::{
         },
         ied_contract::CapturedDeclarations,
     },
+    error::engineering::EngineeringError,
     settings::EngineeringSettings,
 };
 use ng_proto_iec61850::{

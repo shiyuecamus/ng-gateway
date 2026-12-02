@@ -1,13 +1,13 @@
 //! Recording fixtures shared by independent native capture tests.
+use ng_gateway_models::{sample::PointSample, value::data_type::DataType};
 use ng_gateway_sdk::{
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
         TimedIngressReceipt,
     },
     northward::NorthwardData,
-    sample::PointSample,
     southward::{
-        types::{AccessMode, DataPointType, DataType, Status},
+        types::{AccessMode, DataPointType, Status},
         RuntimeDevice, RuntimePoint,
     },
     transform::Transform,
@@ -117,10 +117,10 @@ impl SampleIngress for Host {
         for sample in samples.values_mut() {
             if matches!(
                 sample.freshness,
-                ng_gateway_sdk::sample::Freshness::Current
-                    | ng_gateway_sdk::sample::Freshness::Recovering
+                ng_gateway_models::sample::Freshness::Current
+                    | ng_gateway_models::sample::Freshness::Recovering
             ) {
-                sample.freshness = ng_gateway_sdk::sample::Freshness::Stale;
+                sample.freshness = ng_gateway_models::sample::Freshness::Stale;
             }
         }
         Ok(())
@@ -177,7 +177,7 @@ impl SampleIngress for Host {
         }
         Ok(TimedIngressReceipt {
             receipt: self.accept(generation, data)?,
-            admitted_at,
+            admitted_no_later_than: admitted_at,
         })
     }
     fn accept_with_work(
@@ -194,7 +194,7 @@ impl SampleIngress for Host {
             None => self.accept(generation, data).map(|receipt| {
                 ng_gateway_sdk::ingress::TimedIngressReceipt {
                     receipt,
-                    admitted_at: std::time::Instant::now(),
+                    admitted_no_later_than: std::time::Instant::now(),
                 }
             }),
         }

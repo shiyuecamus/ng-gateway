@@ -5,6 +5,8 @@ use ng_gateway_sdk::error::{DriverError, DriverResult};
 use opcua_crypto::{CertificatePinLimits, CertificatePins};
 use opcua_types::admission::DecodeScope;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -89,7 +91,6 @@ fn prepare_at(root: &Path, config: &OpcUaChannelConfig, scope: DecodeScope) -> D
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))
             .map_err(|error| invalid(format!("cannot restrict OPC UA PKI directory: {error}")))?;
     }
@@ -157,8 +158,11 @@ fn prepare_at(root: &Path, config: &OpcUaChannelConfig, scope: DecodeScope) -> D
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::OpcUaAuth;
     use base64::Engine as _;
-    use opcua_crypto::{CertificateStore, X509};
+    use ng_gateway_runtime::admission::ByteBudget;
+    use opcua_crypto::{CertificateStore, SecurityPolicy as UaSecurityPolicy, X509Data, X509};
+    use opcua_types::{ApplicationDescription, ApplicationType};
 
     fn fixture_scope() -> DecodeScope {
         DecodeScope::new(&{
@@ -171,10 +175,6 @@ mod tests {
             .expect("test budget admission")
         })
     }
-    use crate::types::OpcUaAuth;
-    use ng_gateway_runtime::admission::ByteBudget;
-    use opcua_crypto::{SecurityPolicy as UaSecurityPolicy, X509Data};
-    use opcua_types::{ApplicationDescription, ApplicationType};
 
     fn certificate(
         path: &Path,
@@ -321,8 +321,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn client_store_is_owner_only() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("channel");
         let mut config = config();

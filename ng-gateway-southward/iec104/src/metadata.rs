@@ -1,12 +1,12 @@
 use crate::connection::state::ConnectionConfig;
 use ng_gateway_sdk::{
-    southward::transport::tcp::Endpoint,
     ui_schema::{
         DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiProps, Union,
         UnionCase,
     },
     ui_text,
 };
+use ng_gateway_southward_transport::tcp::Endpoint;
 use ng_proto_iec104::{
     asdu::{Address, TypeId},
     frame::MIN_INFORMATION_BYTES,

@@ -1,0 +1,727 @@
+mod handshake;
+mod io;
+mod write_guard;
+pub mod write_report;
+
+use self::write_report::{WriteBatchResult, WriteReport};
+use super::error::{Error, Result};
+#[cfg(test)]
+use crate::types::CpuType;
+use arc_swap::ArcSwapOption;
+use bytes::{Bytes, BytesMut};
+use chrono::{DateTime, Utc};
+use futures::future::join_all;
+use ng_gateway_sdk::cancellation::Cancellation;
+use ng_proto_s7::{
+    address::Address,
+    error::Error as NativeError,
+    planner::{PlannerConfig, ReadBatch, ReadItemTyped, ReadPlan, ReadResults, WritePlan},
+    value::Value,
+    variable::{read_request, response, write_request, Variable},
+};
+#[cfg(test)]
+use std::net::{Ipv4Addr, SocketAddr};
+use std::{
+    sync::{
+        atomic::{AtomicU64, AtomicUsize},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+
+#[cfg(test)]
+#[path = "../../tests/unit/connection/control.rs"]
+mod control_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/connection/admission.rs"]
+mod admission_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/connection/reference.rs"]
+mod reference_tests;
+
+/// Public lifecycle state exposed to API consumers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionLifecycle {
+    /// Initial idle state before any connection attempt
+    Idle,
+    /// Protocol handshaking (TPKT/COTP/S7)
+    Handshaking,
+    /// Fully active/established
+    Active,
+    /// Graceful closing in progress
+    Closing,
+    /// Fully closed/disconnected
+    Closed,
+    /// Failed/backoff state after error
+    Failed,
+}
+
+/// Connection configuration for S7 connection handshake and runtime behavior.
+#[derive(Debug, Clone)]
+pub struct ConnectionConfig {
+    /// Lab socket destination; production transport creation belongs to Connector.
+    #[cfg(test)]
+    pub socket_addr: SocketAddr,
+    /// Explicit TSAP override values. If provided, override `tsap`.
+    pub tsap_src: u16,
+    pub tsap_dst: u16,
+    /// Preferred S7 PDU size (bytes); if None, accept peer
+    pub preferred_pdu_size: Option<u16>,
+    /// Preferred AmQ Caller & Callee; if None, accept peer
+    pub preferred_amq_caller: Option<u16>,
+    pub preferred_amq_callee: Option<u16>,
+    /// Connection timeout
+    pub connect_timeout: Duration,
+    /// Read timeout
+    pub read_timeout: Duration,
+    /// Write timeout
+    pub write_timeout: Duration,
+    /// Outbound queue capacity
+    pub send_queue_capacity: usize,
+    /// Maximum concurrent requests (back pressure control)
+    pub max_concurrent_requests: usize,
+    /// Maximum transport fragments in one application TSDU.
+    pub maximum_fragments: usize,
+    /// Maximum original variables retained by a single read/write plan.
+    pub maximum_operation_items: usize,
+    /// Maximum native memory result bytes retained by one operation.
+    pub maximum_operation_bytes: usize,
+    /// Maximum request batches and their bounded projection metadata.
+    pub maximum_operation_batches: usize,
+    /// Peer-compatible ReadVar/WriteVar item limit, independent of PDU byte capacity.
+    pub maximum_items_per_request: usize,
+    /// TCP_NODELAY option. Defaults to true for low-latency small PDUs
+    #[cfg(test)]
+    pub tcp_nodelay: bool,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            #[cfg(test)]
+            socket_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 102)),
+            tsap_src: 0x0100,
+            tsap_dst: 0x0100,
+            preferred_pdu_size: Some(960),
+            preferred_amq_caller: Some(8),
+            preferred_amq_callee: Some(80),
+            connect_timeout: Duration::from_millis(10_000),
+            read_timeout: Duration::from_millis(5_000),
+            write_timeout: Duration::from_millis(5_000),
+            send_queue_capacity: 256,
+            max_concurrent_requests: 32,
+            maximum_fragments: 1024,
+            maximum_operation_items: 4096,
+            maximum_operation_bytes: 8 * 1024 * 1024,
+            maximum_operation_batches: 4096,
+            maximum_items_per_request: 20,
+            #[cfg(test)]
+            tcp_nodelay: true,
+        }
+    }
+}
+
+impl ConnectionConfig {
+    /// Supply explicit negotiated PDU and operation resource bounds to the native owner.
+    fn planner(&self, pdu_len: u16) -> PlannerConfig {
+        PlannerConfig {
+            s7_pdu_len: pdu_len,
+            maximum_items: self.maximum_operation_items,
+            maximum_result_bytes: self.maximum_operation_bytes,
+            maximum_batches: self.maximum_operation_batches,
+            gap_bytes: None,
+            max_items_per_request: Some(self.maximum_items_per_request),
+            area_switch_penalty_bytes: None,
+        }
+    }
+
+    /// Reject invalid capacities and unusable original durations before opening owners.
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.planner(self.preferred_pdu_size.unwrap_or(960))
+            .validate()?;
+        let now = Instant::now();
+        if [self.connect_timeout, self.read_timeout, self.write_timeout]
+            .iter()
+            .any(|duration| now.checked_add(*duration).is_none())
+            || !(1..=20).contains(&self.maximum_items_per_request)
+        {
+            return Err(Error::ErrInvalidParam);
+        }
+        if self.send_queue_capacity == 0
+            || self.send_queue_capacity > 65535
+            || self.max_concurrent_requests == 0
+            || self.max_concurrent_requests > 65535
+            || self.maximum_fragments == 0
+            || self.maximum_fragments > 65535
+            || self.read_timeout.is_zero()
+            || self.write_timeout.is_zero()
+            || self.connect_timeout.is_zero()
+        {
+            return Err(Error::ErrInvalidParam);
+        }
+        ng_proto_s7::negotiation::Setup {
+            pdu_len: self.preferred_pdu_size.unwrap_or(960),
+            amq_caller: self.preferred_amq_caller.unwrap_or(8),
+            amq_callee: self.preferred_amq_callee.unwrap_or(80),
+        }
+        .validate()?;
+        Ok(())
+    }
+}
+
+/// Actual adapter transport, never a protocol-kernel dependency.
+pub trait S7Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T> S7Stream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
+type Transport = Box<dyn S7Stream>;
+
+/// Fully encoded write with the response item count required for acceptance.
+pub struct PreparedWrite {
+    payload: Bytes,
+    expected_items: usize,
+}
+
+/// Complete correlated response with the original adapter reception clock.
+#[derive(Debug)]
+pub struct ReceivedResponse {
+    /// Original native S7 PDU.
+    pub bytes: Bytes,
+    /// Wall clock captured when reassembly completed, before waiter scheduling.
+    pub received_at: DateTime<Utc>,
+    /// Monotonic ordering prevents wall-clock adjustments from reordering fragments.
+    pub received_monotonic: Instant,
+}
+
+/// One typed original result and the completion time of all its response fragments.
+#[derive(Debug)]
+pub struct ReadObservation {
+    /// Native decoded status and optional complete scalar.
+    pub item: ReadItemTyped,
+    /// Absent when the original did not obtain a complete accepted value.
+    pub received_at: Option<DateTime<Utc>>,
+}
+
+/// Request message for the session
+#[derive(Debug)]
+pub struct SessionRequest {
+    /// Request payload
+    pub payload: Bytes,
+    /// Absolute deadline retained through queueing and transport send.
+    pub deadline: Instant,
+    pub cancel: Cancellation,
+    /// Response channel
+    pub response_tx: oneshot::Sender<Result<ReceivedResponse>>,
+    /// Concurrency permit carried across the lifetime of this request
+    pub permit: OwnedSemaphorePermit,
+}
+
+/// Entry stored for each inflight request.
+///
+/// Holding an instance of this struct implies that one concurrency slot
+/// has been acquired from the session-level `Semaphore`. The slot is
+/// represented by the `_permit` field. When this struct is dropped
+/// (on response, timeout, IO error, or connection teardown), the permit
+/// is released automatically via RAII, ensuring precise back-pressure
+/// without scattered manual releases.
+#[derive(Debug)]
+struct InflightEntry {
+    /// Response channel bound to the specific PDU reference
+    tx: oneshot::Sender<Result<ReceivedResponse>>,
+    /// RAII guard for the concurrency slot acquired at API boundary
+    _permit: OwnedSemaphorePermit,
+    /// Actual complete transport receipt has reached this owner.
+    sent: bool,
+    /// One qualified original response can precede its local writer receipt.
+    early: Option<(ReceivedResponse, Instant)>,
+}
+
+/// S7 session runtime state and IO with state machine
+#[derive(Debug)]
+pub struct Connection {
+    /// Connection configuration
+    config: Arc<ConnectionConfig>,
+    /// Request channel for incoming requests
+    request_tx: Arc<ArcSwapOption<mpsc::Sender<SessionRequest>>>,
+    /// Cancellation token for cooperative shutdown
+    cancel: CancellationToken,
+    /// Lifecycle watch channel (tx side)
+    lifecycle_tx: watch::Sender<ConnectionLifecycle>,
+    /// Lifecycle watch channel (rx side)
+    lifecycle_rx: watch::Receiver<ConnectionLifecycle>,
+    /// Semaphore for controlling concurrent requests (set after handshake)
+    request_semaphore: Arc<ArcSwapOption<Semaphore>>,
+    /// Metrics: current inflight requests gauge
+    inflight_gauge: Arc<AtomicUsize>,
+    /// Metrics: total request timeouts observed
+    timeouts_total: Arc<AtomicU64>,
+    /// Negotiated planner configuration after handshake (lock-free reads).
+    planner_config: Arc<ArcSwapOption<PlannerConfig>>,
+}
+
+/// Actual transport task owned and joined by the supervised attempt.
+/// Only fault and device tests can create a task without an already owned transport.
+enum TransportBinding {
+    Connected(Transport),
+    #[cfg(test)]
+    Connect,
+}
+
+pub struct ConnectionTask {
+    session: Arc<Connection>,
+    config: Arc<ConnectionConfig>,
+    binding: TransportBinding,
+}
+
+impl ConnectionTask {
+    /// Own the actual IO loop; completion proves the transport owner has exited.
+    pub async fn run(self) {
+        let cancel = self.session.cancel.child_token();
+        match self.binding {
+            TransportBinding::Connected(stream) => {
+                io::run_connection_with_stream(self.session, stream, self.config, cancel).await
+            }
+            #[cfg(test)]
+            TransportBinding::Connect => {
+                io::run_connection(self.session, self.config, cancel).await
+            }
+        }
+    }
+
+    /// Spawn a background task to drain the event stream
+    pub fn spawn(self) -> tokio::task::JoinHandle<()> {
+        let span = tracing::Span::current();
+        tokio::spawn(async move { self.run().await }.instrument(span))
+    }
+}
+
+impl Connection {
+    /// Create a new session (returns Arc<Self>)
+    pub fn new(config: Arc<ConnectionConfig>, cancel: CancellationToken) -> Arc<Self> {
+        let request_tx: Arc<ArcSwapOption<mpsc::Sender<SessionRequest>>> =
+            Arc::new(ArcSwapOption::from(None));
+        let (lifecycle_tx, lifecycle_rx) = watch::channel(ConnectionLifecycle::Idle);
+
+        let request_semaphore = Arc::new(ArcSwapOption::from(None));
+        let inflight_gauge = Arc::new(AtomicUsize::new(0));
+        let timeouts_total = Arc::new(AtomicU64::new(0));
+        let planner_config = Arc::new(ArcSwapOption::from(None));
+
+        Arc::new(Connection {
+            config,
+            request_tx,
+            cancel: cancel.clone(),
+            lifecycle_tx,
+            lifecycle_rx,
+            request_semaphore,
+            inflight_gauge,
+            timeouts_total,
+            planner_config,
+        })
+    }
+
+    /// Get a lifecycle watch receiver clone.
+    pub fn lifecycle(&self) -> watch::Receiver<ConnectionLifecycle> {
+        self.lifecycle_rx.clone()
+    }
+
+    /// Get current lifecycle state.
+    pub fn current_lifecycle(&self) -> ConnectionLifecycle {
+        *self.lifecycle_rx.borrow()
+    }
+
+    /// Whether lifecycle is currently Active (fast path, no await).
+    pub fn is_active(&self) -> bool {
+        matches!(self.current_lifecycle(), ConnectionLifecycle::Active)
+    }
+
+    /// Graceful shutdown
+    pub async fn shutdown(&self) {
+        // Trigger cooperative cancellation for the session state machine
+        io::publish_lifecycle(&self.lifecycle_tx, ConnectionLifecycle::Closing);
+        self.cancel.cancel();
+        // Close semaphore to wake any pending acquirers
+        if let Some(sem) = self.request_semaphore.load_full() {
+            sem.close();
+        }
+    }
+
+    /// Wait until the transport is connected and session enters at least
+    /// Handshaking/Active. Returns false if lifecycle goes to Closed/Failed.
+    pub async fn wait_for_active(&self) -> bool {
+        if self.is_active() {
+            return true;
+        }
+        let mut rx = self.lifecycle();
+        rx.wait_for(|s| {
+            matches!(
+                *s,
+                ConnectionLifecycle::Active
+                    | ConnectionLifecycle::Closed
+                    | ConnectionLifecycle::Failed
+            )
+        })
+        .await
+        .map(|s| match *s {
+            ConnectionLifecycle::Active => true,
+            ConnectionLifecycle::Closed | ConnectionLifecycle::Failed => false,
+            _ => false,
+        })
+        .unwrap_or(false)
+    }
+}
+
+/// Connection external API
+impl Connection {
+    /// Send a raw S7 payload (pre-encoded S7 PDU bytes to be wrapped by COTP-D) and await its response.
+    ///
+    /// This API will:
+    /// - ensure lifecycle is Active
+    /// - acquire the request semaphore (back pressure)
+    /// - enqueue the request through `request_tx`
+    /// - await the paired response
+    async fn send_raw(
+        &self,
+        payload: Bytes,
+        deadline: Instant,
+        cancel: impl Into<Cancellation>,
+    ) -> Result<ReceivedResponse> {
+        let cancel: Cancellation = cancel.into();
+        let request_cancel = cancel.request()?;
+        let cancel_guard = request_cancel.clone().cancel_on_drop();
+        // No native owner can observe this request until the reserved queue slot
+        // is committed synchronously. Every earlier refusal proves zero send.
+        let admission = async {
+            if !self.is_active() {
+                return Err(Error::ErrAssociationUnavailableBeforeDispatch);
+            }
+            let maximum = self
+                .planner_config
+                .load()
+                .as_ref()
+                .map(|config| usize::from(config.s7_pdu_len))
+                .ok_or(Error::ErrAssociationUnavailableBeforeDispatch)?;
+            if payload.len() > maximum {
+                return Err(Error::NotDispatched(NativeError::Capacity {
+                    resource: "request PDU",
+                    limit: maximum,
+                }));
+            }
+            let semaphore = self
+                .request_semaphore
+                .load_full()
+                .ok_or(Error::ErrAssociationUnavailableBeforeDispatch)?;
+            let permit = semaphore
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::ErrAssociationUnavailableBeforeDispatch)?;
+            let sender = self
+                .request_tx
+                .load_full()
+                .ok_or(Error::ErrAssociationUnavailableBeforeDispatch)?;
+            let queue = sender
+                .reserve()
+                .await
+                .map_err(|_| Error::ErrAssociationUnavailableBeforeDispatch)?;
+            if Instant::now() >= deadline {
+                return Err(Error::NotDispatched(NativeError::Deadline {
+                    operation: "request queue admission",
+                }));
+            }
+            if cancel.is_cancelled() || request_cancel.is_cancelled() {
+                return Err(Error::ErrRequestCancelledBeforeDispatch);
+            }
+            let (response_tx, response_rx) = oneshot::channel();
+            let request = SessionRequest {
+                payload,
+                deadline,
+                cancel: request_cancel,
+                response_tx,
+                permit,
+            };
+            queue.send(request);
+            Ok(response_rx)
+        };
+        let response_rx = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Error::ErrRequestCancelledBeforeDispatch),
+            result = tokio::time::timeout_at(deadline.into(), admission) => result.map_err(|_| Error::NotDispatched(NativeError::Deadline {
+                operation: "request queue admission",
+            }))?,
+        }?;
+        // After commit, only the native owner can prove that no socket write
+        // was attempted; caller cancellation alone must remain conservative.
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(if Instant::now() >= deadline {
+                Error::ErrRequestTimeout
+            } else {
+                Error::ErrRequestCancelled
+            }),
+            result = tokio::time::timeout_at(deadline.into(), response_rx) => result
+                .map_err(|_| Error::ErrRequestTimeout)?
+                .map_err(|_| Error::ErrUseClosedConnection)?,
+        };
+        drop(cancel_guard);
+        result
+    }
+
+    /// Execute bounded native batches concurrently under the exact negotiated caller window.
+    async fn execute_reads(
+        &self,
+        plan: &ReadPlan,
+        deadline: Instant,
+        cancel: impl Into<Cancellation>,
+    ) -> Result<(Vec<ReadBatch>, Vec<Option<(Instant, DateTime<Utc>)>>)> {
+        let cancel: Cancellation = cancel.into();
+        let deadline = deadline.min(Instant::now() + self.config.read_timeout);
+        let futures = plan.batches.iter().map(|batch| {
+            let cancel = cancel.clone();
+            async move {
+                let raw = self
+                    .send_raw(read_request(batch)?, deadline, cancel)
+                    .await?;
+                let pdu = response(&raw.bytes, 4, batch.len())?;
+                let offset = raw.bytes.len() - pdu.data().len();
+                Ok::<_, Error>((
+                    ReadBatch::Payload(raw.bytes.slice(offset..)),
+                    Some((raw.received_monotonic, raw.received_at)),
+                ))
+            }
+        });
+        let mut any_response = false;
+        let (responses, received): (Vec<_>, Vec<_>) = join_all(futures).await.into_iter().enumerate().map(|(batch, result)| match result {
+            Ok(bytes) => { any_response = true; bytes }
+            Err(Error::Protocol(NativeError::Rejected { code })) => { any_response = true; (ReadBatch::HeaderRejected(code), None) }
+            Err(error) => { tracing::warn!(batch, %error, "S7 read batch did not obtain a complete accepted response"); (ReadBatch::Unavailable, None) }
+        }).unzip();
+        if !any_response && !plan.batches.is_empty() {
+            return Err(Error::AllBatchesFailed);
+        }
+        Ok((responses, received))
+    }
+
+    /// Read raw memory using the only native planner and preserving partial result cardinality.
+    #[cfg(test)]
+    async fn read_var(
+        &self,
+        specs: &[Variable],
+        deadline: Instant,
+        cancel: impl Into<Cancellation>,
+    ) -> Result<ReadResults<ng_proto_s7::planner::ReadItemMerged>> {
+        let cancel: Cancellation = cancel.into();
+        let config = self
+            .planner_config
+            .load()
+            .as_ref()
+            .map(|config| **config)
+            .ok_or(Error::ErrNotActive)?;
+        let plan = ReadPlan::new(&config, specs)?;
+        let (responses, _) = self.execute_reads(&plan, deadline, cancel).await?;
+        Ok(plan.merge(&responses))
+    }
+
+    /// Send each prepared frame at most once and preserve all definite item results.
+    pub async fn send_prepared_writes(
+        &self,
+        writes: Vec<PreparedWrite>,
+        deadline: Instant,
+        cancel: impl Into<Cancellation>,
+    ) -> WriteReport {
+        let cancel: Cancellation = cancel.into();
+        let mut report = WriteReport {
+            batches: writes
+                .iter()
+                .map(|write| WriteBatchResult::NotAttempted {
+                    item_count: write.expected_items,
+                })
+                .collect(),
+        };
+        for (index, write) in writes.into_iter().enumerate() {
+            // No request future has been created for this or subsequent batches.
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                break;
+            }
+            let result = async {
+                let raw = self
+                    .send_raw(write.payload, deadline, cancel.clone())
+                    .await?;
+                let pdu = response(&raw.bytes, 5, write.expected_items)?;
+                if pdu.data().len() != write.expected_items {
+                    return Err(Error::ErrInvalidFrame);
+                }
+                let codes = pdu.data().to_vec();
+                Ok(codes)
+            }
+            .await;
+            match result {
+                Ok(return_codes) => {
+                    let all_accepted = return_codes.iter().all(|code| *code == 0xff);
+                    report.batches[index] = WriteBatchResult::Acknowledged { return_codes };
+                    if !all_accepted {
+                        break;
+                    }
+                }
+                Err(Error::Protocol(NativeError::Rejected { code })) => {
+                    report.batches[index] = WriteBatchResult::Rejected {
+                        header_code: code,
+                        item_count: write.expected_items,
+                    };
+                    break;
+                }
+                Err(
+                    Error::NotDispatched(_)
+                    | Error::ErrRequestCancelledBeforeDispatch
+                    | Error::ErrAssociationUnavailableBeforeDispatch
+                    | Error::Admission(_),
+                ) => {
+                    break;
+                }
+                Err(error) => {
+                    report.batches[index] = WriteBatchResult::Indeterminate {
+                        item_count: write.expected_items,
+                        reason: error.to_string(),
+                    };
+                    break;
+                }
+            }
+        }
+        report
+    }
+
+    /// Scalar observations are qualified independently and projected in original point order.
+    async fn read_var_typed(
+        &self,
+        specs: &[Variable],
+        deadline: Instant,
+        cancel: impl Into<Cancellation>,
+    ) -> Result<ReadResults<ReadObservation>> {
+        let cancel: Cancellation = cancel.into();
+        let config = self
+            .planner_config
+            .load()
+            .as_ref()
+            .map(|config| **config)
+            .ok_or(Error::ErrNotActive)?;
+        let plan = ReadPlan::new(&config, specs)?;
+        let (responses, received) = self.execute_reads(&plan, deadline, cancel).await?;
+        Ok(plan.merge_typed(&responses, |item, sources| {
+            let received_at = if item.value.is_some() {
+                sources
+                    .batches()
+                    .filter_map(|batch| received[batch])
+                    .max_by_key(|(instant, _)| *instant)
+                    .map(|(_, wall)| wall)
+            } else {
+                None
+            };
+            ReadObservation { item, received_at }
+        }))
+    }
+
+    /// WriteVar (typed): encode provided typed values per `Variable` and send sequential batches.
+    ///
+    /// Only scalar writes are supported (spec.count must be 1). For Bit writes, the boolean value
+    /// is encoded as a single byte 0x00/0x01; the target bit is specified by `spec.bit_index`.
+    /// Encode every parameter and planned PDU before a control dispatch grant.
+    pub fn prepare_write_addresses_typed(
+        &self,
+        items: &[(&Address, Value)],
+    ) -> Result<Vec<PreparedWrite>> {
+        if items.is_empty() {
+            return Err(Error::ErrInvalidParam);
+        }
+        let mut encoded = Vec::with_capacity(items.len());
+        for (address, value) in items {
+            let spec = Variable::try_from(*address)?;
+            if value.scalar_type() != spec.transport_size {
+                return Err(Error::ErrInvalidParam);
+            }
+            if spec.count != 1 {
+                return Err(Error::UnsupportedFeature {
+                    feature: "typed write requires scalar address",
+                });
+            }
+            let mut bytes = BytesMut::with_capacity(value.encoded_len());
+            value.encode(&mut bytes)?;
+            encoded.push((spec, bytes.freeze()));
+        }
+        let planner = self
+            .planner_config
+            .load()
+            .as_ref()
+            .map(|config| **config)
+            .ok_or(Error::ErrNotActive)?;
+        let plan = WritePlan::new(&planner, &encoded)?;
+        let mut prepared = Vec::with_capacity(plan.batches.len());
+        for batch in &plan.batches {
+            let values: Vec<_> = batch
+                .iter()
+                .map(|(spec, data)| (*spec, data.as_ref()))
+                .collect();
+            prepared.push(PreparedWrite {
+                payload: write_request(&values)?,
+                expected_items: batch.len(),
+            });
+        }
+        Ok(prepared)
+    }
+
+    /// Batch read a list of `Address` and decode them as typed values.
+    pub async fn read_addresses_typed(
+        &self,
+        addresses: &[&Address],
+        deadline: Instant,
+        cancel: impl Into<Cancellation>,
+    ) -> Result<ReadResults<ReadObservation>> {
+        let cancel: Cancellation = cancel.into();
+        if addresses.is_empty() {
+            return Ok(ReadResults::default());
+        }
+        let specs: Vec<Variable> = addresses
+            .iter()
+            .map(|address| Variable::try_from(*address))
+            .collect::<std::result::Result<_, _>>()?;
+        self.read_var_typed(&specs, deadline, cancel).await
+    }
+}
+
+/// Create a new S7 session and event loop (IEC104-aligned signature)
+#[cfg(test)]
+fn create(config: Arc<ConnectionConfig>) -> (Arc<Connection>, ConnectionTask) {
+    let cancel = CancellationToken::new();
+    let session = Connection::new(Arc::clone(&config), cancel);
+    let ev = ConnectionTask {
+        session: Arc::clone(&session),
+        config: Arc::clone(&config),
+        binding: TransportBinding::Connect,
+    };
+    (session, ev)
+}
+
+/// Create a new S7 session and event loop with a pre-connected TcpStream (IEC104-aligned)
+impl Connection {
+    pub fn with_stream(
+        config: Arc<ConnectionConfig>,
+        stream: impl S7Stream + 'static,
+    ) -> (Arc<Connection>, ConnectionTask) {
+        let cancel = CancellationToken::new();
+        let session = Connection::new(Arc::clone(&config), cancel);
+        let ev = ConnectionTask {
+            session: Arc::clone(&session),
+            config: Arc::clone(&config),
+            binding: TransportBinding::Connected(Box::new(stream)),
+        };
+        (session, ev)
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/connection.rs"]
+mod tests;

@@ -1,26 +1,17 @@
 //! PointInfo receiving preserves native field order and the original request domain.
-use crate::ingress::{
-    decode::{Failure, Scope},
-    input_error,
+use super::super::topology;
+use crate::{
+    ingress::{
+        decode::{Failure, Scope},
+        input_error,
+    },
+    response::{error::WebError, WebResponse, WebResult},
 };
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_models::json_bound::value_bound_from_slice;
-use ng_gateway_models::{
-    domain::{common::PageResult, point::PointInfo},
-    web::{input::RequestInput, WebResponse},
+use ng_gateway_contracts::management::point::{PointPageRecord, PointPageView};
+use ng_gateway_domain::{
+    domain::point::PointInfo, ports::topology::PointRows, web::input::RequestInput,
 };
-use ng_gateway_repository::point::read::{PointRow, PointSnapshot, ReadError};
-use serde_json::Value;
 use std::io;
-
-/// Keep native storage failures distinct from receiving capacity and invalid paging.
-pub(super) fn failure(error: ReadError) -> WebError {
-    match error {
-        ReadError::Storage(error) => error.into(),
-        ReadError::Capacity => WebError::TooManyRequests,
-        ReadError::InvalidPage => WebError::BadRequest(error.to_string()),
-    }
-}
 
 /// Map receiving allocation refusal to the existing HTTP capacity outcome.
 fn capacity(_: Failure) -> WebError {
@@ -28,41 +19,23 @@ fn capacity(_: Failure) -> WebError {
 }
 
 /// Decode complete selected rows before publishing any admitted DTO collection.
-fn records(
-    snapshot: &PointSnapshot,
+fn records<T>(
+    snapshot: &dyn PointRows,
     input: &RequestInput<()>,
-) -> WebResult<RequestInput<Vec<PointInfo>>> {
+    project: impl Fn(PointInfo) -> T,
+) -> WebResult<RequestInput<Vec<T>>> {
     let original = input.origin().allocation_budget();
     let mut domain_error = None;
     let result = input.derive(|| {
         let mut scope = Scope::new(original);
-        let decoded = (|| -> WebResult<Vec<PointInfo>> {
+        let decoded = (|| -> WebResult<Vec<T>> {
             let mut records = Vec::new();
-            for row in snapshot.rows() {
-                // DbErr is immediate; required NULL remains deferred until JSON,
-                // the final original field, has completed its native decode.
-                let prefix = row.prefix().map_err(failure)?;
-                let driver_config = match row.driver_json().map_err(failure)? {
-                    None => None,
-                    Some(bytes) => {
-                        let work = bytes
-                            .len()
-                            .checked_mul(10)
-                            .and_then(|value| value.checked_add(4096))
-                            .ok_or(WebError::TooManyRequests)?;
-                        let _working = original.reserve(work).ok_or(WebError::TooManyRequests)?;
-                        let bound =
-                            value_bound_from_slice(bytes, 0).map_err(PointRow::json_error)?;
-                        scope.reserve::<Failure>(bound.peak).map_err(capacity)?;
-                        let value: Value =
-                            serde_json::from_slice(bytes).map_err(PointRow::json_error)?;
-                        scope
-                            .release::<Failure>(bound.peak - bound.retained)
-                            .map_err(capacity)?;
-                        Some(value)
-                    }
-                };
-                let fields = prefix.finish(driver_config).map_err(failure)?;
+            let mut index = 0;
+            while let Some(fields) = snapshot.fields_at(index, &mut |bytes| {
+                topology::driver_config(bytes, original, &mut scope)
+            }) {
+                let fields = fields.map_err(topology::failure)?;
+                index += 1;
                 let value = PointInfo {
                     id: fields.id,
                     device_id: fields.device_id,
@@ -83,7 +56,7 @@ fn records(
                     transform_negate: fields.transform_negate,
                     driver_config: fields.driver_config,
                 };
-                scope.push(&mut records, value).map_err(capacity)?;
+                scope.push(&mut records, project(value)).map_err(capacity)?;
             }
             Ok(records)
         })();
@@ -100,10 +73,10 @@ fn records(
 
 /// Retain the original receipt for both complete DTOs and decode failures.
 pub(super) fn receive_records(
-    snapshot: PointSnapshot,
+    snapshot: &dyn PointRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<Vec<PointInfo>>> {
-    match records(&snapshot, &input) {
+    match records(snapshot, &input, std::convert::identity) {
         Ok(records) => records.map(Ok),
         Err(error) => input.map(|()| Err(error)),
     }
@@ -111,7 +84,7 @@ pub(super) fn receive_records(
 
 /// Preserve the list wire shape and selected SQL order through response publication.
 pub(super) fn receive_list(
-    snapshot: PointSnapshot,
+    snapshot: &dyn PointRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<WebResponse<Vec<PointInfo>>>> {
     receive_records(snapshot, input).map(|result| result.map(WebResponse::ok))
@@ -119,7 +92,7 @@ pub(super) fn receive_list(
 
 /// Publish exactly one complete DTO from an existing detail snapshot.
 pub(super) fn receive_detail(
-    snapshot: PointSnapshot,
+    snapshot: &dyn PointRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<WebResponse<PointInfo>>> {
     receive_records(snapshot, input).map(|result| {
@@ -136,11 +109,11 @@ pub(super) fn receive_detail(
     })
 }
 
-/// Preserve count-before-rows page metadata without preallocating from pageSize.
+/// Publish point data in the page view within the original receiving lease.
 pub(super) fn receive_page(
-    snapshot: PointSnapshot,
+    snapshot: &dyn PointRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<PageResult<PointInfo>>>> {
+) -> RequestInput<WebResult<WebResponse<PointPageView>>> {
     let Some(page) = snapshot.pagination() else {
         return input.map(|()| {
             Err(WebError::InternalError(
@@ -148,15 +121,33 @@ pub(super) fn receive_page(
             ))
         });
     };
-    receive_records(snapshot, input).map(|result| {
-        result.map(|records| {
-            WebResponse::ok(PageResult {
+    let records = records(snapshot, &input, |point| PointPageRecord {
+        id: point.id,
+        device_id: point.device_id,
+        name: point.name,
+        key: point.key,
+        r#type: point.r#type as i16,
+        data_type: point.data_type as i16,
+        access_mode: point.access_mode as i16,
+        unit: point.unit,
+        min_value: point.min_value,
+        max_value: point.max_value,
+        transform_data_type: point.transform_data_type.map(|kind| kind as i16),
+        transform_scale: point.transform_scale,
+        transform_offset: point.transform_offset,
+        transform_negate: point.transform_negate,
+        driver_config: point.driver_config,
+    });
+    match records {
+        Ok(records) => records.map(|records| {
+            Ok(WebResponse::ok(PointPageView {
                 records,
                 total: page.total,
                 pages: page.pages,
                 page: page.page,
                 page_size: page.page_size,
-            })
-        })
-    })
+            }))
+        }),
+        Err(error) => input.map(|()| Err(error)),
+    }
 }

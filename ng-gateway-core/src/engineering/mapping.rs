@@ -1,12 +1,12 @@
 //! Compile complete declaration intent into boot point/report payloads without driver IO.
 
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::engineering::{
         FieldTarget, MappedDevice, MappedPoint, MappedReport, MappingPreview, MappingPurpose,
         MappingRequest, ReportReservation,
     },
     enums::common::{AccessMode, DataType},
+    error::engineering::EngineeringError,
 };
 use ng_gateway_sdk::engineering::AssetDigest;
 use ng_proto_iec61850::{

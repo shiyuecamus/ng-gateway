@@ -3,27 +3,26 @@
 use ng_gateway_common::settings::resource_quotas::{
     QuotaFileWriter, SOURCE_OBSERVATION_RESERVATION_BYTES,
 };
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{GlobalQuotaPatch, QuotaChangePhase, QuotaPolicyWitness},
+    error::{NGError, NGResult},
     lifecycle::StartupContext,
+    ports::quota_journal::{QuotaChanges, QuotaIntent, QuotaIntentFamily, QuotaSelection},
     settings::Settings,
 };
-use ng_gateway_repository::resource_quota::{QuotaChange, QuotaIntent};
 use ng_gateway_runtime::admission::ByteBudget;
-use sea_orm::DatabaseConnection;
 
 /// At startup, only confirm the already loaded policy. No new file edit or live publication
 /// may substitute for the original intent and actual boot owner.
-pub(crate) async fn reconcile<P: GlobalQuotaPatch>(
-    db: &DatabaseConnection,
+pub(crate) async fn reconcile<P: QuotaIntentFamily>(
+    changes: &QuotaChanges,
     settings: &Settings,
     budget: &ByteBudget,
     context: &StartupContext,
     confirm: impl FnOnce(&P::Values) -> NGResult<Option<QuotaPolicyWitness>>,
 ) -> NGResult<()> {
     context.check()?;
-    let Some(mut change) = QuotaChange::<P>::unresolved(db).await? else {
+    let Some(mut change) = changes.read::<P>(QuotaSelection::Unresolved).await? else {
         return Ok(());
     };
     context.check()?;
@@ -46,7 +45,7 @@ pub(crate) async fn reconcile<P: GlobalQuotaPatch>(
             // A different source, or an intent that never replaced it, cannot
             // run under a new incarnation's authority.
             change
-                .advance(db, QuotaChangePhase::SourceConflict, None)
+                .advance(QuotaChangePhase::SourceConflict, None)
                 .await?;
         }
         BootSource::Confirmed(_writer) => {
@@ -57,12 +56,12 @@ pub(crate) async fn reconcile<P: GlobalQuotaPatch>(
             context.check()?;
             if change.receipt().phase != QuotaChangePhase::DesiredCommitted {
                 change
-                    .advance(db, QuotaChangePhase::DesiredCommitted, None)
+                    .advance(QuotaChangePhase::DesiredCommitted, None)
                     .await?;
             }
             context.check()?;
             change
-                .advance(db, QuotaChangePhase::Applied, Some(readback))
+                .advance(QuotaChangePhase::Applied, Some(readback))
                 .await?;
         }
     }
@@ -93,10 +92,13 @@ mod tests {
     use super::*;
     use crate::northward::bus::NorthwardEventsBus;
     use ng_gateway_common::metrics::{channel::bounded, NGMetricsHub};
-    use ng_gateway_models::domain::resource_quota::{
-        northward_events::NorthwardEventsQuotaPatch, QuotaAmount, QuotaEdit,
+    use ng_gateway_domain::{
+        domain::resource_quota::{
+            northward_events::NorthwardEventsQuotaPatch, QuotaAmount, QuotaEdit,
+        },
+        settings::Sqlite,
     };
-    use sea_orm::{ConnectOptions, Database};
+    use ng_gateway_repository::installation::SqliteRepository;
     use std::{
         error::Error,
         fs,
@@ -114,11 +116,17 @@ mod tests {
             let old = "[general.northward]\nevents_max_pending = 64\nevents_max_in_flight = 4\n";
             fs::write(&path, old)?;
             let db_path = temporary.path().join("boot.sqlite");
-            let mut options =
-                ConnectOptions::new(format!("sqlite://{}?mode=rwc", db_path.display()));
-            options.max_connections(1).sqlx_logging(false);
-            let db = Database::connect(options.clone()).await?;
-            ng_gateway_storage::boot::initialize(&db).await?;
+            let database = Sqlite {
+                path: db_path.to_str().ok_or("invalid fixture path")?.into(),
+                auto_create: true,
+                max_connections: 1,
+                ..Sqlite::default()
+            };
+            let original_database = ByteBudget::try_new(16 * 1024 * 1024)?;
+            let repository =
+                SqliteRepository::open(&database, original_database.clone(), [0x51; 32].into())
+                    .await?;
+            let changes = repository.quota_changes();
             let original_settings = Settings::new(path.to_string_lossy().into_owned())?;
             let metrics = NGMetricsHub::new()?;
             let (sender, original_receiver) = bounded(&metrics, "old-event-boot-owner", 2)?;
@@ -143,7 +151,8 @@ mod tests {
                 previous: prepared.current(),
                 desired: prepared.desired(),
             };
-            let id = QuotaChange::prepare(&db, 1, Uuid::new_v4(), intent)
+            let id = changes
+                .prepare(1, Uuid::new_v4(), intent)
                 .await?
                 .receipt()
                 .operation_id;
@@ -154,10 +163,10 @@ mod tests {
             }
             drop(original);
             drop(original_receiver);
-            db.close().await?;
-
-            let db = Database::connect(options).await?;
-            ng_gateway_storage::boot::initialize(&db).await?;
+            repository.close().await?;
+            let repository =
+                SqliteRepository::open(&database, original_database, [0x51; 32].into()).await?;
+            let changes = repository.quota_changes();
             let settings = Settings::new(path.to_string_lossy().into_owned())?;
             let (sender, _receiver) = bounded(&metrics, "new-event-boot-owner", 2)?;
             let bus = NorthwardEventsBus::new(sender, &settings.general.northward)?;
@@ -168,18 +177,25 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(5),
                 cancellation: CancellationToken::new().into(),
             };
-            reconcile::<NorthwardEventsQuotaPatch>(&db, &settings, &budget, &context, |policy| {
-                let live = bus.quota_snapshot();
-                Ok(
-                    (live.accepting && live.has_policy(policy)).then_some(QuotaPolicyWitness {
-                        owner_id: live.owner_id,
-                        policy_revision: live.policy_revision,
-                    }),
-                )
-            })
+            reconcile::<NorthwardEventsQuotaPatch>(
+                &changes,
+                &settings,
+                &budget,
+                &context,
+                |policy| {
+                    let live = bus.quota_snapshot();
+                    Ok(
+                        (live.accepting && live.has_policy(policy)).then_some(QuotaPolicyWitness {
+                            owner_id: live.owner_id,
+                            policy_revision: live.policy_revision,
+                        }),
+                    )
+                },
+            )
             .await?;
             assert_eq!(budget.used_bytes(), initial_credit);
-            let readback = QuotaChange::<NorthwardEventsQuotaPatch>::get(&db, id)
+            let readback = changes
+                .read::<NorthwardEventsQuotaPatch>(QuotaSelection::Operation(id))
                 .await?
                 .ok_or("Missing original journal entry")?;
             if replaced {
@@ -199,7 +215,7 @@ mod tests {
                 assert!(readback.receipt().applied.is_none());
                 assert_eq!(fs::read_to_string(&path)?, old);
             }
-            db.close().await?;
+            repository.close().await?;
         }
         Ok(())
     }

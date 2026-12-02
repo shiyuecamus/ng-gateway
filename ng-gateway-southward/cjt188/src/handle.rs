@@ -8,18 +8,19 @@ use crate::{
 };
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
-use ng_gateway_sdk::sample::time::SourceTimeStatus;
+use ng_gateway_models::{
+    sample::{time::SourceTimeStatus, QualityValidity, TimeQuality},
+    value::{text::BoundedText, NGValue},
+};
 use ng_gateway_sdk::{
     collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
     control::{ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
-    sample::{QualityValidity, TimeQuality},
     southward::{
         supervised::SouthwardHandle, CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter,
         RuntimePoint,
     },
     supervision::protocol::ReconnectHandle,
-    value::{text::BoundedText, NGValue},
 };
 use ng_proto_cjt188::{
     error::Error as NativeError,
@@ -137,9 +138,9 @@ impl Cjt188Handle {
 impl SouthwardHandle for Cjt188Handle {
     fn resolve_control_binding(
         &self,
-        authority_id: ng_gateway_sdk::control_binding::PhysicalAuthorityId,
+        authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
         request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
-    ) -> DriverResult<ng_gateway_sdk::control_binding::ControlBinding> {
+    ) -> DriverResult<ng_gateway_models::control::binding::ControlBinding> {
         crate::control::resolve(authority_id, request)
     }
     async fn collect_data(

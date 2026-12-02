@@ -2,12 +2,13 @@
 
 use super::{NativeValue, OpcUaCodec, ScalarProjection};
 use chrono::Utc;
+use ng_gateway_models::{
+    sample::{Freshness, QualityValidity, SampleUpdateKind},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    sample::{Freshness, QualityValidity, SampleUpdateKind},
-    southward::types::DataType,
     transform::Transform,
-    value::NGValue,
 };
 use opcua_types::{DataValue, DateTime, StatusCode, UAString, Variant};
 use std::sync::Arc;

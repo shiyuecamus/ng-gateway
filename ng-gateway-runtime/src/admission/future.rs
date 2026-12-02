@@ -50,11 +50,13 @@ impl<O> Future for AdmittedFuture<'_, O> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::{
         cell::Cell,
         future::ready,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
         task::Waker,
     };
 

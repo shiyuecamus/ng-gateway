@@ -1,20 +1,28 @@
 //! Authentication uses real SQLite authority, including login races and revocation.
 
-use ng_gateway_models::domain::auth_session::{
-    AuthenticatedSession, SessionIssue, SessionLimits, SessionRegistration,
+use chrono::Utc;
+use ng_gateway_domain::{
+    authentication::{AuthenticatedPrincipal, IdentityMutation},
+    domain::{
+        auth::Claims,
+        auth_session::{AuthenticatedSession, SessionIssue, SessionLimits, SessionRegistration},
+        role::NewRole,
+    },
+    enums::role::RoleType,
+    error::auth::AuthError,
 };
-use ng_gateway_repository::auth_session::AuthSessionRepository as Sessions;
+use ng_gateway_repository::installation::SqliteRepository;
+use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
+    sqlx, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, RuntimeErr, Statement,
 };
 use std::error::Error;
 use uuid::Uuid;
 
-async fn fixture() -> Result<DatabaseConnection, Box<dyn Error>> {
-    let mut options = ConnectOptions::new("sqlite::memory:");
-    options.max_connections(1);
-    let db = Database::connect(options).await?;
-    ng_gateway_storage::boot::initialize(&db).await?;
+async fn fixture() -> Result<(InstalledSqlite, SqliteRepository, DatabaseConnection), Box<dyn Error>>
+{
+    let installed = InstalledSqlite::new().await?;
+    let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE user SET password='verified-hash' WHERE id=1",
@@ -25,7 +33,7 @@ async fn fixture() -> Result<DatabaseConnection, Box<dyn Error>> {
         "UPDATE auth_user_state SET generation=1 WHERE user_id=1",
     ))
     .await?;
-    Ok(db)
+    Ok((installed, repository, db))
 }
 
 fn registration(request_id: Uuid) -> SessionRegistration {
@@ -58,69 +66,79 @@ fn limits() -> SessionLimits {
 #[tokio::test]
 async fn login_retry_keeps_one_session_and_logout_survives_new_readers(
 ) -> Result<(), Box<dyn Error>> {
-    let db = fixture().await?;
+    let (installed, repository, _) = fixture().await?;
+    let store = repository.authentication_store();
     let request = Uuid::new_v4();
-    let first = created(Sessions::issue(&db, registration(request), &limits()).await?)?;
-    let SessionIssue::Replayed(repeated) =
-        Sessions::issue(&db, registration(request), &limits()).await?
+    let first = created(store.issue(registration(request), &limits()).await?)?;
+    let SessionIssue::Replayed(repeated) = store.issue(registration(request), &limits()).await?
     else {
         return Err("expected the original durable session on retry".into());
     };
     assert_eq!(first.session_id, repeated.session_id);
-    assert!(Sessions::validate(&db, first.session_id, 1, 1600, 1001)
+    assert!(store
+        .validate(first.session_id, 1, 1600, 1001)
         .await?
         .is_some());
-    assert!(Sessions::validate(&db, first.session_id, 2, 1600, 1001)
+    assert!(store
+        .validate(first.session_id, 2, 1600, 1001)
         .await?
         .is_none());
-    assert!(Sessions::validate(&db, first.session_id, 1, 1700, 1001)
+    assert!(store
+        .validate(first.session_id, 1, 1700, 1001)
         .await?
         .is_none());
-    Sessions::revoke(&db, first.session_id, 1, 1002).await?;
-    assert!(
-        Sessions::validate(&db.clone(), first.session_id, 1, 1600, 1003)
-            .await?
-            .is_none()
-    );
+    store.revoke(first.session_id, 1, 1002).await?;
+    repository.close().await?;
+    let reopened = installed.open_repository().await?;
+    assert!(reopened
+        .authentication_store()
+        .validate(first.session_id, 1, 1600, 1003)
+        .await?
+        .is_none());
+    reopened.close().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn password_changes_revoke_sessions_and_defeat_an_inflight_old_password_check(
 ) -> Result<(), Box<dyn Error>> {
-    let db = fixture().await?;
-    let first = created(Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?)?;
+    let (_installed, repository, db) = fixture().await?;
+    let store = repository.authentication_store();
+    let first = created(store.issue(registration(Uuid::new_v4()), &limits()).await?)?;
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE user SET password='new-hash' WHERE id=1",
     ))
     .await?;
-    assert!(Sessions::validate(&db, first.session_id, 1, 1600, 1001)
+    assert!(store
+        .validate(first.session_id, 1, 1600, 1001)
         .await?
         .is_none());
-    assert!(
-        Sessions::issue(&db, registration(Uuid::new_v4()), &limits())
-            .await
-            .is_err()
-    );
+    assert!(store
+        .issue(registration(Uuid::new_v4()), &limits())
+        .await
+        .is_err());
     let mut next = registration(Uuid::new_v4());
     next.verified_password_hash = "new-hash".into();
-    let next = created(Sessions::issue(&db, next, &limits()).await?)?;
+    let next = created(store.issue(next, &limits()).await?)?;
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         "UPDATE user SET status=1 WHERE id=1",
     ))
     .await?;
-    assert!(Sessions::validate(&db, next.session_id, 1, 1600, 1001)
+    assert!(store
+        .validate(next.session_id, 1, 1600, 1001)
         .await?
         .is_none());
+    repository.close().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn authorization_changes_advance_the_durable_policy_revision() -> Result<(), Box<dyn Error>> {
-    let db = fixture().await?;
-    let mut revision = Sessions::policy_revision(&db).await?;
+    let (_installed, repository, db) = fixture().await?;
+    let store = repository.authentication_store();
+    let mut revision = store.policy_revision().await?;
     for sql in [
         "INSERT INTO role(id,name,code,status) VALUES(2,'Operator','OPERATOR',0)",
         "INSERT INTO relation(from_id,from_type,to_id,to_type,type) VALUES(1,'USER',2,'ROLE','contains')",
@@ -131,29 +149,136 @@ async fn authorization_changes_advance_the_durable_policy_revision() -> Result<(
     ] {
         db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
             .await?;
-        let next = Sessions::policy_revision(&db).await?;
+        let next = store.policy_revision().await?;
         assert!(next > revision);
         revision = next;
     }
+    repository.close().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn expired_sessions_free_capacity_without_accepting_their_tokens(
 ) -> Result<(), Box<dyn Error>> {
-    let db = fixture().await?;
-    let first = created(Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?)?;
-    created(Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?)?;
+    let (_installed, repository, _) = fixture().await?;
+    let store = repository.authentication_store();
+    let first = created(store.issue(registration(Uuid::new_v4()), &limits()).await?)?;
+    created(store.issue(registration(Uuid::new_v4()), &limits()).await?)?;
     assert!(matches!(
-        Sessions::issue(&db, registration(Uuid::new_v4()), &limits()).await?,
+        store.issue(registration(Uuid::new_v4()), &limits()).await?,
         SessionIssue::UserLimit
     ));
     let mut next = registration(Uuid::new_v4());
     next.now = 1601;
     next.expires_at = 1900;
-    created(Sessions::issue(&db, next, &limits()).await?)?;
-    assert!(Sessions::validate(&db, first.session_id, 1, 1600, 1601)
+    created(store.issue(next, &limits()).await?)?;
+    assert!(store
+        .validate(first.session_id, 1, 1600, 1601)
         .await?
         .is_none());
+    repository.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn identity_failures_roll_back() -> Result<(), Box<dyn Error>> {
+    let (_installed, repository, db) = fixture().await?;
+    let store = repository.authentication_store();
+    let now = Utc::now().timestamp();
+    store
+        .change_password(1, "verified-hash", "current-fixture-hash", 1)
+        .await?;
+    let session = created(
+        store
+            .issue(
+                SessionRegistration {
+                    now,
+                    expires_at: now + 600,
+                    verified_password_hash: "current-fixture-hash".into(),
+                    ..registration(Uuid::new_v4())
+                },
+                &limits(),
+            )
+            .await?,
+    )?;
+    assert!(!session.bootstrap_required);
+    let principal = AuthenticatedPrincipal {
+        user_id: session.user_id,
+        credential_generation: session.credential_generation,
+        bootstrap_required: session.bootstrap_required,
+        claims: Claims {
+            jti: session.session_id.to_string(),
+            sub: session.user_id.to_string(),
+            iss: "fixture".into(),
+            aud: None,
+            exp: session.expires_at,
+            nbf: session.created_at,
+            iat: session.created_at,
+            user_id: session.user_id.to_string(),
+            username: session.username,
+            access_token_expire: session.expires_at,
+        },
+    };
+    let revision = store.policy_revision().await?;
+    let mutation = || {
+        IdentityMutation::CreateRole(NewRole {
+            name: "Rollback fixture".into(),
+            code: "AUTH_SCOPE_FIXTURE".into(),
+            sort: None,
+            r#type: RoleType::Custom,
+            additional_info: None,
+        })
+    };
+    let present = || async {
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT EXISTS(SELECT 1 FROM role WHERE code='AUTH_SCOPE_FIXTURE') AS present",
+            ))
+            .await?
+            .ok_or_else(|| DbErr::RecordNotFound("identity fixture role".into()))?;
+        row.try_get::<bool>("", "present")
+    };
+    assert!(matches!(
+        store
+            .apply_identity(&principal, revision, mutation(), 1, 1 << 20)
+            .await,
+        Err(AuthError::Capacity)
+    ));
+    assert!(!present().await?);
+    assert_eq!(store.policy_revision().await?, revision);
+
+    db.execute_unprepared(
+        "CREATE TEMP TRIGGER auth_fixture_reject BEFORE INSERT ON role
+         WHEN NEW.code='AUTH_SCOPE_FIXTURE'
+         BEGIN SELECT RAISE(ABORT,'authentication store fixture'); END",
+    )
+    .await?;
+    let failure = store
+        .apply_identity(&principal, revision, mutation(), 1024, 1 << 20)
+        .await;
+    assert!(
+        matches!(
+            failure,
+            Err(AuthError::Storage(ref cause))
+                if matches!(cause.downcast_ref::<DbErr>(),
+                    Some(DbErr::Exec(RuntimeErr::SqlxError(source)) | DbErr::Query(RuntimeErr::SqlxError(source)))
+                    if matches!(source.as_ref(), sqlx::Error::Database(error)
+                    if error.code().as_deref() == Some("1811")
+                    && error.message() == "authentication store fixture"))
+        ),
+        "{failure:?}"
+    );
+    assert!(!present().await?);
+    assert_eq!(store.policy_revision().await?, revision);
+
+    db.execute_unprepared("DROP TRIGGER auth_fixture_reject")
+        .await?;
+    store
+        .apply_identity(&principal, revision, mutation(), 1024, 1 << 20)
+        .await?;
+    assert!(present().await?);
+    assert!(store.policy_revision().await? > revision);
+    repository.close().await?;
     Ok(())
 }

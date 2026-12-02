@@ -2,11 +2,11 @@
 
 use crate::types::{Dl645Parameter, Dl645Point};
 use bytes::Bytes;
+use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    southward::{codec::ValueCodec, types::DataType, RuntimeParameter, RuntimePoint},
+    southward::{codec::ValueCodec, RuntimeParameter, RuntimePoint},
     transform::Transform,
-    value::NGValue,
 };
 use ng_proto_dlt645::bcd::Number;
 use std::{alloc::Layout, mem, sync::Arc};
@@ -54,7 +54,7 @@ impl Dl645ValueCodec {
                 NGValue::String(Arc::from(text))
             }
             DataType::Binary => {
-                NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(payload))
+                NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(payload))
             }
             DataType::Timestamp => {
                 return Err(invalid("Timestamp has no admitted native calendar mapping"))

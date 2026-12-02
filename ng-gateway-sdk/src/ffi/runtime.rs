@@ -1,19 +1,23 @@
 //! One process-resident library runtime bound to its host's original byte owner.
 
+use crate::admission::ByteBudget;
 use maitake_sync::{blocking::Mutex, spin::Spinlock};
-use ng_gateway_runtime::admission::ByteBudget;
-use std::{io, num::NonZeroUsize};
+use std::{
+    io,
+    num::{NonZeroU64, NonZeroUsize},
+};
 use tokio::runtime::{Builder, Handle, Runtime};
 
-/// Borrowed by a verified same-source initialization export; no new domain is created.
-/// This is a Rust cohort adapter, not a stable multiversion C ABI.
-pub struct Bootstrap {
+/// Supply an in-process domain to the runtime ownership regressions.
+#[cfg(test)]
+struct Bootstrap {
     /// Retain the caller's exact process owner throughout the native call.
     original: ByteBudget,
     /// Applied worker topology captured by the existing host process owner.
     worker_threads: NonZeroUsize,
 }
 
+#[cfg(test)]
 impl Bootstrap {
     /// Capture the original domain and its already-applied worker policy without allocation.
     pub fn new(original: ByteBudget, worker_threads: NonZeroUsize) -> Self {
@@ -63,12 +67,30 @@ pub struct LibraryRuntime {
 
 /// Inline static state needs no separate heap control or replacement budget.
 struct State {
-    /// Keep the exact host owner even when native initialization fails.
-    original: Option<Bootstrap>,
+    /// Even a failed native startup permanently binds the original identity.
+    original: Option<(BindingOrigin, NonZeroUsize)>,
     /// The actual runtime is never substituted by a host-thread TLS lookup.
     runtime: Option<Runtime>,
     /// Preserve native errno or the exact error kind without an owned diagnostic.
     failure: Option<(io::ErrorKind, Option<i32>)>,
+}
+
+enum BindingOrigin {
+    #[cfg(test)]
+    Cohort(ByteBudget),
+    Native(NonZeroU64),
+}
+
+impl BindingOrigin {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(test)]
+            (Self::Cohort(left), Self::Cohort(right)) => left.is_same_domain(right),
+            (Self::Native(left), Self::Native(right)) => left == right,
+            #[cfg(test)]
+            _ => false,
+        }
+    }
 }
 
 impl LibraryRuntime {
@@ -89,26 +111,42 @@ impl LibraryRuntime {
     /// Bind once to the original domain and applied policy before native startup.
     /// Equal limits in a different owner never authorize reuse or rebinding.
     /// A concurrent state access returns `WouldBlock` before binding or construction.
-    pub fn initialize(
+    #[cfg(test)]
+    fn initialize(&self, bootstrap: &Bootstrap, name: &'static str) -> io::Result<LibraryBinding> {
+        self.start(
+            BindingOrigin::Cohort(bootstrap.budget().clone()),
+            bootstrap.budget(),
+            bootstrap.worker_threads(),
+            name,
+        )
+    }
+
+    /// Fix process-resident execution to a host generation without retaining a
+    /// new argument after all active factory and instance owners have retired.
+    pub(crate) fn initialize_native(
         &self,
-        bootstrap: &Bootstrap,
+        original: &ByteBudget,
+        generation: NonZeroU64,
+        workers: NonZeroUsize,
         name: &'static str,
     ) -> io::Result<LibraryBinding> {
-        let original = bootstrap.budget();
+        self.start(BindingOrigin::Native(generation), original, workers, name)
+    }
+
+    fn start(
+        &self,
+        origin: BindingOrigin,
+        original: &ByteBudget,
+        workers: NonZeroUsize,
+        name: &'static str,
+    ) -> io::Result<LibraryBinding> {
         let mut state = self.state.try_lock().ok_or(io::ErrorKind::WouldBlock)?;
         match state.original.as_ref() {
-            Some(bound)
-                if !ng_gateway_runtime::admission::ByteBudget::is_same_domain(
-                    bound.budget(),
-                    original,
-                ) || bound.worker_threads() != bootstrap.worker_threads() =>
-            {
+            Some((bound, applied)) if !bound.matches(&origin) || *applied != workers => {
                 return Err(io::ErrorKind::InvalidInput.into())
             }
             Some(_) => {}
-            None => {
-                state.original = Some(Bootstrap::new(original.clone(), bootstrap.worker_threads()))
-            }
+            None => state.original = Some((origin, workers)),
         }
         if let Some(runtime) = &state.runtime {
             return Ok(LibraryBinding {
@@ -120,7 +158,7 @@ impl LibraryRuntime {
             return Err(errno.map_or_else(|| kind.into(), io::Error::from_raw_os_error));
         }
         match Builder::new_multi_thread()
-            .worker_threads(bootstrap.worker_threads().get())
+            .worker_threads(workers.get())
             .thread_name(name)
             .enable_all()
             .build()
@@ -151,11 +189,12 @@ impl Default for LibraryRuntime {
 mod tests {
     use super::*;
     use crate::{
+        allocation::Shared,
         error::{NorthwardError, NorthwardResult},
         ffi::runtime_aware::RuntimeAwarePluginFactory,
         northward::{NorthwardInitContext, Plugin, PluginConfig, PluginFactory},
     };
-    use ng_gateway_runtime::allocation::Shared;
+
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -378,7 +417,7 @@ mod tests {
         let saved = io::Error::from_raw_os_error(5);
         {
             let mut state = runtime.state.try_lock().ok_or(io::ErrorKind::WouldBlock)?;
-            state.original = Some(Bootstrap::new(original.clone(), NonZeroUsize::MIN));
+            state.original = Some((BindingOrigin::Cohort(original.clone()), NonZeroUsize::MIN));
             state.failure = Some((saved.kind(), saved.raw_os_error()));
         }
         for _ in 0..2 {

@@ -12,22 +12,14 @@ workspace = true
 [dependencies.tempfile]
 workspace = true
 
-[dependencies.colored]
-workspace = true
 [dependencies.prometheus]
-workspace = true
-[dependencies.sys-locale]
-workspace = true
-[dependencies.terminal_size]
 workspace = true
 
 # Local
-[dependencies.ng-gateway-error]
-workspace = true
-[dependencies.ng-gateway-models]
+[dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.0.0-boot"
+version = "=0.2.0"
 [dependencies.ng-gateway-utils]
 workspace = true
 
@@ -45,10 +37,9 @@ workspace = true
 [dependencies.serde_json]
 workspace = true
 
-
 # Actix
-[dependencies.actix-web]
-workspace = true
+[dependencies.http]
+version = "=0.2.12"
 
 # JWT
 [dependencies.tokio]

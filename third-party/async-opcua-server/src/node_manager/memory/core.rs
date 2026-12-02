@@ -1027,16 +1027,14 @@ mod server_array_contract_tests {
         server: crate::Server,
         handle: crate::ServerHandle,
         context: RequestContext,
-        directory: std::path::PathBuf,
+        directory: tempfile::TempDir,
     }
 
     impl SubscriptionAuthorityFixture {
         fn new() -> Result<Self, Box<dyn std::error::Error>> {
-            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-            let directory = std::env::temp_dir().join(format!(
-                "ng-subscription-authority-{}-{stamp}",
-                std::process::id()
-            ));
+            let directory = tempfile::Builder::new()
+                .prefix("ng-subscription-authority-")
+                .tempdir()?;
             let (server, handle) = ServerBuilder::new_anonymous(
                 "subscription authority",
                 ng_gateway_runtime::admission::ByteBudget::try_new(
@@ -1048,7 +1046,7 @@ mod server_array_contract_tests {
                 .expect("server fixture root admission"),
             )
             .application_uri("urn:ng:subscription-authority")
-            .pki_dir(&directory)
+            .pki_dir(directory.path())
             .create_sample_keypair(false)
             .build()
             .map_err(std::io::Error::other)?;
@@ -1116,7 +1114,7 @@ mod server_array_contract_tests {
                 budget.used_bytes(),
                 ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
             );
-            std::fs::remove_dir_all(directory)?;
+            directory.close()?;
             Ok(())
         }
     }

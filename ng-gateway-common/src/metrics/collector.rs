@@ -8,8 +8,10 @@
 //! - Do NOT include channel_id/device_id/point_id/error_message in labels.
 
 use chrono::{DateTime, Utc};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::core::metrics::CollectorMetricsSnapshot;
+use ng_gateway_domain::{
+    core::metrics::CollectorMetricsSnapshot,
+    error::{NGError, NGResult},
+};
 use prometheus::{
     core::Collector, opts, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
     IntGauge, IntGaugeVec, Registry,
@@ -20,7 +22,6 @@ use std::sync::{
 };
 use tracing::warn;
 
-#[inline]
 fn register_collector_into(registry: &Registry, collector: Box<dyn Collector>, name: &'static str) {
     if let Err(e) = registry.register(collector) {
         // Duplicate registration should not crash the gateway.
@@ -184,7 +185,6 @@ impl CollectorMetricsHub {
         })
     }
 
-    #[inline]
     fn touch(&self) {
         if let Ok(mut g) = self.last_update.write() {
             *g = Some(Utc::now());
@@ -196,7 +196,6 @@ impl CollectorMetricsHub {
     /// # Notes
     /// - This is intended to be called on the hot path (per group call).
     /// - Snapshot average uses EWMA to avoid expensive histogram math.
-    #[inline]
     pub(crate) fn record_cycle(
         &self,
         result: CollectorResult,
@@ -230,14 +229,12 @@ impl CollectorMetricsHub {
     }
 
     /// Set number of active channel collection tasks.
-    #[inline]
     pub(crate) fn set_active_tasks(&self, value: u64) {
         self.active_tasks.set(value as i64);
         self.touch();
     }
 
     /// Set current and available concurrency permits.
-    #[inline]
     pub(crate) fn set_concurrency_permits(&self, current: u64, available: u64) {
         self.permits_current.set(current as i64);
         self.permits_available.set(available as i64);
@@ -245,14 +242,12 @@ impl CollectorMetricsHub {
     }
 
     /// Increment retries counter for timeout-triggered retries.
-    #[inline]
     pub(crate) fn inc_retries_timeout(&self) {
         self.retries_timeout_total.inc_by(1);
         self.touch();
     }
 
     /// Increment retries counter for error-triggered retries.
-    #[inline]
     pub(crate) fn inc_retries_error(&self) {
         self.retries_error_total.inc_by(1);
         self.touch();

@@ -14,7 +14,7 @@ use crate::metrics::{
     queue::{DropReason, QueueObserverInner},
     NGMetricsHub,
 };
-use ng_gateway_error::NGResult;
+use ng_gateway_domain::error::NGResult;
 use std::{
     fmt,
     sync::{atomic::Ordering, Arc},
@@ -34,7 +34,6 @@ use tokio::sync::mpsc::{
 /// # Notes
 /// - The returned sender/receiver share the same depth counter.
 /// - Metrics are registered (best-effort) on first creation for this `queue_name`.
-#[inline]
 pub fn bounded<T>(
     metrics_hub: &NGMetricsHub,
     queue_name: impl Into<String>,
@@ -60,17 +59,6 @@ pub fn bounded<T>(
     ))
 }
 
-/// Backward-compatible alias for `bounded`.
-#[deprecated(note = "use `ng_gateway_common::channel::bounded()` instead")]
-#[inline]
-pub fn channel<T>(
-    metrics_hub: &NGMetricsHub,
-    queue_name: impl Into<String>,
-    capacity: usize,
-) -> NGResult<(InstrumentedSender<T>, InstrumentedReceiver<T>)> {
-    bounded(metrics_hub, queue_name, capacity)
-}
-
 /// A non-mpsc queue observer for instrumenting custom buffers (e.g. VecDeque buffer).
 ///
 /// This is useful for bounded buffers that are not implemented as Tokio channels but still need
@@ -82,7 +70,6 @@ pub struct QueueObserver {
 
 impl QueueObserver {
     /// Register a queue observer with a fixed capacity.
-    #[inline]
     pub fn new(
         metrics_hub: &NGMetricsHub,
         queue_name: impl Into<String>,
@@ -96,13 +83,11 @@ impl QueueObserver {
     }
 
     /// Increment current depth (best-effort saturating).
-    #[inline]
     pub fn inc(&self) {
         self.inner.depth.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Decrement current depth (best-effort saturating).
-    #[inline]
     pub fn dec(&self) {
         let prev = self.inner.depth.fetch_sub(1, Ordering::Relaxed);
         if prev == 0 {
@@ -112,7 +97,6 @@ impl QueueObserver {
     }
 
     /// Record a dropped item with a bounded reason label.
-    #[inline]
     pub fn dropped(&self, reason: DropReason) {
         self.inner.metrics.inc_dropped(reason);
     }
@@ -147,7 +131,6 @@ impl<T> InstrumentedSender<T> {
     }
 
     /// Get a cheap, best-effort current depth.
-    #[inline]
     pub fn len(&self) -> u64 {
         self.observer.depth.load(Ordering::Relaxed)
     }
@@ -157,13 +140,11 @@ impl<T> InstrumentedSender<T> {
     /// # Notes
     /// This is a cheap, best-effort check based on an atomic counter and does not provide any
     /// strict ordering guarantees under concurrency.
-    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Get the configured capacity.
-    #[inline]
     pub fn capacity(&self) -> u64 {
         self.observer.metrics.capacity.get().max(0) as u64
     }
@@ -171,7 +152,6 @@ impl<T> InstrumentedSender<T> {
     /// Try to enqueue without blocking.
     ///
     /// On saturation, this increments `ng_gateway_queue_dropped_total{reason="full"}`.
-    #[inline]
     pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
         match self.inner.try_send(value) {
             Ok(()) => {

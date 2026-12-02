@@ -1,6 +1,6 @@
 use actix_cors::Cors;
 use actix_web::http::Method;
-use ng_gateway_models::settings::{Cors as NGCors, CorsMode};
+use ng_gateway_domain::settings::{Cors as NGCors, CorsMode};
 
 pub(crate) fn middleware(cors_config: &NGCors) -> Cors {
     match cors_config.mode {

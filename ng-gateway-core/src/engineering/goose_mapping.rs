@@ -2,8 +2,7 @@
 
 use super::{goose::Planner, value_type::ObservedScalar};
 use ng_engineering_iec61850::{Applicability, ApplicabilityInput};
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{
         engineering::{MappedDevice, MappedPoint},
         engineering_goose_publication::{
@@ -11,6 +10,7 @@ use ng_gateway_models::{
         },
     },
     enums::common::{AccessMode, DataType},
+    error::engineering::EngineeringError,
     settings::EngineeringSettings,
 };
 use ng_gateway_sdk::engineering::{AssetDigest, DeclarationSource};

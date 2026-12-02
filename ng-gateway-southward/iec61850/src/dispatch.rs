@@ -9,11 +9,14 @@ use crate::{
     goose::connector::{GooseConnector, GooseSession, Handle as GooseHandle},
     model::GooseChannel,
 };
+use ng_gateway_models::{
+    control::binding::{ControlBinding, PhysicalAuthorityId},
+    value::NGValue,
+};
 use ng_gateway_sdk::{
     capability::{Context as CapabilityContext, Definition, Reply},
     collection::{CollectionContext, CollectionOutcome},
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
-    control_binding::{ControlBinding, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
     southward::{
         concurrency::CollectorConcurrencyProfile,
@@ -27,7 +30,6 @@ use ng_gateway_sdk::{
         protocol::{Connector, RunOutcome, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
-    value::NGValue,
 };
 use std::sync::Arc;
 

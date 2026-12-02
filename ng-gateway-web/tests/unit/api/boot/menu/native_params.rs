@@ -2,16 +2,20 @@
 //! Success uses the admitted tree receiver; cancellation stops inside the actual SQLite worker.
 //! The sibling tree tests cover ordering, topology policy and final HTTP byte aliases.
 
-use super::super::receiver;
-use super::fixture::{receiving, web_owner, Fixture, OwnedSystem, RoleSeed, TestResult};
+use super::{
+    super::receiver,
+    fixture::{role_ids, web_owner, Fixture, OwnedSystem, RoleSeed, TestResult},
+    read_records,
+};
+use crate::response::handler::RetainResponse;
 use actix_web::{body::MessageBody, http::StatusCode, test, Responder};
 use bytes::Bytes;
-use ng_gateway_models::{enums::common::Status, web::input::RequestInput};
-use ng_gateway_repository::menu::read::{MenuSnapshot, ReadError};
-use ng_gateway_runtime::{
-    admission::ByteBudget,
-    allocation::{Buffer, Shared},
+use ng_gateway_domain::{
+    enums::common::Status,
+    ports::menu::{MenuReadError, MenuSelection},
+    web::input::RequestInput,
 };
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
 use sea_orm::sqlx;
 use std::{
     io,
@@ -26,45 +30,28 @@ use tokio::{sync::Notify, time::timeout};
 
 const DEADLOCK_GUARD: Duration = Duration::from_secs(5);
 
-/// Materialize the real ID input only after reserving its exact Vec capacity.
-fn role_ids(
-    owner: &Shared<crate::ingress::owner::Owner>,
-    ids: &[i32],
-) -> io::Result<RequestInput<Vec<i32>>> {
-    let receiving = receiving(owner)?;
-    let original = receiving.origin().allocation_budget().clone();
-    receiving.derive(|| {
-        let bytes = ids
-            .len()
-            .checked_mul(size_of::<i32>())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
-        let credit = original.reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(ids.len())
-            .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        if values.capacity() != ids.len() {
-            return Err(io::ErrorKind::OutOfMemory.into());
-        }
-        values.extend_from_slice(ids);
-        Ok((values, credit))
-    })
-}
-
 /// Run every success through the real flat forest Responder, without depending
 /// on its private arena or assuming a recursively serializable MenuTree Vec.
 async fn assigned_tree(
     fixture: &Fixture,
-    input: &RequestInput<Vec<i32>>,
+    input: RequestInput<Vec<i32>>,
     status: Status,
 ) -> TestResult<Bytes> {
-    let snapshot =
-        MenuSnapshot::assigned(fixture.db.clone(), input, status, input.storage_credit()).await?;
-    let reply = receiver::receive_accessible(snapshot, input.context());
+    let parts = input.into_parts();
+    let rows = read_records(
+        fixture.reader.as_ref(),
+        MenuSelection::Assigned {
+            roles: parts.value,
+            status,
+        },
+        parts.retention.wrap(()),
+    )
+    .await?;
+    let reply = receiver::render_accessible(rows);
     let request = test::TestRequest::get()
         .uri("/api/menu/accessable")
         .to_http_request();
-    let response = reply.respond_to(&request);
+    let response = reply.retain_response().respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     response
         .into_body()
@@ -156,13 +143,12 @@ async fn menu_snapshot_tree_keeps_relation_predicates_and_empty_sql() -> TestRes
         fixture.relation(from, from_type, to, to_type, kind).await?;
     }
     let disabled_only = role_ids(&owner, &[1001])?;
-    let values = assigned_tree(&fixture, &disabled_only, Status::Enabled).await?;
+    let values = assigned_tree(&fixture, disabled_only, Status::Enabled).await?;
     assert_eq!(tree_ids(&values)?, vec![1101]);
     drop(values);
-    drop(disabled_only);
 
-    let input = role_ids(&owner, &[1001, 1002, 1001])?;
-    let values = assigned_tree(&fixture, &input, Status::Enabled).await?;
+    let roles = [1001, 1002, 1001];
+    let values = assigned_tree(&fixture, role_ids(&owner, &roles)?, Status::Enabled).await?;
     assert_eq!(tree_ids(&values)?, vec![1101, 1102]);
     // The separate disabled-only read proves Role 1001 still contributes.
     // BuiltIn/Custom roles 1001/1002 must both work without an extra role-table
@@ -170,13 +156,12 @@ async fn menu_snapshot_tree_keeps_relation_predicates_and_empty_sql() -> TestRes
     // must not duplicate the outer Menu rows selected by IN.
     assert_eq!(tree_ids(&values)?.len(), 2);
     drop(values);
-    let values = assigned_tree(&fixture, &input, Status::Disabled).await?;
+    let values = assigned_tree(&fixture, role_ids(&owner, &roles)?, Status::Disabled).await?;
     assert_eq!(tree_ids(&values)?, vec![1103]);
     drop(values);
-    drop(input);
 
     let empty = role_ids(&owner, &[])?;
-    let values = assigned_tree(&fixture, &empty, Status::Enabled).await?;
+    let values = assigned_tree(&fixture, empty, Status::Enabled).await?;
     assert!(tree_ids(&values)?.is_empty());
     drop(values);
     // A real TEMP VIEW masks only this fixture's menu. Query preparation must
@@ -184,25 +169,30 @@ async fn menu_snapshot_tree_keeps_relation_predicates_and_empty_sql() -> TestRes
     sqlx::query("CREATE TEMP VIEW menu AS SELECT * FROM missing_menu_leaf_source")
         .execute(fixture.db.get_sqlite_connection_pool())
         .await?;
-    let error = MenuSnapshot::assigned(
-        fixture.db.clone(),
-        &empty,
-        Status::Enabled,
-        empty.storage_credit(),
-    )
-    .await
-    .err()
-    .ok_or("empty IDs skipped the actual menu query")?;
-    assert!(matches!(error, ReadError::Storage(_)));
+    let parts = role_ids(&owner, &[])?.into_parts();
+    let error = fixture
+        .reader
+        .read(
+            MenuSelection::Assigned {
+                roles: parts.value,
+                status: Status::Enabled,
+            },
+            parts.retention.storage_credit(),
+            &mut |_| panic!("failed empty menu query delivered rows"),
+        )
+        .await
+        .err()
+        .ok_or("empty IDs skipped the actual menu query")?;
+    assert!(matches!(error, MenuReadError::Storage(_)));
     assert!(error.to_string().contains("missing_menu_leaf_source"));
     sqlx::query("DROP VIEW temp.menu")
         .execute(fixture.db.get_sqlite_connection_pool())
         .await?;
-    let values = assigned_tree(&fixture, &empty, Status::Enabled).await?;
+    let values = assigned_tree(&fixture, role_ids(&owner, &[])?, Status::Enabled).await?;
     assert!(tree_ids(&values)?.is_empty());
     drop(values);
     drop(error);
-    drop(empty);
+    drop(parts.retention);
     fixture.close().await?;
     assert_eq!(original.used_bytes(), baseline);
     owner.stop().await?;
@@ -227,23 +217,29 @@ async fn menu_snapshot_arguments_refuse_recover_and_survive_actual_waiter_abort(
     let input = role_ids(&owner, &ids)?;
     let input_live = original.used_bytes();
     let pressure = occupy(&original)?;
-    let error = MenuSnapshot::assigned(
-        fixture.db.clone(),
-        &input,
-        Status::Enabled,
-        input.storage_credit(),
-    )
-    .await
-    .err()
-    .ok_or("full original input domain admitted native argument copies")?;
-    assert!(matches!(error, ReadError::Capacity));
+    let parts = input.into_parts();
+    let error = fixture
+        .reader
+        .read(
+            MenuSelection::Assigned {
+                roles: parts.value,
+                status: Status::Enabled,
+            },
+            parts.retention.storage_credit(),
+            &mut |_| panic!("unadmitted native arguments delivered rows"),
+        )
+        .await
+        .err()
+        .ok_or("full original input domain admitted native argument copies")?;
+    assert!(matches!(error, MenuReadError::Capacity));
     drop(error);
     drop(pressure);
     assert_eq!(original.used_bytes(), input_live);
-    let values = assigned_tree(&fixture, &input, Status::Enabled).await?;
+    drop(parts.retention);
+    assert_eq!(original.used_bytes(), baseline);
+    let values = assigned_tree(&fixture, role_ids(&owner, &ids)?, Status::Enabled).await?;
     assert_eq!(tree_ids(&values)?, vec![1101]);
     drop(values);
-    drop(input);
     assert_eq!(original.used_bytes(), baseline);
 
     let entered = Arc::new(Notify::new());
@@ -275,18 +271,26 @@ async fn menu_snapshot_arguments_refuse_recover_and_survive_actual_waiter_abort(
         .len()
         .checked_mul(size_of::<i32>())
         .ok_or("ID bytes overflow")?;
-    let db = fixture.db.clone();
-    let waiter = tokio::spawn(async move {
-        let snapshot =
-            MenuSnapshot::assigned(db, &input, Status::Enabled, input.storage_credit()).await?;
-        let reply = receiver::receive_accessible(snapshot, input.map(|_| ()));
+    let reader = Arc::clone(&fixture.reader);
+    let waiter = actix_web::rt::spawn(async move {
+        let parts = input.into_parts();
+        let rows = read_records(
+            reader.as_ref(),
+            MenuSelection::Assigned {
+                roles: parts.value,
+                status: Status::Enabled,
+            },
+            parts.retention.wrap(()),
+        )
+        .await?;
+        let reply = receiver::render_accessible(rows);
         let request = test::TestRequest::get()
             .uri("/api/menu/accessable")
             .to_http_request();
-        let response = reply.respond_to(&request);
+        let response = reply.retain_response().respond_to(&request);
         assert_eq!(response.status(), StatusCode::OK);
         drop(response);
-        Ok::<(), ReadError>(())
+        Ok::<(), Box<dyn std::error::Error>>(())
     });
     // No other SQL is submitted after the hook is armed. The pool's native
     // worker/storage domain is independent of the Web/input domain in Fixture,

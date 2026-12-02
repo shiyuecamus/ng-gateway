@@ -1,6 +1,6 @@
 //! Pure ClientIntent serialization/receiving; no database, authentication or control execution.
 use super::*;
-use ng_gateway_models::domain::control_request::ControlTargetExpectation;
+use ng_gateway_domain::domain::control_request::ControlTargetExpectation;
 use std::error::Error;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;

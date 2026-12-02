@@ -4,8 +4,10 @@ use moka::{
     future::{Cache as MokaInner, CacheBuilder},
     Expiry,
 };
-use ng_gateway_error::{storage::CacheError, StorageResult};
-use ng_gateway_models::cache::NGBaseCache;
+use ng_gateway_domain::{
+    cache::NGBaseCache,
+    error::{storage::CacheError, StorageResult},
+};
 use std::{
     any::Any,
     time::{Duration, Instant},
@@ -71,7 +73,6 @@ where
 // to implement arithmetic for primitive integer cache values without adding
 // extra trait bounds to `V`. Non-integer types will be rejected.
 
-#[inline]
 fn try_value_to_i128<V: 'static>(v: &V) -> Option<i128> {
     let any = v as &dyn Any;
     // Signed integers
@@ -110,7 +111,6 @@ fn try_value_to_i128<V: 'static>(v: &V) -> Option<i128> {
     None
 }
 
-#[inline]
 fn try_i128_to_value<V: 'static>(n: i128) -> Option<V> {
     // Signed integers
     if n >= i8::MIN as i128 && n <= i8::MAX as i128 {
@@ -187,7 +187,6 @@ fn try_i128_to_value<V: 'static>(n: i128) -> Option<V> {
     None
 }
 
-#[inline]
 fn compute_add_result<V: Clone + Send + Sync + 'static>(
     current: Option<&V>,
     delta: i64,
@@ -251,7 +250,6 @@ where
     }
 
     /// Build full key with prefix.
-    #[inline]
     fn get_full_key(&self, key: String) -> String {
         if self.prefix.is_empty() {
             key.to_string()
@@ -268,19 +266,16 @@ where
 {
     type Value = V;
 
-    #[inline]
     fn name(&self) -> &str {
         &self.name
     }
 
-    #[inline]
     async fn get(&self, key: String) -> StorageResult<Option<Self::Value>> {
         let full_key = self.get_full_key(key);
         let value = self.inner.get(&full_key).await;
         Ok(value.map(|item| item.value))
     }
 
-    #[inline]
     async fn set(&self, key: String, value: Self::Value) -> StorageResult<()> {
         let full_key = self.get_full_key(key);
         self.inner
@@ -289,7 +284,6 @@ where
         Ok(())
     }
 
-    #[inline]
     async fn set_nx(&self, key: String, value: Self::Value) -> StorageResult<bool> {
         // Non-atomic best-effort NX
         let full_key = self.get_full_key(key);
@@ -302,7 +296,6 @@ where
         Ok(true)
     }
 
-    #[inline]
     async fn set_xx(&self, key: String, value: Self::Value) -> StorageResult<bool> {
         // Only set if exists
         let full_key = self.get_full_key(key);
@@ -317,7 +310,6 @@ where
         }
     }
 
-    #[inline]
     async fn set_with_ttl(
         &self,
         key: String,
@@ -340,7 +332,6 @@ where
         Ok(())
     }
 
-    #[inline]
     async fn set_nx_with_ttl(
         &self,
         key: String,
@@ -366,7 +357,6 @@ where
         Ok(true)
     }
 
-    #[inline]
     async fn set_xx_with_ttl(
         &self,
         key: String,
@@ -392,7 +382,6 @@ where
         Ok(true)
     }
 
-    #[inline]
     async fn set_with_expire_at(
         &self,
         key: String,
@@ -417,7 +406,6 @@ where
         Ok(())
     }
 
-    #[inline]
     async fn set_nx_with_expire_at(
         &self,
         key: String,
@@ -445,7 +433,6 @@ where
         Ok(true)
     }
 
-    #[inline]
     async fn set_xx_with_expire_at(
         &self,
         key: String,
@@ -473,7 +460,6 @@ where
         Ok(true)
     }
 
-    #[inline]
     async fn delete(&self, key: String) -> StorageResult<bool> {
         let full_key = self.get_full_key(key);
         let existed = self.inner.contains_key(&full_key);
@@ -481,13 +467,11 @@ where
         Ok(existed)
     }
 
-    #[inline]
     async fn delete_all(&self) -> StorageResult<u64> {
         self.inner.invalidate_all();
         Ok(self.inner.entry_count())
     }
 
-    #[inline]
     async fn delete_by_keys(&self, keys: Vec<String>) -> StorageResult<u64> {
         let mut deleted: u64 = 0;
         for key in keys {
@@ -500,12 +484,10 @@ where
         Ok(deleted)
     }
 
-    #[inline]
     async fn incr(&self, key: String) -> StorageResult<i64> {
         self.incr_by(key, 1).await
     }
 
-    #[inline]
     async fn incr_by(&self, key: String, value: i64) -> StorageResult<i64> {
         let full_key = self.get_full_key(key);
         let current = self.inner.get(&full_key).await;
@@ -519,12 +501,10 @@ where
         Ok(ret)
     }
 
-    #[inline]
     async fn decr(&self, key: String) -> StorageResult<i64> {
         self.decr_by(key, 1).await
     }
 
-    #[inline]
     async fn decr_by(&self, key: String, value: i64) -> StorageResult<i64> {
         let full_key = self.get_full_key(key);
         let current = self.inner.get(&full_key).await;
@@ -537,7 +517,6 @@ where
         Ok(ret)
     }
 
-    #[inline]
     async fn exists(&self, key: String) -> StorageResult<bool> {
         let full_key = self.get_full_key(key);
         Ok(self.inner.contains_key(&full_key))

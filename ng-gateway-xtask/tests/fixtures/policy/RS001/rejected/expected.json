@@ -1,0 +1,12 @@
+{
+  "findings": [
+    {
+      "rule_id": "RS001", "severity": "hard", "line": 2, "column": 0, "module": [], "token": "use",
+      "related": { "line": 1, "column": 0, "token": "use" }
+    },
+    {
+      "rule_id": "RS001", "severity": "hard", "line": 12, "column": 0, "module": [], "token": "use",
+      "related": { "line": 8, "column": 7, "token": "layout" }
+    }
+  ]
+}

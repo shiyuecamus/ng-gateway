@@ -10,9 +10,8 @@ use opcua_server::{
     node_manager::memory::{simple_node_manager, SimpleNodeManager},
     ServerBuilder, ServerHandle, ANONYMOUS_USER_TOKEN_ID,
 };
-use opcua_types::admission::shared::SharedDecoded;
 use opcua_types::{
-    admission::{DecodeScope, Decoded},
+    admission::{shared::SharedDecoded, DecodeScope, Decoded},
     DataTypeId, DataValue, LocalizedText, NodeClass, ObjectId, QualifiedName,
 };
 use std::sync::atomic::AtomicI32;

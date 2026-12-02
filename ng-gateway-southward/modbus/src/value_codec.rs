@@ -1,11 +1,11 @@
 //! SDK projection after complete native field assembly; exactly one uplink transform.
 
 use crate::layout::Layout;
+use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    southward::{codec::ValueCodec, types::DataType},
+    southward::codec::ValueCodec,
     transform::Transform,
-    value::NGValue,
 };
 use std::{mem, sync::Arc};
 
@@ -113,7 +113,7 @@ pub(crate) fn decode(
                 .map_err(|_| DriverError::CodecError("Modbus String field is not UTF-8".into()))?;
             NGValue::String(Arc::from(text))
         }
-        DataType::Binary => NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(
+        DataType::Binary => NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(
             layout.bytes(words),
         )),
         DataType::UInt8 | DataType::Int8 | DataType::Int128 => {
@@ -140,7 +140,7 @@ pub(crate) fn encode(
             "Modbus normalized wire value has another data type".into(),
         ));
     }
-    let cast = |error: ng_gateway_sdk::value::NGValueCastError| {
+    let cast = |error: ng_gateway_models::value::NGValueCastError| {
         DriverError::ValidationError(format!(
             "Modbus wire value cannot be cast to {wire:?}: {error}"
         ))

@@ -1,7 +1,7 @@
-use actix_web::http::Method;
 use async_trait::async_trait;
-use ng_gateway_error::{rbac::RBACError, NGResult};
-use ng_gateway_models::{
+use http::Method;
+use ng_gateway_domain::{
+    error::{rbac::RBACError, NGResult},
     rbac::{AuthorizationContext, PermRule},
     PermChecker,
 };
@@ -22,25 +22,8 @@ pub struct NGPermChecker {
     rules: Arc<RwLock<HashMap<(String, String), BoxedPermRule>>>,
 }
 
-impl NGPermChecker {
-    /// Creates a new permission checker with an empty rule set
-    ///
-    /// # Returns
-    /// * `Self` - A new PermChecker instance
-    #[inline]
-    pub fn new() -> Self {
-        Self {
-            rules: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-}
-
 #[async_trait]
 impl PermChecker for NGPermChecker {
-    fn init() -> Arc<Self> {
-        Arc::new(Self::new())
-    }
-
     /// Registers a permission rule for a specific HTTP method and path
     ///
     /// # Arguments
@@ -50,12 +33,11 @@ impl PermChecker for NGPermChecker {
     ///
     /// # Returns
     /// * `NGResult<()>` - Ok if registration was successful, or Error if key already exists
-    #[inline]
-    async fn register<R: PermRule + 'static>(
+    async fn register(
         &self,
         method: Method,
         path: String,
-        rule: R,
+        rule: Box<dyn PermRule>,
     ) -> NGResult<(), RBACError> {
         let key = (method.as_str().to_string(), path);
         let mut rules = self.rules.write().await;
@@ -68,7 +50,7 @@ impl PermChecker for NGPermChecker {
             });
         }
 
-        rules.insert(key, Arc::new(rule));
+        rules.insert(key, Arc::from(rule));
         Ok(())
     }
 
@@ -81,7 +63,6 @@ impl PermChecker for NGPermChecker {
     ///
     /// # Returns
     /// * `NGResult<bool>` - True if permission is granted, False otherwise
-    #[inline]
     async fn check(
         &self,
         method: &str,
@@ -98,5 +79,37 @@ impl PermChecker for NGPermChecker {
 
         // Every protected route must explicitly register its authorization.
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ng_gateway_domain::rbac::BasePermRule;
+    use std::{future::Future, pin::Pin};
+
+    fn refuse(
+        _: &str,
+        _: &str,
+        _: AuthorizationContext,
+    ) -> Pin<Box<dyn Future<Output = NGResult<bool, RBACError>> + Send>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    #[tokio::test]
+    async fn object_registration_rejects_duplicates() -> NGResult<(), RBACError> {
+        let registry = Arc::new(NGPermChecker::default());
+        let checker: &dyn PermChecker = registry.as_ref();
+        let path = "/fixture";
+        let rule = || Box::new(BasePermRule::new(refuse));
+        checker.register(Method::GET, path.into(), rule()).await?;
+        assert!(matches!(
+            checker.register(Method::GET, path.into(), rule()).await,
+            Err(RBACError::RuleExists { method, path: duplicate })
+                if method == "GET" && duplicate == path
+        ));
+        checker.register(Method::POST, path.into(), rule()).await?;
+        assert_eq!(registry.rules.read().await.len(), 2);
+        Ok(())
     }
 }

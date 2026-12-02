@@ -1,7 +1,6 @@
-use crate::error::NorthwardResult;
-use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
-use std::time::Instant;
-use std::{cmp::Reverse, future::Future, pin::Pin, sync::Arc};
+use crate::{admission::DataLease, allocation::Shared, error::NorthwardResult};
+
+use std::{cmp::Reverse, future::Future, pin::Pin, sync::Arc, time::Instant};
 use tokio::sync::RwLock;
 
 /// Result type for message handlers
@@ -76,16 +75,6 @@ pub struct MessageRouter {
 }
 
 impl MessageRouter {
-    /// Create a new message router
-    pub fn new() -> Self {
-        Self {
-            routes: Arc::new(RwLock::new(Vec::new())),
-            default_handler: Arc::new(RwLock::new(None)),
-            connection_handler: Arc::new(RwLock::new(None)),
-            disconnection_handler: Arc::new(RwLock::new(None)),
-        }
-    }
-
     /// Register a message handler for a topic pattern
     pub async fn register(&self, pattern: impl Into<String>, handler: MessageHandler) {
         let route = Route::new(pattern);
@@ -180,7 +169,12 @@ impl MessageRouter {
 
 impl Default for MessageRouter {
     fn default() -> Self {
-        Self::new()
+        Self {
+            routes: Arc::new(RwLock::new(Vec::new())),
+            default_handler: Arc::new(RwLock::new(None)),
+            connection_handler: Arc::new(RwLock::new(None)),
+            disconnection_handler: Arc::new(RwLock::new(None)),
+        }
     }
 }
 

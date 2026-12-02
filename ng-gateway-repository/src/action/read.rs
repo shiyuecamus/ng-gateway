@@ -1,15 +1,23 @@
 //! Complete action projections retain native rows, query text, and argument receipts.
 
-use crate::native_text::{self, TextError};
+use crate::{
+    native_text::{self, TextError},
+    persistence::action::{
+        Column as ActionColumn, Entity as Action, Model, Parameters as StoredParameters,
+    },
+};
+use async_trait::async_trait;
 use futures_util::StreamExt;
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{
-        action::ActionPageParams,
+        action::{ActionInfo, ActionPageQuery, Parameters},
         common::{SortOrder, SortParams},
     },
-    entities::action::{Model, Parameters},
+    error::{storage::StorageError, StorageResult},
+    ports::action::{ActionPageBounds, ActionRead, ActionReadError, ActionReader, ActionRows},
+    web::input::{InputRetention, RequestInput},
 };
+use ng_gateway_models::query::PageWindowError;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Buffer, Shared},
@@ -20,8 +28,8 @@ use sea_orm::{
         sqlite::{SqliteArguments, SqliteRow},
         Arguments, Either, Executor, Row, Sqlite, Type, ValueRef,
     },
-    ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
-    TryGetError, TryGetable,
+    ColumnTrait, ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryResult, RuntimeErr, TryGetError, TryGetable,
 };
 use std::mem::size_of;
 
@@ -39,21 +47,21 @@ pub enum ReadError {
     /// Actual receiving or native parameter backing exceeded the original domain.
     #[error("action receiving capacity exhausted")]
     Capacity,
-    /// Named repair for zero paging or a SQLite signed offset overflow.
-    #[error("page and pageSize must be positive and their offset must fit SQLite")]
-    InvalidPage,
+    /// The observed count cannot be represented by the page metadata.
+    #[error(transparent)]
+    PageCount(#[from] PageWindowError),
 }
 
 impl From<DbErr> for ReadError {
     fn from(error: DbErr) -> Self {
-        Self::Storage(error.into())
+        Self::Storage(StorageError::database(error))
     }
 }
 
 impl From<TextError> for ReadError {
     fn from(error: TextError) -> Self {
         match error {
-            TextError::Storage(error) => Self::Storage(error),
+            TextError::Database(error) => Self::Storage(StorageError::database(error)),
             TextError::Capacity => Self::Capacity,
         }
     }
@@ -100,7 +108,7 @@ fn required<T>(value: Option<T>, column: &str) -> Result<T, ReadError> {
 }
 
 /// The first four original attempts keep required NULL deferred until typed inputs.
-pub struct ActionPrefix<'a> {
+struct ActionPrefix<'a> {
     /// Required action id, deferred only for SQL NULL.
     pub id: Option<i32>,
     /// Required device id, deferred only for SQL NULL.
@@ -111,7 +119,7 @@ pub struct ActionPrefix<'a> {
     pub command: Option<&'a str>,
 }
 /// All five original fields after native typed inputs and declaration-order NULL resolution.
-pub struct ActionFields<'a> {
+struct ActionFields<'a> {
     /// Original action identity.
     pub id: i32,
     /// Original device identity.
@@ -125,7 +133,7 @@ pub struct ActionFields<'a> {
 }
 impl<'a> ActionPrefix<'a> {
     /// Resolve required SQL NULL in original derive order after every native attempt.
-    pub fn finish(self, inputs: Option<Parameters>) -> Result<ActionFields<'a>, ReadError> {
+    fn finish(self, inputs: Option<Parameters>) -> Result<ActionFields<'a>, ReadError> {
         Ok(ActionFields {
             id: required(self.id, "id")?,
             device_id: required(self.device_id, "device_id")?,
@@ -136,10 +144,10 @@ impl<'a> ActionPrefix<'a> {
     }
 }
 /// Borrow a complete selected row without exposing SQLx outside Repository.
-pub struct ActionRow<'a>(&'a QueryResult);
+pub(super) struct ActionRow<'a>(&'a QueryResult);
 impl ActionRow<'_> {
     /// Finish the original complete decoder, then own all native model backing locally.
-    pub fn receive(
+    pub(super) fn receive(
         &self,
         receiving: &Shared<DataLease>,
     ) -> Result<BackingOwner<Model, ByteLease>, ReadError> {
@@ -155,13 +163,13 @@ impl ActionRow<'_> {
             device_id: fields.device_id,
             name: native_text::copy(fields.name, &mut output)?,
             command: native_text::copy(fields.command, &mut output)?,
-            inputs: fields.inputs,
+            inputs: StoredParameters(fields.inputs.0),
         };
         Ok(BackingOwner::new(value, output))
     }
 
     /// Preserve id/device/name/command DbErr precedence while deferring required NULL.
-    pub fn prefix(&self) -> Result<ActionPrefix<'_>, ReadError> {
+    fn prefix(&self) -> Result<ActionPrefix<'_>, ReadError> {
         Ok(ActionPrefix {
             id: deferred(self.0, "id")?,
             device_id: deferred(self.0, "device_id")?,
@@ -170,40 +178,29 @@ impl ActionRow<'_> {
         })
     }
     /// Borrow final-field JSON using the exact original typed SQLx compatibility check.
-    pub fn inputs_json(&self) -> Result<Option<&[u8]>, ReadError> {
+    fn inputs_json(&self) -> Result<Option<&[u8]>, ReadError> {
         let row = native(self.0)?;
         let raw = row.try_get_raw("inputs").map_err(database)?;
         if raw.is_null() {
             return Ok(None);
         }
-        if !<Option<sqlx::types::Json<Parameters>> as Type<Sqlite>>::compatible(&raw.type_info()) {
+        if !<Option<sqlx::types::Json<StoredParameters>> as Type<Sqlite>>::compatible(
+            &raw.type_info(),
+        ) {
             return Err(database(sqlx::Error::ColumnDecode {
                 index: format!("{:?}", "inputs"),
                 source: sqlx::error::mismatched_types::<
                     Sqlite,
-                    Option<sqlx::types::Json<Parameters>>,
+                    Option<sqlx::types::Json<StoredParameters>>,
                 >(&raw.type_info()),
             }));
         }
         row.try_get_unchecked("inputs").map(Some).map_err(database)
     }
     /// Preserve the exact native serde diagnostic and original SQL column wrapper.
-    pub fn json_error(error: serde_json::Error) -> StorageError {
+    pub(super) fn json_error(error: serde_json::Error) -> StorageError {
         native_text::json_error("inputs", error)
     }
-}
-
-/// Original wire metadata for valid action pages.
-#[derive(Clone, Copy)]
-pub struct PageBounds {
-    /// Count read before the separate row query.
-    pub total: u64,
-    /// Original floating-point ceiling page count.
-    pub pages: u32,
-    /// Positive one-based page.
-    pub page: u32,
-    /// Positive size; never used to preallocate receiving storage.
-    pub page_size: u32,
 }
 
 /// One owned SQL String is destroyed before its exact local backing receipt.
@@ -245,7 +242,7 @@ impl ActionSql {
     /// Build only the fixed whitelist/filter syntax, keeping all caller values bound.
     fn page(
         original: &ByteBudget,
-        params: &ActionPageParams,
+        params: &ActionPageQuery,
         count: bool,
     ) -> Result<Self, ReadError> {
         let prefix = if count { COUNT } else { SELECT };
@@ -325,32 +322,22 @@ impl ActionSql {
 }
 
 /// Complete native rows and admitted reference storage for the four Info reads.
-pub struct ActionSnapshot {
+struct ActionSnapshot {
     /// Complete native rows and their admitted reference backing.
     rows: Buffer<QueryResult>,
     /// Fixed page metadata, present only for the page query.
-    pagination: Option<PageBounds>,
+    pagination: Option<ActionPageBounds>,
 }
 
 impl ActionSnapshot {
     /// Count then read rows without a transaction, preserving all original filters.
-    pub async fn page(
+    async fn page(
         db: DatabaseConnection,
-        params: ActionPageParams,
+        params: ActionPageQuery,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
-        let page = params
-            .page
-            .page
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let page_size = params
-            .page
-            .page_size
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let offset = i64::try_from(u64::from(page - 1) * u64::from(page_size))
-            .map_err(|_| ReadError::InvalidPage)?;
+        let window = params.window;
+        let page_size = window.page_size();
         Self::sqlite(&db)?;
         let original = receiving.budget();
         let total = {
@@ -371,21 +358,25 @@ impl ActionSnapshot {
             u64::try_from(count).map_err(|_| DbErr::Type("negative action count".into()))?
         };
         let sql = ActionSql::page(original, &params, false)?;
-        let arguments = Self::arguments(&params, Some((i64::from(page_size), offset)), original)?;
+        let arguments = Self::arguments(
+            &params,
+            Some((i64::from(page_size), window.offset())),
+            original,
+        )?;
         let rows = Self::read_rows(&db, original, sql, arguments).await?;
         Ok(Self {
             rows,
-            pagination: Some(PageBounds {
+            pagination: Some(ActionPageBounds {
                 total,
-                pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-                page,
+                pages: window.page_count(total)?,
+                page: window.page(),
                 page_size,
             }),
         })
     }
 
     /// Preserve the complete original list in id ASC order.
-    pub async fn list(
+    async fn list(
         db: DatabaseConnection,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
@@ -405,7 +396,7 @@ impl ActionSnapshot {
     }
 
     /// Distinguish an absent id from a persisted field failure decoded by Web later.
-    pub async fn detail(
+    async fn detail(
         db: DatabaseConnection,
         id: i32,
         receiving: &Shared<DataLease>,
@@ -413,6 +404,47 @@ impl ActionSnapshot {
         Self::sqlite(&db)?;
         let original = receiving.budget();
         let sql = ActionSql::selected(original, " WHERE id = ? LIMIT 1")?;
+        let arguments = Self::id_argument(original, id)?;
+        let rows = Self::read_rows(&db, original, sql, arguments).await?;
+        Ok((!rows.is_empty()).then_some(Self {
+            rows,
+            pagination: None,
+        }))
+    }
+
+    /// Read all matching actions without checking whether the parent device exists.
+    async fn by_device(
+        db: DatabaseConnection,
+        device_id: i32,
+        sort: SortParams,
+        receiving: &Shared<DataLease>,
+    ) -> Result<Self, ReadError> {
+        Self::sqlite(&db)?;
+        let original = receiving.budget();
+        let sql = ActionSql::by_device(original, &sort)?;
+        let arguments = Self::id_argument(original, device_id)?;
+        let rows = Self::read_rows(&db, original, sql, arguments).await?;
+        Ok(Self {
+            rows,
+            pagination: None,
+        })
+    }
+
+    /// Borrow rows until the selected snapshot's native receipts retire.
+    fn rows(&self) -> impl ExactSizeIterator<Item = ActionRow<'_>> {
+        self.rows.iter().map(ActionRow)
+    }
+
+    /// Create a native argument receipt in the actual original receiving domain.
+    fn argument_owner(original: &ByteBudget) -> Result<Shared<DataLease>, ReadError> {
+        Shared::try_new(original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })
+        .map_err(|_| ReadError::Capacity)
+    }
+
+    /// Own the identifier through actual SQLite execution.
+    fn id_argument(original: &ByteBudget, id: i32) -> Result<SqliteArguments, ReadError> {
         let owner = Self::argument_owner(original)?;
         let mut arguments = SqliteArguments::default();
         arguments
@@ -425,63 +457,12 @@ impl ActionSnapshot {
             .add(id)
             .map_err(sqlx::Error::Encode)
             .map_err(database)?;
-        let rows = Self::read_rows(&db, original, sql, arguments).await?;
-        Ok((!rows.is_empty()).then_some(Self {
-            rows,
-            pagination: None,
-        }))
-    }
-
-    /// Read all matching actions without checking whether the parent device exists.
-    pub async fn by_device(
-        db: DatabaseConnection,
-        device_id: i32,
-        sort: SortParams,
-        receiving: &Shared<DataLease>,
-    ) -> Result<Self, ReadError> {
-        Self::sqlite(&db)?;
-        let original = receiving.budget();
-        let sql = ActionSql::by_device(original, &sort)?;
-        let owner = Self::argument_owner(original)?;
-        let mut arguments = SqliteArguments::default();
-        arguments
-            .retain_data(&owner)
-            .map_err(|_| ReadError::Capacity)?;
-        owner
-            .grow(size_of::<i32>())
-            .map_err(|_| ReadError::Capacity)?;
-        arguments
-            .add(device_id)
-            .map_err(sqlx::Error::Encode)
-            .map_err(database)?;
-        let rows = Self::read_rows(&db, original, sql, arguments).await?;
-        Ok(Self {
-            rows,
-            pagination: None,
-        })
-    }
-
-    /// Borrow rows until the selected snapshot's native receipts retire.
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = ActionRow<'_>> {
-        self.rows.iter().map(ActionRow)
-    }
-
-    /// Return page metadata only for paged selections.
-    pub fn pagination(&self) -> Option<PageBounds> {
-        self.pagination
-    }
-
-    /// Create a native argument receipt in the actual original receiving domain.
-    fn argument_owner(original: &ByteBudget) -> Result<Shared<DataLease>, ReadError> {
-        Shared::try_new(original, || {
-            DataLease::from(ByteLease::new(original.clone()))
-        })
-        .map_err(|_| ReadError::Capacity)
+        Ok(arguments)
     }
 
     /// Own every selected SQL parameter before passing it to the native worker.
     fn arguments(
-        params: &ActionPageParams,
+        params: &ActionPageQuery,
         paging: Option<(i64, i64)>,
         original: &ByteBudget,
     ) -> Result<SqliteArguments, ReadError> {
@@ -622,5 +603,155 @@ impl ActionSnapshot {
             )));
         }
         Ok(rows)
+    }
+}
+
+/// The installed pool owns both complete receiving and the management row projection.
+pub struct SqliteActionReader {
+    db: DatabaseConnection,
+}
+
+impl SqliteActionReader {
+    pub(crate) fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
+    /// Admit and decode all five stored fields before projecting the control device.
+    pub async fn control_device_id(
+        &self,
+        id: i32,
+        receiving: &Shared<DataLease>,
+    ) -> Result<Option<i32>, ReadError> {
+        let received = receive_by_id(&self.db, id, receiving).await?;
+        Ok(received.map(|action| action.device_id))
+    }
+}
+
+/// Read and receive all five persisted fields before exposing even a scalar projection.
+pub(crate) async fn receive_by_id(
+    db: &DatabaseConnection,
+    id: i32,
+    receiving: &Shared<DataLease>,
+) -> Result<Option<BackingOwner<Model, ByteLease>>, ReadError> {
+    let Some(snapshot) = ActionSnapshot::detail(db.clone(), id, receiving).await? else {
+        return Ok(None);
+    };
+    let value = snapshot
+        .rows()
+        .next()
+        .ok_or_else(|| sea_orm::DbErr::Type("action detail snapshot lost its row".into()))?
+        .receive(receiving)?;
+    Ok(Some(value))
+}
+
+#[async_trait(?Send)]
+impl ActionReader for SqliteActionReader {
+    async fn command_exists(
+        &self,
+        device_id: i32,
+        command: &str,
+        excluded: Option<i32>,
+    ) -> StorageResult<bool> {
+        let query = match excluded {
+            Some(id) => Action::find().filter(ActionColumn::Id.ne(id)),
+            None => Action::find(),
+        };
+        let count = query
+            .filter(ActionColumn::DeviceId.eq(device_id))
+            .filter(ActionColumn::Command.eq(command))
+            .count(&self.db)
+            .await
+            .map_err(StorageError::database)?;
+        Ok(count > 0)
+    }
+
+    async fn ids_by_device(
+        &self,
+        request: RequestInput<i32>,
+    ) -> Result<RequestInput<Vec<i32>>, ActionReadError> {
+        const QUERY: &str = "SELECT id FROM action WHERE device_id = ? ORDER BY id ASC";
+        ActionSnapshot::sqlite(&self.db)?;
+        let receiving = request.storage_credit();
+        let original = receiving.budget();
+        let mut sql = ActionSql::new(original, QUERY.len())?;
+        sql.text.push_str(QUERY);
+        let arguments = ActionSnapshot::id_argument(original, *request)?;
+        let rows = ActionSnapshot::read_rows(&self.db, original, sql, arguments).await?;
+        request.check().map_err(|_| ActionReadError::Capacity)?;
+        let mut ids = Buffer::try_with_capacity(original, rows.len())
+            .map_err(|_| ActionReadError::Capacity)?;
+        for row in rows.iter() {
+            let id = row.try_get::<i32>("", "id").map_err(ReadError::from)?;
+            ids.try_push_with(|| id)
+                .map_err(|_| ActionReadError::Capacity)?;
+        }
+        drop(rows);
+        let ids = ids
+            .transfer(receiving)
+            .map_err(|_| ActionReadError::Capacity)?;
+        request.check().map_err(|_| ActionReadError::Capacity)?;
+        Ok(request.map(|_| ids))
+    }
+
+    async fn read(
+        &self,
+        selection: ActionRead,
+        retention: &InputRetention,
+        consume: &mut dyn for<'rows> FnMut(Option<&'rows dyn ActionRows>),
+    ) -> Result<(), ActionReadError> {
+        let receiving = retention.storage_credit();
+        let db = self.db.clone();
+        let snapshot = match selection {
+            ActionRead::Page(query) => Some(ActionSnapshot::page(db, query, receiving).await?),
+            ActionRead::List => Some(ActionSnapshot::list(db, receiving).await?),
+            ActionRead::Detail(id) => ActionSnapshot::detail(db, id, receiving).await?,
+            ActionRead::ByDevice { device_id, sort } => {
+                Some(ActionSnapshot::by_device(db, device_id, sort, receiving).await?)
+            }
+        };
+        let rows = snapshot.map(|snapshot| SelectedActionRows {
+            snapshot,
+            receiving,
+        });
+        consume(rows.as_ref().map(|rows| rows as &dyn ActionRows));
+        Ok(())
+    }
+}
+
+struct SelectedActionRows<'a> {
+    snapshot: ActionSnapshot,
+    receiving: &'a Shared<DataLease>,
+}
+
+impl ActionRows for SelectedActionRows<'_> {
+    fn pagination(&self) -> Option<ActionPageBounds> {
+        self.snapshot.pagination
+    }
+
+    fn fields_at(&self, index: usize) -> Option<Result<ActionInfo, ActionReadError>> {
+        let row = ActionRow(self.snapshot.rows.get(index)?);
+        let received = row.receive(self.receiving).map_err(ActionReadError::from);
+        Some(received.and_then(|received| {
+            let value = received.map(|model| ActionInfo {
+                id: model.id,
+                device_id: model.device_id,
+                name: model.name,
+                command: model.command,
+                inputs: Parameters(model.inputs.0),
+            });
+            value
+                .transfer(self.receiving)
+                .map_err(|_| ActionReadError::Capacity)
+        }))
+    }
+}
+
+impl From<ReadError> for ActionReadError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Storage(error) => Self::Storage(error),
+            ReadError::Capacity => Self::Capacity,
+            ReadError::PageCount(error) => Self::PageCount(error),
+        }
     }
 }

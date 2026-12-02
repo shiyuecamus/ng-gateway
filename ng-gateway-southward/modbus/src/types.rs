@@ -1,8 +1,9 @@
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::DriverError,
     southward::{
         model::ConnectionPolicy,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     transform::Transform,
@@ -121,7 +122,7 @@ impl ModbusChannelConfig {
             _ => {}
         }
         if let ModbusConnection::Tcp { host, port } = &self.connection {
-            ng_gateway_sdk::southward::transport::tcp::Endpoint::try_from((host.as_str(), *port))
+            ng_gateway_southward_transport::tcp::Endpoint::try_from((host.as_str(), *port))
                 .map_err(DriverError::from)?;
         }
         crate::planner::Limits {
@@ -317,6 +318,13 @@ impl RuntimePoint for ModbusPoint {
 
     fn transform(&self) -> &Transform {
         &self.transform
+    }
+
+    fn retained_backing_bytes(&self) -> Option<usize> {
+        self.name
+            .capacity()
+            .checked_add(self.key.capacity())?
+            .checked_add(self.unit.as_ref().map_or(0, String::capacity))
     }
 }
 

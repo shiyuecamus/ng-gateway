@@ -3,23 +3,27 @@ use crate::ingress::{
     owner::{Origin, Owner},
     RequestArrival,
 };
-use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_domain::{
+    ports::{
+        app::AppReferenceReader,
+        app_read::{AppRead, AppReadError, AppReader, AppRows},
+        plugin_read::PluginReader,
+    },
+    settings::Sqlite,
+    web::input::RequestInput,
+};
+use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
-    admission::{native::NativeJoinScope, ByteBudget, ByteLease},
+    admission::{ByteBudget, ByteLease},
     allocation::Shared,
     cancellation::Authority,
     execution::{RuntimeContext, RuntimeOwner},
 };
 use ng_gateway_sdk::sdk::{SDK_BOOT_CONTRACT, SDK_VERSION};
-use sea_orm::{
-    sqlx::{
-        self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions,
-    },
-    DatabaseConnection, SqlxSqliteConnector,
-};
-use std::{io, time::Instant};
+use ng_gateway_test_support::sqlite::InstalledSqlite;
+use sea_orm::{sqlx, DatabaseConnection};
+use std::{io, sync::Arc, time::Instant};
+use tempfile::TempDir;
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 pub(super) const VALID_QUEUE_JSON: &str = r#"{"latestCapacity":10000,"latestMaxBytes":33554432,"deliveryMaxInFlight":16,"deliveryMaxPayloadBytes":262144,"deliveryTimeoutMs":30000,"deliveryRetryMs":1000}"#;
 tokio::task_local! {static TEST_EXECUTION:RuntimeContext;}
@@ -109,33 +113,88 @@ impl<'a> Seed<'a> {
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) rows: ByteBudget,
-    native: NativeJoinScope,
+    repository: SqliteRepository,
+    _directory: TempDir,
 }
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
         let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let native = TEST_EXECUTION
-            .with(|execution| NativeJoinScope::new(execution.handle(), &native_budget, 2))?;
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
-            .admitted_on(&native)
-            .row_data_budget(&rows)
-            .max_value_bytes(8 * 1024 * 1024)
-            .max_result_rows(2048)
-            .max_result_bytes(8 * 1024 * 1024)
-            .foreign_keys(true)
-            .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
+        let directory = TempDir::new()?;
+        let path = directory.path().join("applications.db");
+        let config = Sqlite {
+            path: path
+                .to_str()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+                .into(),
+            max_connections: 1,
+            max_value_bytes: 8 * 1024 * 1024,
+            max_result_rows: 2048,
+            max_result_bytes: 8 * 1024 * 1024,
+            result_storage_bytes: rows.limit(),
+            ..Sqlite::default()
+        };
+        let (repository, db) =
+            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+        let pool = db.get_sqlite_connection_pool();
+        let initial = pool.acquire().await?;
+        // Measure the replacement physical connection in the test's original row domain.
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .row_data_budget(&rows);
+        pool.set_connect_options(options);
+        initial.close().await?;
+        let baseline = rows.used_bytes();
+        let row = sqlx::query("SELECT 1").fetch_one(pool).await?;
+        assert!(rows.used_bytes() > baseline);
+        drop(row);
+        assert_eq!(rows.used_bytes(), baseline);
         for (id, kind) in [(1_i32, "thingsboard"), (2, "opcua-server")] {
             sqlx::query("INSERT INTO plugin(id,name,plugin_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(?,?,?,0,'1.0.0',?,?,2,1,1,?,?,'{}')").bind(id).bind(format!("fixture-plugin-{id}")).bind(kind).bind(SDK_BOOT_CONTRACT).bind(SDK_VERSION).bind(format!("/fixture/plugin-{id}")).bind("a".repeat(64)).execute(db.get_sqlite_connection_pool()).await?;
         }
-        Ok(Self { db, rows, native })
+        Ok(Self {
+            db,
+            rows,
+            repository,
+            _directory: directory,
+        })
+    }
+    pub(super) fn reader(&self) -> Arc<dyn AppReader> {
+        self.repository.app_reader()
+    }
+
+    /// Read the plugin catalogue through the same installed fixture.
+    pub(super) fn plugin_reader(&self) -> Arc<dyn PluginReader> {
+        self.repository.plugin_reader()
+    }
+
+    /// Read plugin usage from the same fixture installation as the snapshot.
+    pub(super) fn references(&self) -> Arc<dyn AppReferenceReader> {
+        self.repository.app_reference_reader()
+    }
+
+    /// Run assertions or decode while the installed reader still owns the native rows.
+    pub(super) async fn read_rows<T>(
+        &self,
+        selection: AppRead,
+        input: &RequestInput<()>,
+        mut inspect: impl FnMut(&dyn AppRows) -> T,
+    ) -> Result<Option<T>, AppReadError> {
+        let mut result = None;
+        let found = self
+            .reader()
+            .read(selection, input, &mut |rows| {
+                assert!(
+                    result.is_none(),
+                    "the installed reader visited the snapshot twice"
+                );
+                result = Some(inspect(rows));
+            })
+            .await?;
+        assert_eq!(found, result.is_some());
+        Ok(result)
     }
     pub(super) async fn seed(&self, row: Seed<'_>) -> TestResult {
         let result=sqlx::query("INSERT INTO main.app(id,plugin_id,name,description,config,retry_policy,queue_policy,status,created_at,updated_at,desired_revision,applied_revision,configuration_state,activation_error,configuration_updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(row.id).bind(row.plugin_id).bind(row.name).bind(row.description).bind(row.config).bind(row.retry).bind(row.queue).bind(row.status).bind(row.created).bind(row.updated).bind(row.desired).bind(row.applied).bind(row.state).bind(row.error).bind(row.configuration_updated).execute(self.db.get_sqlite_connection_pool()).await?;
@@ -189,11 +248,14 @@ impl Fixture {
             .await
     }
     pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
-        let database = db.close().await;
-        let joined = native.shutdown().await;
-        database?;
-        joined?;
+        let Self {
+            db,
+            rows,
+            repository,
+            _directory,
+        } = self;
+        drop(db);
+        repository.close().await?;
         assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
         Ok(())
     }

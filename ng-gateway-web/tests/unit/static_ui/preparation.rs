@@ -802,20 +802,35 @@ async fn compiled_embedded_tree_uses_image_backing_and_enforces_original_content
     let baseline = budget.used_bytes();
     let service = owner.prepare().await?;
     assert_eq!(service.index.tree, env!("NG_EMBEDDED_UI_TREE").parse()?);
-    let asset = service
-        .index
-        .files
-        .get(b"asset.bin".as_slice())
-        .ok_or("actual compiled public fixture missing")?;
-    assert_eq!(asset.identity.body.len(), 1024 * 1024);
-    assert!(asset.identity.body.iter().all(|b| *b == b'x'));
-    assert!(asset.modified.is_none());
-    assert!(asset.modified_header.is_none());
+    let mut identity_bytes = 0;
+    let mut encoded_bytes = 0;
+    for (name, asset) in &service.index.files {
+        let path = std::str::from_utf8(name)?;
+        let image = super::super::snapshot::EmbeddedUi::get(path)
+            .ok_or("served asset is missing from the compiled image")?;
+        let std::borrow::Cow::Borrowed(bytes) = image.data else {
+            return Err("compiled asset has dynamic backing".into());
+        };
+        assert_eq!(asset.identity.body.len(), bytes.len(), "{path}");
+        if !bytes.is_empty() {
+            assert_eq!(asset.identity.body.as_ptr(), bytes.as_ptr(), "{path}");
+        }
+        assert!(asset.modified.is_none());
+        assert!(asset.modified_header.is_none());
+        identity_bytes += bytes.len();
+        encoded_bytes += asset
+            .coded
+            .iter()
+            .map(|coded| coded.body.len())
+            .sum::<usize>();
+    }
     assert!(
-        budget.used_bytes() < baseline + asset.identity.body.len() / 2,
+        budget.used_bytes() < baseline + encoded_bytes + identity_bytes / 2,
         "fixed image was charged as dynamically released payload heap"
     );
-    let request = test::TestRequest::get().uri("/asset.bin").to_http_request();
+    let request = test::TestRequest::get()
+        .uri("/index.html")
+        .to_http_request();
     let mut response = super::super::response::serve(&request, &service);
     assert!(response.headers().get(header::LAST_MODIFIED).is_none());
     response.headers_mut().clear();
@@ -1304,8 +1319,8 @@ async fn cancellation_after_construction_cannot_publish_body_or_not_modified(
 }
 
 /// Independent original root for source/HTTP tests; no process singleton is used.
-fn startup() -> Result<ng_gateway_models::lifecycle::StartupContext, Box<dyn Error>> {
-    Ok(ng_gateway_models::lifecycle::StartupContext {
+fn startup() -> Result<ng_gateway_domain::lifecycle::StartupContext, Box<dyn Error>> {
+    Ok(ng_gateway_domain::lifecycle::StartupContext {
         deadline: Instant::now() + Duration::from_secs(60),
         cancellation: Cancellation::scope(None, {
             let root = ByteBudget::control_bytes().expect("test root layout");

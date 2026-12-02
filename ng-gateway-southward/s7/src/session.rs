@@ -27,7 +27,6 @@ pub struct S7Session {
 
 impl S7Session {
     /// Create an attempt session from connected protocol primitives.
-    #[inline]
     pub fn new(
         handle: Arc<S7Handle>,
         proto_session: Arc<Connection>,
@@ -48,7 +47,6 @@ impl Session for S7Session {
     type Handle = S7Handle;
     type Error = DriverError;
 
-    #[inline]
     fn handle(&self) -> &Arc<Self::Handle> {
         &self.handle
     }

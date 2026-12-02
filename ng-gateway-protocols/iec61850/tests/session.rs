@@ -56,7 +56,7 @@ fn connected() -> Result<(Session, Session), ProtocolError> {
 }
 
 #[test]
-fn normative_control_vectors_encode_and_decode_exactly() -> Result<(), ProtocolError> {
+fn normative_session_control_vectors() -> Result<(), ProtocolError> {
     let user_abort = Abort {
         release_transport: true,
         user_abort: true,

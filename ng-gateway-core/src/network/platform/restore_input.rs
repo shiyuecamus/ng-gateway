@@ -2,8 +2,10 @@
 
 use super::settings_data;
 use crate::network::ap_config::current::CurrentApFiles;
-use ng_gateway_error::NGResult;
-use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_domain::{
+    error::{NGError, NGResult},
+    web::input::RequestInput,
+};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::{BackingOwner, Buffer},
@@ -24,7 +26,7 @@ impl RestoreInput {
             &mut credit,
             Self::value(&environment, "STA_IFACE").unwrap_or_default(),
         )
-        .map_err(super::input_failure)?;
+        .map_err(NGError::network_admission)?;
         Ok(Self {
             environment,
             sta_interface,

@@ -1,11 +1,13 @@
 //! Original-arrival upload bounds and actual HTTP/native work retirement.
 
 use super::transport_quota::{Refusal, TransportQuota};
-use crate::ingress::{input_error, RequestArrival};
+use crate::{
+    ingress::{input_error, RequestArrival},
+    response::{error::WebError, WebResult},
+};
 use actix_multipart::Multipart;
 use futures_util::StreamExt;
-use ng_gateway_error::{web::WebError, NGError, NGResult, WebResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{
         driver::TemplateQuery,
         resource_quota::{
@@ -17,6 +19,7 @@ use ng_gateway_models::{
             GlobalQuotaKey, QuotaAmount,
         },
     },
+    error::{NGError, NGResult},
     settings::TemplateImport,
     web::input::RequestInput,
 };

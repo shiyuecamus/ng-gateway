@@ -47,7 +47,7 @@ unsafe impl GlobalAlloc for ObservedAllocator {
                 let Some(mut probe) = cell.get() else {
                     return;
                 };
-                probe.attempts += 1;
+                probe.attempts = probe.attempts.saturating_add(1);
                 // SAFETY: observe borrows the live owning budget through this synchronous call.
                 let used = unsafe { &*probe.budget }.used_bytes();
                 if probe
@@ -66,9 +66,13 @@ unsafe impl GlobalAlloc for ObservedAllocator {
         if !result.is_null() {
             let _ = PROBE.try_with(|cell| {
                 if let Some(mut probe) = cell.get() {
-                    probe.live += layout.size();
+                    if let Some(live) = probe.live.checked_add(layout.size()) {
+                        probe.live = live;
+                    } else {
+                        probe.uncharged = true;
+                    }
                     probe.peak = probe.peak.max(probe.live);
-                    probe.allocations += 1;
+                    probe.allocations = probe.allocations.saturating_add(1);
                     cell.set(Some(probe));
                 }
             });
@@ -81,11 +85,16 @@ unsafe impl GlobalAlloc for ObservedAllocator {
             if let Some(mut probe) = cell.get() {
                 // SAFETY: The observer's original Arc is still borrowed and live.
                 let used = unsafe { &*probe.budget }.used_bytes();
-                if used < probe.baseline + probe.live || layout.size() > probe.live {
+                if probe
+                    .baseline
+                    .checked_add(probe.live)
+                    .is_none_or(|needed| used < needed)
+                    || layout.size() > probe.live
+                {
                     probe.uncharged = true;
                 }
                 probe.live = probe.live.saturating_sub(layout.size());
-                probe.deallocations += 1;
+                probe.deallocations = probe.deallocations.saturating_add(1);
                 cell.set(Some(probe));
             }
         });
@@ -96,6 +105,15 @@ unsafe impl GlobalAlloc for ObservedAllocator {
 
 #[global_allocator]
 static ALLOCATOR: ObservedAllocator = ObservedAllocator;
+
+/// Clear the borrowed root before the observer's caller can release its budget.
+struct ProbeReset;
+
+impl Drop for ProbeReset {
+    fn drop(&mut self) {
+        let _ = PROBE.try_with(|cell| cell.set(None));
+    }
+}
 
 /// Run a synchronous native operation while retaining the actual domain borrow.
 fn observe(
@@ -109,7 +127,9 @@ fn observe(
         );
         cell.set(Some(Probe {
             budget: std::ptr::from_ref::<ng_gateway_runtime::admission::ByteBudgetState>(
-                budget.as_ref(),
+                budget
+                    .local_state()
+                    .expect("allocation observation requires a local budget"),
             ),
             baseline: budget.used_bytes(),
             live: 0,
@@ -120,6 +140,7 @@ fn observe(
             uncharged: false,
         }));
     });
+    let _reset = ProbeReset;
     let result = operation();
     let probe = PROBE.with(|cell| cell.take().expect("active native allocation observation"));
     (result, probe)
@@ -235,5 +256,17 @@ fn constructor_and_workspace_quota_refusal_call_no_allocator_and_recover() -> io
         budget.used_bytes(),
         ByteBudget::control_bytes().expect("root layout")
     );
+    Ok(())
+}
+
+#[test]
+fn observer_resets_on_unwind() -> io::Result<()> {
+    let budget = ByteBudget::try_new(4096)?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        observe(&budget, || panic!("observer fixture unwind"))
+    }));
+    assert!(result.is_err());
+    let leaked = PROBE.with(Cell::take).is_some();
+    assert!(!leaked, "unwind left an active allocation probe");
     Ok(())
 }

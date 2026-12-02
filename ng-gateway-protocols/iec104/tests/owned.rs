@@ -22,7 +22,7 @@ fn decode_and_encode_asdu() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn owned_native_envelope_rejects_mismatch_before_changing_output() -> Result<(), Box<dyn Error>> {
+fn reject_mismatched_apdu_envelope() -> Result<(), Box<dyn Error>> {
     let header = Header::try_from([0x68, 10, 0, 0, 0, 0])?;
     let mut output = BytesMut::from(&b"retained"[..]);
     let original = output.clone();

@@ -1,0 +1,477 @@
+#!/usr/bin/env python3.13
+"""Run the registered Phase-01 performance observations."""
+import argparse
+from collections import defaultdict
+import csv
+import json
+from itertools import product
+from pathlib import Path
+import os
+from shutil import copyfile
+import subprocess
+import sys
+
+from build_receipt import source_identity, workspace_inputs
+from check import ROOT, digest, gate_source_items, read_ledger, require, source_bindings_identity
+from check_system_baseline import read_json
+from command_receipt import command_inputs, compact_performance
+from execution import MAXIMUM_LOG_BYTES, run_recorded, run_verifier, save
+from performance import collection_prepare
+from performance.ingress import distribution
+from performance.observe_delivery import (
+    RECEIPT as DELIVERY_RECEIPT, ROUND_TIMEOUT_SECONDS as DELIVERY_TIMEOUT_SECONDS, SCOPES as DELIVERY_SCOPES,
+    WORK_DIRECTORY as DELIVERY_DIRECTORY, paired_delivery, shapes as delivery_shapes, verify_delivery,
+)
+from performance.observe_dirty import (
+    DIRECTORY as DIRTY_DIRECTORY, RECEIPT as DIRTY_RECEIPT, SCOPES as DIRTY_SCOPES,
+    paired_dirty, shapes as dirty_shapes, verify_dirty_pairs,
+)
+from performance.observe_mapped_json import (
+    RECEIPT as MAPPING_RECEIPT, ROUND_TIMEOUT_SECONDS as MAPPING_TIMEOUT_SECONDS, SCOPE as MAPPING_SCOPE,
+    WORK_DIRECTORY as MAPPING_DIRECTORY, paired_mapping, verify_mapping,
+)
+from performance.observe_monitor import (
+    RECEIPT as MONITOR_RECEIPT, ROUND_TIMEOUT_SECONDS as MONITOR_TIMEOUT_SECONDS, SCOPE as MONITOR_SCOPE,
+    WORK_DIRECTORY as MONITOR_DIRECTORY, paired_monitor, verify_monitor,
+)
+from performance.observe_native_abi import (
+    DIRECTORY as NATIVE_ABI_DIRECTORY, RECEIPT as NATIVE_ABI_RECEIPT, SCOPE as NATIVE_ABI_SCOPE,
+    paired_native_abi, verify_native_abi,
+)
+from performance.observe_preparation import ROUND_TIMEOUT_SECONDS as PREPARATION_TIMEOUT_SECONDS, paired_preparation
+from performance.observe_snapshot import (
+    RECEIPT as SNAPSHOT_RECEIPT, ROUND_TIMEOUT_SECONDS as SNAPSHOT_TIMEOUT_SECONDS, SCOPE as SNAPSHOT_SCOPE,
+    WORK_DIRECTORY as SNAPSHOT_DIRECTORY, paired_snapshot, verify_snapshot,
+)
+from performance.observe_zero_rules import (
+    BUILD_TIMEOUT_SECONDS, DIRECTORY as ZERO_DIRECTORY, PEER_ENV, RECEIPT as ZERO_RECEIPT,
+    ROUND_TIMEOUT_SECONDS, SCALES, SCOPE as ZERO_SCOPE, VALIDATOR_ENV, paired_observations, verify_zero_rules,
+)
+from performance.paired_receipt import RECEIPT_ENV, inside, verify_pairs
+from rust_cases import WORKER_TIMEOUT, write_report
+
+PACKAGE = "ng-gateway-bench"
+BINARY = "sdk_mapping_profile"
+POINTS = (1, 100, 1000)
+TRIALS = 5
+ITERATIONS = 64
+STAGES = ("compile_ns", "materialize_input_ns", "apply_ns")
+REGISTRY = Path(__file__).resolve().with_name("performance-workloads.json")
+
+def trials(records):
+    """Reject missing, repeated, and unusable measurement coordinates."""
+    measurements = defaultdict(list)
+    expected = set(product(POINTS, range(1, TRIALS + 1), range(1, ITERATIONS + 1)))
+    with records.open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        require(reader.fieldnames == ["points", "trial", "iteration", *STAGES],
+                "Unexpected SDK mapping measurement columns")
+        for row in reader:
+            require(None not in row, "Mapping measurement has undeclared fields")
+            coordinate = tuple(int(row[column]) for column in ("points", "trial", "iteration"))
+            require(coordinate in expected, f"Unregistered or repeated mapping sample {coordinate}")
+            expected.remove(coordinate)
+            for stage in STAGES:
+                value = int(row[stage])
+                require(value > 0, f"Mapping timer returned an unusable sample {coordinate}")
+                measurements[(*coordinate[:2], stage)].append(value)
+    require(not expected, f"Missing {len(expected)} required mapping samples")
+    return [{"point_count": points, "trial": trial, "stage": stage,
+             "observations": len(samples), **distribution(samples)}
+            for (points, trial, stage), samples in sorted(measurements.items())]
+
+
+def binary_artifact(directory):
+    """Resolve the Release benchmark executable from its Cargo compiler event."""
+    status, meta_path = run_recorded(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+        directory / "cargo-metadata",
+    )
+    require(status == 0, "Could not resolve the current benchmark package")
+    metadata = read_json(meta_path)
+    require(Path(metadata["workspace_root"]).resolve() == ROOT and metadata["version"] == 1,
+            "Benchmark metadata names a different Cargo workspace")
+    packages = [package for package in metadata["packages"]
+                if package["name"] == PACKAGE and package["id"] in metadata["workspace_members"]]
+    require(len(packages) == 1, "Cargo did not declare the current benchmark package")
+    package, = packages
+    status, events = run_recorded(
+        ["cargo", "build", "--locked", "--release", "-p", PACKAGE, "--no-default-features",
+         "--features", "modbus", "--bin", BINARY, "--message-format=json-render-diagnostics", "-j", "2"],
+        directory / "cargo-artifacts", timeout=1600,
+    )
+    require(status == 0, "The current SDK mapping benchmark did not build")
+    outputs = [json.loads(line) for line in events.read_bytes().splitlines()]
+    require(bool(outputs) and outputs[-1] == {"reason": "build-finished", "success": True},
+            "Cargo did not report a successful benchmark build")
+    matches = {Path(row["executable"]) for row in outputs
+               if row.get("reason") == "compiler-artifact" and row["package_id"] == package["id"]
+               and row.get("executable") and row["target"]["name"] == BINARY
+               and row["target"]["kind"] == ["bin"] and row["features"] == ["modbus"]
+               and not row["profile"]["test"]}
+    require(len(matches) == 1, "Cargo omitted or repeated the selected SDK mapping benchmark")
+    executable, = (path.resolve(strict=True) for path in matches)
+    target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
+    require(target in executable.parents and executable.parent.name == "release",
+            "Mapping benchmark escaped the Release target directory")
+    return executable, events
+
+
+def measurement_timeout():
+    """Include both bounded builds and every registered Modbus round."""
+    if not all(os.environ.get(key) for key in (PEER_ENV, VALIDATOR_ENV)):
+        return 0
+    registry = read_json(REGISTRY)
+    pairs = registry["comparison"]["minimum_pairs"]
+    preparation = 0 if os.environ.get(collection_prepare.RECEIPT_ENV) else (
+        2 * BUILD_TIMEOUT_SECONDS + 2 * pairs * PREPARATION_TIMEOUT_SECONDS)
+    mapping = (2 * BUILD_TIMEOUT_SECONDS +
+               2 * len(registry["workloads"][MAPPING_SCOPE]["points"]) * pairs * MAPPING_TIMEOUT_SECONDS)
+    delivery = 2 * BUILD_TIMEOUT_SECONDS + 2 * len(delivery_shapes(registry)) * pairs * DELIVERY_TIMEOUT_SECONDS
+    monitor = (2 * BUILD_TIMEOUT_SECONDS +
+               2 * len(registry["workloads"][MONITOR_SCOPE]["subscribers"]) * pairs * MONITOR_TIMEOUT_SECONDS)
+    snapshot = 2 * BUILD_TIMEOUT_SECONDS + 2 * pairs * SNAPSHOT_TIMEOUT_SECONDS
+    zero = 2 * BUILD_TIMEOUT_SECONDS + 2 * len(SCALES) * pairs * ROUND_TIMEOUT_SECONDS
+    native_abi = 2 * BUILD_TIMEOUT_SECONDS + 2 * pairs * ROUND_TIMEOUT_SECONDS
+    dirty = 2 * BUILD_TIMEOUT_SECONDS + 2 * len(dirty_shapes(registry)) * pairs * ROUND_TIMEOUT_SECONDS
+    return zero + preparation + mapping + delivery + monitor + snapshot + native_abi + dirty
+
+
+def live_zero_rules(directory, registry, sources):
+    """Collect current pairs from the actual standalone Modbus peer and release hosts."""
+    peer = os.environ.get(PEER_ENV)
+    validator = os.environ.get(VALIDATOR_ENV)
+    missing = [key for key, value in ((PEER_ENV, peer), (VALIDATOR_ENV, validator)) if not value]
+    if missing:
+        return None, ["zero_rules needs the registered executables at " + ", ".join(missing)]
+    required = registry["comparison"]["minimum_pairs"]
+    try:
+        result = paired_observations(directory / ZERO_DIRECTORY, registry, Path(peer), Path(validator), None, required)
+        if result["complete"]:
+            receipt = directory / ZERO_RECEIPT
+            copyfile(directory / ZERO_DIRECTORY / ZERO_RECEIPT, receipt)
+            require(result == verify_zero_rules(receipt, registry, sources),
+                    "Zero-rule report differs from independently replayed observations")
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        return None, [f"zero_rules capture failed: {error}"]
+    remaining = []
+    for scope in result["scales"]:
+        points = scope["points"]
+        observed = scope["thermally_matched_pairs"]
+        if observed < required:
+            remaining.append(f"zero_rules/{points} points: {observed}/{required} paired windows with matching thermal observations")
+            for pair in scope["pairs"]:
+                for role, outcome in pair["measured"].items():
+                    if outcome["state"] == "FAILED":
+                        remaining.append(f"zero_rules/{points} points pair {pair['pair']} {role}: {outcome['detail']}")
+        elif scope["comparison"]["meets_minimum_throughput"] is not True:
+            limit = registry["comparison"]["throughput_retained_percent_minimum"]
+            ratio = scope["comparison"]["throughput_ratio"]
+            remaining.append(f"zero_rules/{points} points: throughput retention {ratio:.2%} below {limit}%")
+    return result, remaining
+
+
+def live_mapping(directory, registry, sources):
+    """Measure and qualify the real dynamic mapping path separately from the SDK component."""
+    missing = [key for key in (PEER_ENV, VALIDATOR_ENV) if not os.environ.get(key)]
+    if missing:
+        return None, ["mapped_json needs the registered executables at " + ", ".join(missing)]
+    try:
+        result = paired_mapping(directory / MAPPING_DIRECTORY, registry,
+                                Path(os.environ[PEER_ENV]).resolve(strict=True),
+                                Path(os.environ[VALIDATOR_ENV]).resolve(strict=True))
+        if result["complete"]:
+            require(result == verify_mapping(directory / MAPPING_RECEIPT, registry, sources),
+                    "Mapped JSON report differs from its independently replayed input")
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        return None, [f"mapped_json capture failed: {error}"]
+    remaining = []
+    for scope in result["scales"]:
+        if scope["complete"]:
+            continue
+        points, count = scope["points"], scope["thermally_matched_pairs"]
+        required = registry["comparison"]["minimum_pairs"]
+        remaining.append(f"mapped_json/{points} points: {count}/{required} comparable pairs"
+                         f" and throughput ratio {scope['throughput_ratio']}")
+        for pair in scope["pairs"]:
+            for role, outcome in pair["results"].items():
+                if outcome["state"] != "PASSED":
+                    remaining.append(f"mapped_json/{points} points pair {pair['pair']} {role}: {outcome['detail']}")
+    missing_scales = set(registry["workloads"][MAPPING_SCOPE]["points"]) - {row["points"] for row in result["scales"]}
+    if missing_scales:
+        remaining.append(f"Unmeasured mapped_json scales: {sorted(missing_scales)}")
+    return result, remaining
+
+
+def live_delivery(directory, registry, sources):
+    """Measure the registered delivery shapes and verify the original actor and MQTT traces."""
+    missing = [key for key in (PEER_ENV, VALIDATOR_ENV) if not os.environ.get(key)]
+    if missing:
+        return None, {scope: [f"{scope} needs the registered executables at " + ", ".join(missing)]
+                      for scope in DELIVERY_SCOPES}
+    try:
+        result = paired_delivery(directory / DELIVERY_DIRECTORY, registry,
+                                 Path(os.environ[PEER_ENV]).resolve(strict=True),
+                                 Path(os.environ[VALIDATOR_ENV]).resolve(strict=True))
+        if result["complete"]:
+            require(result == verify_delivery(directory / DELIVERY_RECEIPT, registry, sources),
+                    "Delivery report differs from its independently replayed observations")
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        return None, {scope: [f"{scope} capture failed: {error}"] for scope in DELIVERY_SCOPES}
+    remaining = {scope: [] for scope in DELIVERY_SCOPES}
+    required = registry["comparison"]["minimum_pairs"]
+    measured = {(item["scope"], item["destinations"]) for item in result["observations"]}
+    for shape in delivery_shapes(registry):
+        coordinate = shape["scope"], shape["destinations"]
+        if coordinate not in measured:
+            remaining[coordinate[0]].append(f"{coordinate[0]}/{coordinate[1]} destinations: unmeasured")
+    for shape in result["observations"]:
+        if shape["complete"]:
+            continue
+        scope, destinations = shape["scope"], shape["destinations"]
+        label = f"{scope}/{destinations} destinations"
+        remaining[scope].append(f"{label}: {shape['thermally_matched_pairs']}/{required} comparable pairs"
+                                f" and throughput ratio {shape['throughput_ratio']}")
+        for pair in shape["pairs"]:
+            for role, outcome in pair["results"].items():
+                if outcome["state"] != "PASSED":
+                    remaining[scope].append(f"{label} pair {pair['pair']} {role}: {outcome['detail']}")
+    return result, remaining
+
+
+def live_monitor(directory, registry, sources):
+    """Measure original authenticated monitor transports against the registered subscriber matrix."""
+    missing = [key for key in (PEER_ENV, VALIDATOR_ENV) if not os.environ.get(key)]
+    if missing:
+        return None, ["websocket needs the registered executables at " + ", ".join(missing)]
+    try:
+        result = paired_monitor(directory / MONITOR_DIRECTORY, registry,
+                                Path(os.environ[PEER_ENV]).resolve(strict=True),
+                                Path(os.environ[VALIDATOR_ENV]).resolve(strict=True))
+        if result["complete"]:
+            require(result == verify_monitor(directory / MONITOR_RECEIPT, registry, sources),
+                    "Monitor report differs from its independently replayed observations")
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        return None, [f"websocket capture failed: {error}"]
+    missing = set(registry["workloads"][MONITOR_SCOPE]["subscribers"]) - {row["subscribers"] for row in result["scales"]}
+    remaining = [f"websocket/{count} subscribers: unmeasured" for count in sorted(missing)]
+    required = registry["comparison"]["minimum_pairs"]
+    for row in result["scales"]:
+        if row["complete"]:
+            continue
+        label = f"websocket/{row['subscribers']} subscribers"
+        remaining.append(f"{label}: {row['thermally_matched_pairs']}/{required} comparable pairs"
+                         f" and throughput ratio {row['throughput_ratio']}")
+        for pair in row["pairs"]:
+            for role, outcome in pair["results"].items():
+                if outcome["state"] != "PASSED":
+                    remaining.append(f"{label} pair {pair['pair']} {role}: {outcome['detail']}")
+    return result, remaining
+
+
+def live_snapshot(directory, registry, sources):
+    """Qualify the actual two-device common publication and retained reader."""
+    missing = [key for key in (PEER_ENV, VALIDATOR_ENV) if not os.environ.get(key)]
+    if missing:
+        return None, ["snapshot needs the registered executables at " + ", ".join(missing)]
+    try:
+        result = paired_snapshot(directory / SNAPSHOT_DIRECTORY, registry,
+                                 Path(os.environ[PEER_ENV]).resolve(strict=True),
+                                 Path(os.environ[VALIDATOR_ENV]).resolve(strict=True))
+        if result["complete"]:
+            require(result == verify_snapshot(directory / SNAPSHOT_RECEIPT, registry, sources),
+                    "Snapshot report differs from its independently replayed observations")
+            return result, []
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        return None, [f"snapshot capture failed: {error}"]
+    remaining = [f"snapshot: {result['thermally_matched_pairs']}/{registry['comparison']['minimum_pairs']} "
+                 f"comparable pairs and throughput ratio {result['throughput_ratio']}"]
+    remaining.extend(f"snapshot pair {pair['pair']} {role}: {outcome['detail']}"
+                     for pair in result["pairs"] for role, outcome in pair["results"].items()
+                     if outcome["state"] != "PASSED")
+    return result, remaining
+
+
+def live_native_abi(directory, registry, sources):
+    """Qualify the real native entry and callback counts, output charges and final release."""
+    missing = [key for key in (PEER_ENV, VALIDATOR_ENV) if not os.environ.get(key)]
+    if missing:
+        return None, ["native_abi needs the registered executables at " + ", ".join(missing)]
+    try:
+        result = paired_native_abi(directory / NATIVE_ABI_DIRECTORY, registry,
+                                   Path(os.environ[PEER_ENV]).resolve(strict=True),
+                                   Path(os.environ[VALIDATOR_ENV]).resolve(strict=True))
+        if result["complete"]:
+            require(result == verify_native_abi(directory / NATIVE_ABI_RECEIPT, registry, sources),
+                    "Native ABI report differs from its independently replayed observations")
+            return result, []
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        return None, [f"native_abi capture failed: {error}"]
+    remaining = [f"native_abi: {result['thermally_matched_pairs']}/{registry['comparison']['minimum_pairs']} "
+                 f"comparable pairs and throughput ratio {result['throughput_ratio']}"]
+    remaining.extend(f"native_abi pair {pair['pair']} {role}: {outcome['detail']}"
+                     for pair in result["pairs"] for role, outcome in pair["results"].items()
+                     if outcome["state"] != "PASSED")
+    return result, remaining
+
+
+def live_dirty(directory, registry, sources):
+    """Qualify the real changed identities and ready scans at the approved coordinates."""
+    missing = [key for key in (PEER_ENV, VALIDATOR_ENV) if not os.environ.get(key)]
+    if missing:
+        detail = "change-only workloads need the registered executables at " + ", ".join(missing)
+        return None, {scope: [detail] for scope in DIRTY_SCOPES}
+    try:
+        result = paired_dirty(directory / DIRTY_DIRECTORY, registry,
+                              Path(os.environ[PEER_ENV]).resolve(strict=True),
+                              Path(os.environ[VALIDATOR_ENV]).resolve(strict=True))
+        if result["complete"]:
+            require(result == verify_dirty_pairs(directory / DIRTY_RECEIPT, registry, sources),
+                    "The dirty report differs from its independently replayed observations")
+            return result, {scope: [] for scope in DIRTY_SCOPES}
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        return None, {scope: [f"{scope} capture failed: {error}"] for scope in DIRTY_SCOPES}
+    remaining = {scope: [] for scope in DIRTY_SCOPES}
+    observed = {(row["scope"], row["points"], row["changed"]): row for row in result["observations"]}
+    for shape in dirty_shapes(registry):
+        scope, points, changed = shape["scope"], shape["points"], shape["changed"]
+        label = f"{scope}/{points} points and {changed} changed"
+        row = observed.get((scope, points, changed))
+        if row is None:
+            remaining[scope].append(f"{label}: no terminal result")
+            continue
+        if row["complete"]:
+            continue
+        remaining[scope].append(f"{label}: {row['thermally_matched_pairs']}/{registry['comparison']['minimum_pairs']} "
+                                f"comparable pairs and throughput ratio {row['throughput_ratio']}")
+        remaining[scope].extend(f"{label} pair {pair['pair']} {role}: {outcome['detail']}"
+                                for pair in row["pairs"] for role, outcome in pair["results"].items()
+                                if outcome["state"] != "PASSED")
+    return result, remaining
+
+
+def worker(directory):
+    """Measure and independently verify the complete registered dynamic-host workload matrix."""
+    registry = read_json(REGISTRY)
+    required = command_inputs("performance")
+    sources = workspace_inputs(directory / "source-tree-before", required)
+    bindings = source_bindings_identity()
+    executable, events = binary_artifact(directory)
+    binary_sha = digest(executable)
+    status, measurement = run_recorded([str(executable)], directory / "mapping-samples")
+    require(status == 0, "The SDK mapping benchmark failed its actual output checks")
+    summaries = trials(measurement)
+    require(binary_sha == digest(executable)
+            and sources == workspace_inputs(directory / "source-tree-after", required)
+            and bindings == source_bindings_identity(),
+            "SDK mapping performance inputs changed during measurement")
+    items, _ = gate_source_items("performance", {})
+    index = os.environ.get(RECEIPT_ENV)
+    paired = None
+    live, zero_remaining = live_zero_rules(directory, registry, sources)
+    if index and not os.environ.get(PEER_ENV):
+        paired = verify_pairs(index, registry, sources)
+    preparation = None
+    preparation_input = os.environ.get(collection_prepare.RECEIPT_ENV)
+    preparation_failure = None
+    try:
+        local = directory / collection_prepare.LOCAL_RECEIPT
+        if preparation_input:
+            origin = inside(preparation_input)
+            require(origin.stat().st_size <= MAXIMUM_LOG_BYTES, "Preparation index exceeds its size limit")
+            copyfile(origin, local)
+            preparation = collection_prepare.verify_preparation_pairs(local, registry, sources=sources, full=True)
+        elif all(os.environ.get(key) for key in (PEER_ENV, VALIDATOR_ENV)):
+            preparation, receipt = paired_preparation(directory / "collection-preparation", registry,
+                                                       Path(os.environ[PEER_ENV]), Path(os.environ[VALIDATOR_ENV]))
+            copyfile(receipt, local)
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as failure:
+        preparation_failure = str(failure).replace(str(directory) + "/", "")
+    mapping, mapping_remaining = live_mapping(directory, registry, sources)
+    delivery, delivery_remaining = live_delivery(directory, registry, sources)
+    monitor, monitor_remaining = live_monitor(directory, registry, sources)
+    snapshot, snapshot_remaining = live_snapshot(directory, registry, sources)
+    native_abi, native_abi_remaining = live_native_abi(directory, registry, sources)
+    dirty, dirty_remaining = live_dirty(directory, registry, sources)
+    remaining = []
+    for workload in registry["workloads"]:
+        if workload == "zero_rules" and paired is not None:
+            remaining.append("zero_rules needs current paired observations at 10,000 and 100,000 points")
+        elif workload == "zero_rules":
+            remaining.extend(zero_remaining)
+        elif workload == MAPPING_SCOPE:
+            remaining.extend(mapping_remaining)
+        elif workload in DELIVERY_SCOPES:
+            remaining.extend(delivery_remaining[workload])
+        elif workload == MONITOR_SCOPE:
+            remaining.extend(monitor_remaining)
+        elif workload == SNAPSHOT_SCOPE:
+            remaining.extend(snapshot_remaining)
+        elif workload == NATIVE_ABI_SCOPE:
+            remaining.extend(native_abi_remaining)
+        elif workload in DIRTY_SCOPES:
+            remaining.extend(dirty_remaining[workload])
+        elif workload == collection_prepare.SCOPE and preparation_failure:
+            remaining.append(f"collection_prepare: {preparation_failure}")
+        elif workload == collection_prepare.SCOPE and preparation is not None:
+            if not preparation["complete"]:
+                remaining.append(f"collection_prepare has {preparation['thermally_matched_pairs']} comparable pairs"
+                                 f" and throughput ratio {preparation['throughput_ratio']}")
+        else:
+            remaining.append(f"Missing complete paired observations for {workload}")
+    require(sources == workspace_inputs(directory / "source-tree-completed", command_inputs("performance"))
+            and bindings == source_bindings_identity(), "Current performance inputs changed during paired observations")
+    coverage = "incomplete" if remaining else "complete"
+    if coverage == "complete":
+        receipts = {
+            ZERO_SCOPE: ZERO_RECEIPT, collection_prepare.SCOPE: collection_prepare.LOCAL_RECEIPT,
+            MAPPING_SCOPE: MAPPING_RECEIPT, MONITOR_SCOPE: MONITOR_RECEIPT,
+            SNAPSHOT_SCOPE: SNAPSHOT_RECEIPT, NATIVE_ABI_SCOPE: NATIVE_ABI_RECEIPT,
+            **dict.fromkeys(DELIVERY_SCOPES, DELIVERY_RECEIPT), **dict.fromkeys(DIRTY_SCOPES, DIRTY_RECEIPT),
+        }
+        require(set(receipts) == set(registry["workloads"]) and all((directory / name).is_file() for name in receipts.values()),
+                "A registered performance workload is missing its current raw receipt")
+        save(directory / "paired-measurements.json", {
+            "candidate_source_sha256": source_identity(sources),
+            "baseline_source_sha256": read_ledger()["base"]["freeze_sha256"], "profile": "release",
+            "workloads": {scope: {"receipt": receipt} for scope, receipt in receipts.items()},
+        })
+    write_report(directory, {
+        "phase": "P01", "scope": "paired_dynamic_host", "coverage": coverage,
+        "features": ["modbus"], "profile": "release", "artifact_sha256": binary_sha,
+        "cargo_events_sha256": digest(events), "raw_measurements_sha256": digest(measurement),
+        "inputs_sha256": sources, "measured_iterations": len(POINTS) * TRIALS * ITERATIONS,
+        "trials": summaries,
+        "source_bindings_sha256": bindings, "source_items": items,
+        "paired_modbus": paired, "zero_rules": None if paired is None else paired["zero_rules"],
+        "live_zero_rules": compact_performance(live),
+        "collection_prepare": compact_performance(preparation), MAPPING_SCOPE: compact_performance(mapping),
+        "delivery": compact_performance(delivery), MONITOR_SCOPE: compact_performance(monitor),
+        SNAPSHOT_SCOPE: compact_performance(snapshot), NATIVE_ABI_SCOPE: compact_performance(native_abi),
+        "dirty": compact_performance(dirty), "remaining": remaining,
+    })
+    print(f"SDK mapping produced {len(POINTS) * TRIALS * ITERATIONS} measured iterations")
+    if paired is not None:
+        print("Zero-rule ingress p99: " + json.dumps(paired["zero_rules"]["ingress_p99"], sort_keys=True))
+    return int(bool(remaining))
+
+
+def main():
+    """Keep release performance open until the complete workload matrix is verified."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        if args.worker:
+            return worker(args.worker)
+        status, receipt = run_verifier(
+            Path(__file__).resolve(), "performance", timeout=WORKER_TIMEOUT + measurement_timeout())
+        if receipt is not None:
+            print(f"Performance receipts: {receipt}")
+        return status
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"Performance verification failed: {error}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,14 +1,18 @@
 //! Original log download route, real isolated settings/files, native producer and reader.
 //! No Gateway, native protocol/session, authority or accepted gzip/H2 reset is executed.
 
-use super::super::device::fixture::{web_owner, OwnedSystem};
+use super::{
+    super::device::fixture::{web_owner, OwnedSystem},
+    SettingsRead,
+};
 use crate::ingress::ApiJsonLimits;
 use actix_web::{
     http::{header, StatusCode},
     middleware::from_fn,
     test as http_test, web, App,
 };
-use ng_gateway_models::settings::Settings;
+use ng_gateway_domain::{lifecycle::ApplicationReadiness, settings::Settings};
+use ng_gateway_runtime::allocation::Shared;
 use std::{
     error::Error,
     fs,
@@ -18,6 +22,14 @@ use std::{
 use zip::ZipArchive;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+struct Ready;
+
+impl ApplicationReadiness for Ready {
+    fn is_ready(&self) -> bool {
+        true
+    }
+}
 
 #[test]
 fn original_log_api_preserves_zip_values_order_utf8_and_recovers_after_refusal_and_disconnect(
@@ -41,10 +53,12 @@ fn original_log_api_preserves_zip_values_order_utf8_and_recovers_after_refusal_a
         let json = ApiJsonLimits::try_from(&settings)?.management;
         let owner = web_owner()?;
         let original = owner.allocation_budget().clone();
+        let readiness =
+            Shared::try_new(&original, || Ready)?.map(|ready| ready as &dyn ApplicationReadiness);
         let app = http_test::init_service(
             App::new()
                 .app_data(owner.clone())
-                .app_data(web::Data::new(settings))
+                .app_data(web::Data::new(SettingsRead::new(&settings, readiness)))
                 .app_data(json)
                 .wrap(from_fn(crate::ingress::capture_arrival))
                 .service(web::scope("/api/system").configure(super::configure_routes)),

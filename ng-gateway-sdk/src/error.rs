@@ -1,11 +1,37 @@
-use std::time::Duration;
+use bytes::Bytes;
+use std::{fmt, io::ErrorKind, ops::Deref, str, time::Duration};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::southward::codec::WriteValueError;
+use ng_gateway_error::capability::CapabilityError;
+use ng_gateway_models::control::write::WriteValueError;
 
 pub type DriverResult<T> = Result<T, DriverError>;
 pub type NorthwardResult<T> = Result<T, NorthwardError>;
+
+/// UTF-8 diagnostics whose original text and receiving owner retire together.
+#[derive(Debug)]
+pub struct ReceivedDiagnostic(Bytes);
+
+struct TextOwner<T>(T);
+
+impl<T: Deref<Target = String>> AsRef<[u8]> for TextOwner<T> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for ReceivedDiagnostic {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl fmt::Display for ReceivedDiagnostic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(str::from_utf8(self.as_ref()).map_err(|_| fmt::Error)?)
+    }
+}
 
 /// Driver specific errors
 #[derive(Error, Debug, Default)]
@@ -36,12 +62,7 @@ pub enum DriverError {
     ExecutionError(String),
     /// A host progress diagnostic retains its original-domain text through every native consumer.
     #[error("Execution error: {0}")]
-    ReceivedExecutionError(
-        ng_gateway_runtime::allocation::BackingOwner<
-            String,
-            ng_gateway_runtime::admission::ByteLease,
-        >,
-    ),
+    ReceivedExecutionError(ReceivedDiagnostic),
     #[error("Configuration error: {0}")]
     ConfigurationError(String),
     #[error("Initialization error: {0}")]
@@ -74,10 +95,14 @@ pub enum DriverError {
 }
 
 impl DriverError {
+    /// Move an admitted diagnostic and its original owner into the progress error.
+    pub fn received_execution(owner: impl Deref<Target = String> + Send + 'static) -> Self {
+        Self::ReceivedExecutionError(ReceivedDiagnostic(Bytes::from_owner(TextOwner(owner))))
+    }
+
     /// Returns `true` when the error indicates that the driver actor is not
     /// running (mailbox closed, runtime gone). Callers on control-plane paths
     /// can use this to skip revert logic and treat the mutation as committed.
-    #[inline]
     pub fn is_unreachable(&self) -> bool {
         matches!(self, DriverError::Unreachable(_))
     }
@@ -88,7 +113,7 @@ impl DriverError {
 pub enum NorthwardError {
     /// Preserve typed original-domain admission refusal without allocating an error string.
     #[error("Memory admission refused: {kind}")]
-    MemoryAdmission { kind: std::io::ErrorKind },
+    MemoryAdmission { kind: ErrorKind },
     /// Native work may still be active; replacement must remain blocked.
     #[error("Shutdown incomplete: {reason}")]
     ShutdownIncomplete { reason: String },
@@ -184,6 +209,10 @@ pub enum NorthwardError {
     #[error("Northward manager queue is full (capacity reached)")]
     QueueFull,
 
+    /// The original queue accepted the event, but its durable registration receipt is unavailable.
+    #[error("Host control registration receipt was not confirmed")]
+    ControlReceiptMissing,
+
     /// Dynamic loading error
     #[error("Load error: {0}")]
     LoadError(String),
@@ -199,9 +228,9 @@ pub enum NorthwardError {
     /// A native reply diagnostic keeps its original receipt through real delivery consumers.
     #[error("Gateway error: {0}")]
     ReceivedGatewayError(
-        ng_gateway_runtime::allocation::BackingOwner<
+        crate::allocation::BackingOwner<
             String,
-            ng_gateway_runtime::allocation::Shared<ng_gateway_runtime::admission::DataLease>,
+            crate::allocation::Shared<crate::admission::DataLease>,
         >,
     ),
 
@@ -221,6 +250,15 @@ pub enum NorthwardError {
     StorageError { reason: String },
 }
 
+impl NorthwardError {
+    /// Report an allocation or admission refusal without allocating a diagnostic.
+    pub const fn out_of_memory() -> Self {
+        Self::MemoryAdmission {
+            kind: ErrorKind::OutOfMemory,
+        }
+    }
+}
+
 impl From<serde_json::Error> for NorthwardError {
     fn from(err: serde_json::Error) -> Self {
         NorthwardError::SerializationError {
@@ -237,35 +275,31 @@ impl<T> From<mpsc::error::SendError<T>> for NorthwardError {
     }
 }
 
-impl From<crate::capability::Error> for DriverError {
-    fn from(error: crate::capability::Error) -> Self {
+impl From<CapabilityError> for DriverError {
+    fn from(error: CapabilityError) -> Self {
         match error {
-            crate::capability::Error::ConfigurationError(reason) => {
-                Self::ConfigurationError(reason)
-            }
-            crate::capability::Error::ExecutionError(reason) => Self::ExecutionError(reason),
-            crate::capability::Error::ServiceUnavailable => Self::ServiceUnavailable,
-            crate::capability::Error::Timeout(duration) => Self::Timeout(duration),
-            crate::capability::Error::ResourceExhausted { resource } => Self::ResourceExhausted {
+            CapabilityError::ConfigurationError(reason) => Self::ConfigurationError(reason),
+            CapabilityError::ExecutionError(reason) => Self::ExecutionError(reason),
+            CapabilityError::ServiceUnavailable => Self::ServiceUnavailable,
+            CapabilityError::Timeout(duration) => Self::Timeout(duration),
+            CapabilityError::ResourceExhausted { resource } => Self::ResourceExhausted {
                 resource: resource.into(),
             },
         }
     }
 }
 
-impl From<crate::capability::Error> for NorthwardError {
-    fn from(error: crate::capability::Error) -> Self {
+impl From<CapabilityError> for NorthwardError {
+    fn from(error: CapabilityError) -> Self {
         match error {
-            crate::capability::Error::ConfigurationError(message) => {
-                Self::ConfigurationError { message }
-            }
-            crate::capability::Error::ExecutionError(reason) => Self::RuntimeError { reason },
-            crate::capability::Error::ServiceUnavailable => Self::NotConnected,
-            crate::capability::Error::Timeout(duration) => Self::Timeout {
+            CapabilityError::ConfigurationError(message) => Self::ConfigurationError { message },
+            CapabilityError::ExecutionError(reason) => Self::RuntimeError { reason },
+            CapabilityError::ServiceUnavailable => Self::NotConnected,
+            CapabilityError::Timeout(duration) => Self::Timeout {
                 timeout_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
                 operation: "capability observation".into(),
             },
-            crate::capability::Error::ResourceExhausted { resource } => Self::ResourceExhausted {
+            CapabilityError::ResourceExhausted { resource } => Self::ResourceExhausted {
                 resource: resource.into(),
             },
         }

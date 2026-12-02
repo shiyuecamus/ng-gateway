@@ -32,28 +32,24 @@ pub(crate) struct CompositeObserver {
 }
 
 impl CompositeObserver {
-    #[inline]
     pub(crate) fn new(inner: Vec<Arc<dyn Observer>>) -> Self {
         Self { inner }
     }
 }
 
 impl Observer for CompositeObserver {
-    #[inline]
     fn on_state(&self, state: &ConnectionState) {
         for o in self.inner.iter() {
             o.on_state(state);
         }
     }
 
-    #[inline]
     fn on_failure(&self, report: &FailureReport) {
         for o in self.inner.iter() {
             o.on_failure(report);
         }
     }
 
-    #[inline]
     fn on_backoff(&self, delay: Duration, budget: &RetryBudgetSnapshot) {
         for o in self.inner.iter() {
             o.on_backoff(delay, budget);
@@ -67,14 +63,6 @@ impl Observer for CompositeObserver {
 /// the supervision ABI.
 #[derive(Debug, Default, Clone)]
 pub struct CoreObserverFactory;
-
-impl CoreObserverFactory {
-    /// Create a new factory.
-    #[inline]
-    pub fn new() -> Self {
-        Self
-    }
-}
 
 impl ObserverFactory for CoreObserverFactory {
     fn create_southward(&self, labels: SouthwardObserverLabels) -> Arc<dyn Observer> {
@@ -111,7 +99,6 @@ struct LoggingObserver {
 }
 
 impl LoggingObserver {
-    #[inline]
     fn new(target: LoggingTarget) -> Self {
         Self {
             target,
@@ -211,7 +198,6 @@ impl Observer for LoggingObserver {
 }
 
 /// Helper to provide a noop factory when the host chooses to disable supervision observers.
-#[inline]
 pub fn noop_factory() -> Arc<dyn ObserverFactory> {
     Arc::new(NoopFactory)
 }
@@ -220,12 +206,10 @@ pub fn noop_factory() -> Arc<dyn ObserverFactory> {
 struct NoopFactory;
 
 impl ObserverFactory for NoopFactory {
-    #[inline]
     fn create_southward(&self, _labels: SouthwardObserverLabels) -> Arc<dyn Observer> {
         Arc::new(NoopObserver)
     }
 
-    #[inline]
     fn create_northward(&self, _labels: NorthwardObserverLabels) -> Arc<dyn Observer> {
         Arc::new(NoopObserver)
     }

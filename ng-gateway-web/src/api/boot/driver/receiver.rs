@@ -1,88 +1,63 @@
 //! Admitted DriverInfo materialization, preserving the original partial-model decode order.
-use crate::ingress::{
-    decode::{Failure, Scope},
-    input_error,
+use crate::{
+    ingress::{
+        decode::{Failure, Scope},
+        input_error,
+    },
+    response::{error::WebError, WebResponse, WebResult},
 };
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_models::{
-    domain::{common::PageResult, driver::DriverInfo},
-    web::{input::RequestInput, WebResponse},
+use ng_gateway_contracts::management::driver::{DriverPageRecord, DriverPageView};
+use ng_gateway_domain::{
+    domain::driver::DriverInfo, ports::driver_read::DriverRows, web::input::RequestInput,
 };
-use ng_gateway_repository::driver::read::{DriverSnapshot, ReadError};
-use std::io;
+use std::{io, ops::ControlFlow};
 
-pub(super) fn failure(error: ReadError) -> WebError {
-    match error {
-        ReadError::Storage(error) => error.into(),
-        ReadError::Capacity => WebError::TooManyRequests,
-        ReadError::InvalidPage => WebError::BadRequest(error.to_string()),
-    }
-}
 fn capacity(_: Failure) -> WebError {
     WebError::TooManyRequests
 }
-fn records(
-    snapshot: &DriverSnapshot,
+fn records<T>(
+    rows: &dyn DriverRows,
     input: &RequestInput<()>,
-) -> WebResult<RequestInput<Vec<DriverInfo>>> {
+    project: impl Fn(DriverInfo) -> T,
+) -> WebResult<RequestInput<Vec<T>>> {
     let original = input.origin().allocation_budget();
     let mut domain_error = None;
     let result = input.derive(|| {
         let mut scope = Scope::new(original);
-        let decoded = (|| -> WebResult<Vec<DriverInfo>> {
-            let mut records = Vec::new();
-            for row in snapshot.rows() {
-                let model = row.receive().map_err(failure)?;
-                let value = model
-                    .map(|model| DriverInfo {
-                        id: model.id,
-                        name: model.name,
-                        description: model.description,
-                        driver_type: model.driver_type,
-                        source: model.source,
-                        version: model.version,
-                        boot_contract: model.boot_contract,
-                        sdk_version: model.sdk_version,
-                        os_type: model.os_type,
-                        os_arch: model.os_arch,
-                        size: model.size,
-                        path: model.path,
-                        checksum: model.checksum,
-                        metadata: model.metadata,
-                        created_at: model.created_at,
-                        updated_at: model.updated_at,
-                    })
-                    .transfer(input.storage_credit())
-                    .map_err(|_| WebError::TooManyRequests)?;
-                scope.push(&mut records, value).map_err(capacity)?;
-            }
-            Ok(records)
-        })();
-        match decoded {
-            Ok(value) => Ok((value, scope.into_credit())),
-            Err(error) => {
+        let mut records = Vec::new();
+        rows.visit(&mut |row| {
+            let accepted = row
+                .record()
+                .map_err(WebError::from)
+                .and_then(|value| scope.push(&mut records, project(value)).map_err(capacity));
+            if let Err(error) = accepted {
                 domain_error = Some(error);
-                Err(io::ErrorKind::InvalidData.into())
+                return ControlFlow::Break(());
             }
+            ControlFlow::Continue(())
+        });
+        if domain_error.is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
+        Ok((records, scope.into_credit()))
     });
     result.map_err(|error| domain_error.unwrap_or_else(|| input_error(error)))
 }
 
 /// Both storage errors and successful rows retain the original receiving receipt.
 pub(super) fn receive_list(
-    snapshot: DriverSnapshot,
+    snapshot: &dyn DriverRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<WebResponse<Vec<DriverInfo>>>> {
-    match records(&snapshot, &input) {
+    match records(snapshot, &input, std::convert::identity) {
         Ok(rows) => rows.map(|rows| Ok(WebResponse::ok(rows))),
         Err(error) => input.map(|()| Err(error)),
     }
 }
 pub(super) fn receive_page(
-    snapshot: DriverSnapshot,
+    snapshot: &dyn DriverRows,
     input: RequestInput<()>,
-) -> RequestInput<WebResult<WebResponse<PageResult<DriverInfo>>>> {
+) -> RequestInput<WebResult<WebResponse<DriverPageView>>> {
     let Some(page) = snapshot.pagination() else {
         return input.map(|()| {
             Err(WebError::InternalError(
@@ -90,9 +65,27 @@ pub(super) fn receive_page(
             ))
         });
     };
-    match records(&snapshot, &input) {
-        Ok(rows) => rows.map(|records| {
-            Ok(WebResponse::ok(PageResult {
+    let records = records(snapshot, &input, |row| DriverPageRecord {
+        id: row.id,
+        name: row.name,
+        description: row.description,
+        driver_type: row.driver_type,
+        source: row.source as i16,
+        version: row.version,
+        boot_contract: row.boot_contract,
+        sdk_version: row.sdk_version,
+        os_type: row.os_type as i16,
+        os_arch: row.os_arch as i16,
+        size: row.size,
+        path: row.path,
+        checksum: row.checksum,
+        metadata: row.metadata,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    });
+    match records {
+        Ok(records) => records.map(|records| {
+            Ok(WebResponse::ok(DriverPageView {
                 records,
                 total: page.total,
                 pages: page.pages,
@@ -104,10 +97,10 @@ pub(super) fn receive_page(
     }
 }
 pub(super) fn receive_detail(
-    snapshot: DriverSnapshot,
+    snapshot: &dyn DriverRows,
     input: RequestInput<()>,
 ) -> RequestInput<WebResult<WebResponse<DriverInfo>>> {
-    match records(&snapshot, &input) {
+    match records(snapshot, &input, std::convert::identity) {
         Ok(rows) => rows.map(|mut rows| {
             if rows.len() != 1 {
                 return Err(WebError::InternalError(

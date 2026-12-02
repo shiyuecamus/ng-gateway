@@ -1,10 +1,12 @@
+#[path = "support/common.rs"]
 mod common;
+#[path = "common/control.rs"]
+mod control;
 use ng_gateway_test_support::control_context;
 
 use anyhow::Context;
-use common::{
-    build_init_context, build_test_actions, build_test_topology, init_tracing, CapturingIngress,
-};
+use common::{build_init_context, build_test_topology, init_tracing, CapturingIngress};
+use control::build_test_actions;
 use ng_driver_dnp3::connector::Dnp3Connector;
 use ng_gateway_sdk::{
     southward::{
@@ -67,7 +69,7 @@ async fn dnp3_execute_actions() -> anyhow::Result<()> {
     let mut conn_rx = driver.subscribe_connection_state();
     let wait_connect = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if conn_rx.borrow().is_connected() {
+            if conn_rx.borrow().phase.is_connected() {
                 break;
             }
             if conn_rx.changed().await.is_err() {

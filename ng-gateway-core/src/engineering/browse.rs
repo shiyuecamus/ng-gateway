@@ -1,10 +1,13 @@
 //! Bounded declaration-order traversal; array elements stay virtual until selected.
 
 use super::view::PageBudget;
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::domain::engineering::{
-    AssetInfo, AssetPreview, BrowseDeclaration, BrowseLocation, BrowseNode, BrowsePage,
-    BrowseRequest, NodeComponent, ObservedProjection, ReportDataSetView, ServerPreview,
+use ng_gateway_domain::{
+    domain::engineering::{
+        AssetInfo, AssetPreview, BrowseDeclaration, BrowseLocation, BrowseNode, BrowsePage,
+        BrowseRequest, NodeComponent, ObservedProjection, ReportDataSetView, ReportKind,
+        ServerPreview,
+    },
+    error::engineering::EngineeringError,
 };
 use ng_gateway_sdk::engineering::AssetDigest;
 use ng_proto_iec61850::engineering::{DataNode, Model, NodeKind, Server};
@@ -222,12 +225,13 @@ impl<'a> Browser<'a> {
                         Ok(BrowseNode {
                             name: budget.text(&report.name)?,
                             declaration: BrowseDeclaration::ReportControl {
-                                report_kind: if report.kind
-                                    == ng_proto_iec61850::mms::report::rcb::Kind::Buffered
-                                {
-                                    "buffered".into()
-                                } else {
-                                    "unbuffered".into()
+                                report_kind: match report.kind {
+                                    ng_proto_iec61850::mms::report::rcb::Kind::Buffered => {
+                                        ReportKind::Buffered
+                                    }
+                                    ng_proto_iec61850::mms::report::rcb::Kind::Unbuffered => {
+                                        ReportKind::Unbuffered
+                                    }
                                 },
                                 report_id: report
                                     .report_id

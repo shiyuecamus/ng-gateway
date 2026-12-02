@@ -13,8 +13,10 @@ use crate::{
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use ng_gateway_sdk::error::{DriverError, DriverResult};
-use ng_gateway_sdk::ingress::{IngressGeneration, SampleIngress};
+use ng_gateway_sdk::{
+    error::{DriverError, DriverResult},
+    ingress::{IngressGeneration, SampleIngress},
+};
 use ng_proto_iec61850::mms::{
     codec as mms,
     data::Data,
@@ -90,7 +92,7 @@ impl GiEvidence {
             ));
         }
         let elapsed = accepted
-            .admitted_at
+            .admitted_no_later_than
             .checked_duration_since(started)
             .ok_or_else(|| error("GI host admission preceded request start"))?;
         let elapsed_ms = u64::try_from(elapsed.as_millis())

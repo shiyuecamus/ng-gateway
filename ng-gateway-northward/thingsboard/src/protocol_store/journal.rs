@@ -1,10 +1,12 @@
 //! Bounded immutable generations with one atomic app-store publication point.
 
-use ng_gateway_runtime::{
+use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     allocation::BackingOwner,
+    error::NorthwardError,
+    northward::extension::ExtensionStore,
 };
-use ng_gateway_sdk::{error::NorthwardError, northward::extension::ExtensionStore};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

@@ -3,19 +3,21 @@ use super::{
     list_tests::{receiving, web_owner, OwnedSystem, TestResult},
     read_tests::{bytes, matched_request, occupy, outcome},
 };
-use crate::extractors::ValidatedPath;
+use crate::{
+    extractors::ValidatedPath,
+    response::{error::WebError, handler::RetainResponse, WebResponse},
+};
 use actix_web::{
     dev::Payload, http::StatusCode, test, web, Error, FromRequest, HttpResponse, Responder,
 };
 use chrono::{DateTime, Utc};
-use ng_gateway_error::{storage::StorageError, web::WebError, NGError};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::control::{ControlAuthority, ControlRouteBinding, ControlVerificationState},
-    web::WebResponse,
+    error::{storage::StorageError, NGError},
 };
+use ng_gateway_models::control::binding::{ControlBindingError, PhysicalAuthorityId};
 use ng_gateway_repository::control_operation::ControlError;
 use ng_gateway_runtime::admission::DataLease;
-use ng_gateway_sdk::control_binding::{ControlBindingError, PhysicalAuthorityId};
 use sea_orm::DbErr;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -206,6 +208,7 @@ async fn authority_route_path_missing_arrival_and_original_quota_refuse_then_rec
     let body = bytes(
         authority
             .map(|id| Ok::<_, WebError>(WebResponse::ok(id)))
+            .retain_response()
             .respond_to(&authority_request)
             .into_body(),
     )?;
@@ -291,6 +294,7 @@ async fn authority_complete_wire_missing_text_and_last_body_alias_keep_original_
     assert_eq!(input.storage_credit().bytes(), value.label.capacity());
     let response = input
         .map(|()| Ok::<_, WebError>(WebResponse::ok(value)))
+        .retain_response()
         .respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
@@ -315,10 +319,12 @@ async fn authority_complete_wire_missing_text_and_last_body_alias_keep_original_
         .map(|()| {
             Err::<WebResponse<ControlAuthority>, _>(WebError::NotFound("Physical authority".into()))
         })
+        .retain_response()
         .respond_to(&request);
     let expected = outcome(expected)?;
     let actual = input
         .map(|()| Err::<WebResponse<ControlAuthority>, _>(WebError::NotFound(actual)))
+        .retain_response()
         .respond_to(&request);
     assert_eq!(actual.status(), StatusCode::NOT_FOUND);
     assert_eq!(outcome(actual)?, expected);
@@ -341,6 +347,7 @@ async fn route_complete_optional_and_null_wire_survive_output_quota_and_last_ali
         let body = bytes(
             input
                 .map(|()| Ok::<_, WebError>(WebResponse::ok(Some(value))))
+                .retain_response()
                 .respond_to(&request)
                 .into_body(),
         )?;
@@ -366,6 +373,7 @@ async fn route_complete_optional_and_null_wire_survive_output_quota_and_last_ali
     let input = receiving(&owner)?;
     let response = input
         .map(|()| Ok::<_, WebError>(WebResponse::ok(None::<ControlRouteBinding>)))
+        .retain_response()
         .respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
@@ -375,7 +383,7 @@ async fn route_complete_optional_and_null_wire_survive_output_quota_and_last_ali
     let value = route_value(input.storage_credit(), true)?;
     let reply = input.map(|()| Ok::<_, WebError>(WebResponse::ok(Some(value))));
     let pressure = occupy(&original)?;
-    let refused = reply.respond_to(&request);
+    let refused = reply.retain_response().respond_to(&request);
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(refused);
     drop(pressure);
@@ -383,6 +391,7 @@ async fn route_complete_optional_and_null_wire_survive_output_quota_and_last_ali
     let value = route_value(input.storage_credit(), true)?;
     let recovered = input
         .map(|()| Ok::<_, WebError>(WebResponse::ok(Some(value))))
+        .retain_response()
         .respond_to(&request);
     assert_eq!(recovered.status(), StatusCode::OK);
     drop(recovered);
@@ -424,6 +433,7 @@ async fn received_error_categories_and_connection_failure_keep_original_wire_and
         let expected = input
             .context()
             .map(|()| Err::<WebResponse<ControlAuthority>, _>(WebError::from(NGError::from(old))))
+            .retain_response()
             .respond_to(&request);
         let expected = outcome(expected)?;
         let text = input.storage_credit().format(format_args!("{message}"))?;
@@ -435,6 +445,7 @@ async fn received_error_categories_and_connection_failure_keep_original_wire_and
         let projected = received.into_received_error(input.storage_credit());
         let response = input
             .map(|()| Err::<WebResponse<ControlAuthority>, _>(WebError::from(projected)))
+            .retain_response()
             .respond_to(&request);
         assert_eq!(response.status(), status);
         assert_eq!(outcome(response)?, expected);
@@ -450,16 +461,18 @@ async fn received_error_categories_and_connection_failure_keep_original_wire_and
         .into_received_error(input.storage_credit());
     let response = input
         .map(|()| Err::<WebResponse<ControlAuthority>, _>(WebError::from(projected)))
+        .retain_response()
         .respond_to(&request);
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     drop(response);
-    // The real handlers keep get_db_connection().await? in their WebResult closure.
-    // Its fixed StorageUnavailable follows the direct StorageError conversion, not NGError.
+    // The real handlers check their original readiness before using the installed reader.
+    // Keep the direct storage error category at that boundary.
     let input = receiving(&owner)?;
     let response = input
         .map(|()| {
             Err::<WebResponse<ControlAuthority>, WebError>(StorageError::StorageUnavailable.into())
         })
+        .retain_response()
         .respond_to(&request);
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let body = bytes(response.into_body())?;

@@ -1,14 +1,15 @@
 //! The original shared admission and execution domain, including draining senders.
 
 use chrono::Utc;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         northward_queue::NorthwardEventQueueQuotaSnapshot, NorthwardEventsQuotaSnapshot,
         QuotaAmount, QuotaPolicyWitness, QuotaUsage,
     },
+    error::{NGError, NGResult},
     settings::NorthwardEventQuotaLimits,
 };
+use ng_gateway_sdk::{admission::DataLease, allocation::Shared};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -230,6 +231,7 @@ impl EventCapacity {
         Ok(EventAdmission {
             owner: Arc::clone(owner),
             bytes,
+            transport: None,
         })
     }
 
@@ -323,6 +325,7 @@ impl Drop for EventQueuePause {
 pub(crate) struct EventAdmission {
     owner: Arc<EventCapacity>,
     bytes: usize,
+    pub(super) transport: Option<Shared<DataLease>>,
 }
 
 impl Drop for EventAdmission {

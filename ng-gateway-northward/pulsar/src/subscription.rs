@@ -6,21 +6,21 @@ use crate::{
     ingress::{CoreIngress, IngressOutcome},
 };
 use futures_util::StreamExt;
+use ng_gateway_northward_codec::downlink::{
+    AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, FailurePolicy,
+};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
-    northward::{
-        downlink::{AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, FailurePolicy},
-        NorthwardIngress,
-    },
+    northward::event_ingress::NorthwardEventSender,
     retry::{RetryController, RetryDecision},
 };
+
 use pulsar::{
     consumer::ExactConsumerBuild, error::ConsumerError, Consumer, ConsumerMessageLimits,
     ConsumerOptions, Pulsar, SubType,
 };
 use std::{fmt::Write, sync::Arc};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -217,7 +217,7 @@ pub(crate) struct DownlinkSubscription {
     app_id: i32,
     client: Pulsar<PulsarExecutor>,
     routes: Arc<DownlinkRouteTable>,
-    events_tx: mpsc::Sender<NorthwardIngress>,
+    events_tx: NorthwardEventSender,
     message_limits: ConsumerMessageLimits,
     limits: SubscriptionLimits,
     prepared: Option<PreparedConsumer>,
@@ -231,7 +231,7 @@ impl DownlinkSubscription {
         app_id: i32,
         client: Pulsar<PulsarExecutor>,
         routes: Arc<DownlinkRouteTable>,
-        events_tx: mpsc::Sender<NorthwardIngress>,
+        events_tx: NorthwardEventSender,
         message_limits: ConsumerMessageLimits,
         limits: SubscriptionLimits,
         allocation_budget: ByteBudget,
@@ -426,8 +426,8 @@ impl DownlinkSubscription {
                             md.properties.iter().any(|entry| entry.key == key && entry.value == value)
                         },
                     };
-                    let control = ng_gateway_sdk::northward::mapping::control::MappingControl::for_attempt(
-                        ng_gateway_runtime::cancellation::Cancellation::from(cancel),
+                    let control = ng_gateway_northward_codec::mapping::control::MappingControl::for_attempt(
+                        ng_gateway_sdk::cancellation::Cancellation::from(cancel),
                     );
                     let (forwarded, last_error) = match policy.decode(&meta, &msg.payload.data, &control) {
                         Ok(Some(event)) => match ingress.forward(event).await {

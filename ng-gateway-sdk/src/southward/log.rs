@@ -11,7 +11,10 @@
 //! - The driver MUST treat sink callbacks as "best-effort, non-blocking".
 //! - The host sink callbacks MUST return quickly: copy + enqueue only.
 
-use crate::log::{fields, LogSink};
+use crate::{
+    ffi::abi::{NgLogSink, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK},
+    log::{fields, InstalledLogSink},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -62,7 +65,7 @@ impl Default for DriverLogBridgeConfig {
 
 /// Internal driver-side shared state.
 struct DriverLogState {
-    sink: Mutex<Option<LogSink>>,
+    sink: Mutex<Option<InstalledLogSink>>,
     max_level: AtomicU8,
     cfg: DriverLogBridgeConfig,
     queue: Mutex<VecDeque<DriverWireEvent>>,
@@ -92,10 +95,17 @@ fn driver_state(cfg: DriverLogBridgeConfig) -> Arc<DriverLogState> {
 
 /// Set the driver log sink (host registers this after loading the library).
 ///
-pub fn set_log_sink(sink: LogSink) {
+/// # Safety
+/// The context and callbacks must remain valid for all flushes from this image's workers.
+pub unsafe fn set_log_sink(raw: NgLogSink) -> u32 {
+    // SAFETY: The host retains the native callback context for the image's lifetime.
+    let Some(sink) = (unsafe { InstalledLogSink::new(raw) }) else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
     let st = driver_state(DriverLogBridgeConfig::default());
     let mut guard = st.sink.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(sink);
+    NG_STATUS_OK
 }
 
 /// Set the max log level for this driver (dynamic).
@@ -106,12 +116,6 @@ pub fn set_max_level(level: u8) -> u32 {
     let st = driver_state(DriverLogBridgeConfig::default());
     st.max_level.store(level.min(4), Ordering::Relaxed);
     0
-}
-
-/// Get the current driver max level (dynamic).
-pub fn get_max_level() -> u8 {
-    let st = driver_state(DriverLogBridgeConfig::default());
-    st.max_level.load(Ordering::Relaxed)
 }
 
 /// Initialize tracing in the driver `cdylib` and install the bridge layer.
@@ -347,7 +351,7 @@ async fn driver_flush_loop(st: Arc<DriverLogState>) {
             continue;
         }
 
-        if let Some(emit_batch) = sink.emit_batch_json {
+        if sink.batches() {
             // JSON Lines batch.
             let mut buf: Vec<u8> = Vec::with_capacity(st.cfg.batch_max_bytes.min(1024 * 1024));
             for ev in batch.iter() {
@@ -355,14 +359,14 @@ async fn driver_flush_loop(st: Arc<DriverLogState>) {
                 buf.push(b'\n');
             }
             if !buf.is_empty() {
-                emit_batch(sink.user_data, buf.as_ptr(), buf.len());
+                sink.emit_batch(&buf);
             }
         } else {
             // Fallback: emit per event.
             for ev in batch.iter() {
                 let mut buf: Vec<u8> = Vec::with_capacity(512);
                 let _ = serde_json::to_writer(&mut buf, ev);
-                (sink.emit_json)(sink.user_data, buf.as_ptr(), buf.len());
+                sink.emit_event(&buf);
             }
         }
     }
@@ -400,7 +404,6 @@ impl Visit for JsonVisitor {
     }
 }
 
-#[inline]
 fn level_to_u8(level: &Level) -> u8 {
     if *level == Level::ERROR {
         0
@@ -415,7 +418,6 @@ fn level_to_u8(level: &Level) -> u8 {
     }
 }
 
-#[inline]
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();

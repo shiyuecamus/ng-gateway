@@ -1,0 +1,14 @@
+{
+  "findings": [
+    { "rule_id": "RS007", "severity": "hard", "line": 2, "column": 4, "module": [], "token": "unsafe" },
+    { "rule_id": "RS007", "severity": "hard", "line": 6, "column": 0, "module": [], "token": "unsafe" },
+    { "rule_id": "RS007", "severity": "hard", "line": 8, "column": 20, "module": [], "token": "unsafe" },
+    { "rule_id": "RS007", "severity": "hard", "line": 10, "column": 0, "module": [], "token": "extern" },
+    { "rule_id": "RS007", "severity": "hard", "line": 14, "column": 0, "module": [], "token": "unsafe" },
+    { "rule_id": "RS007", "severity": "hard", "line": 15, "column": 8, "module": [], "token": "unsafe" },
+    { "rule_id": "RS007", "severity": "hard", "line": 18, "column": 11, "module": [], "token": "mut" },
+    { "rule_id": "RS007", "severity": "hard", "line": 21, "column": 4, "module": [], "token": "unsafe" },
+    { "rule_id": "RS007", "severity": "hard", "line": 23, "column": 4, "module": [], "token": "unsafe" },
+    { "rule_id": "RS007", "severity": "hard", "line": 26, "column": 25, "module": [], "token": "no_mangle" }
+  ]
+}

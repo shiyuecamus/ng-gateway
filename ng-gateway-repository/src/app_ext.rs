@@ -1,5 +1,5 @@
 //! Atomic extension writes and bounded SQLite snapshots owned by the host actor.
-use ng_gateway_models::entities::app_ext::{ActiveModel, Column, Entity};
+use crate::persistence::app_ext::{ActiveModel, Column, Entity};
 use sea_orm::{
     sea_query::{Expr, OnConflict},
     ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
@@ -20,17 +20,19 @@ pub enum ExtensionStoreError {
     Database(#[from] DbErr),
 }
 
-/// The caller supplies the actual host database; there is no implicit global connection.
-pub struct AppExtRepository;
+/// App-scoped extension data on the original installed SQLite pool.
+#[derive(Clone)]
+pub struct AppExtensionStore {
+    db: DatabaseConnection,
+}
 
-impl AppExtRepository {
+impl AppExtensionStore {
+    pub(crate) fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
     /// Atomically insert or replace the exact app/key without loading its previous value.
-    pub async fn upsert(
-        db: &DatabaseConnection,
-        app_id: i32,
-        key: String,
-        value: Value,
-    ) -> Result<(), DbErr> {
+    pub async fn upsert(&self, app_id: i32, key: String, value: Value) -> Result<(), DbErr> {
         Entity::insert(ActiveModel {
             app_id: Set(app_id),
             key: Set(key),
@@ -42,57 +44,54 @@ impl AppExtRepository {
                 .update_column(Column::Value)
                 .to_owned(),
         )
-        .exec_without_returning(db)
+        .exec_without_returning(&self.db)
         .await?;
         Ok(())
     }
 
     /// Delete the exact key and return the confirmed affected-row count.
-    pub async fn delete(db: &DatabaseConnection, app_id: i32, key: &str) -> Result<bool, DbErr> {
+    pub async fn delete(&self, app_id: i32, key: &str) -> Result<bool, DbErr> {
         Ok(Entity::delete_many()
             .filter(Column::AppId.eq(app_id))
             .filter(Column::Key.eq(key))
-            .exec(db)
+            .exec(&self.db)
             .await?
             .rows_affected
             > 0)
     }
 
     /// Check presence without decoding persisted JSON.
-    pub async fn exists(db: &DatabaseConnection, app_id: i32, key: &str) -> Result<bool, DbErr> {
+    pub async fn exists(&self, app_id: i32, key: &str) -> Result<bool, DbErr> {
         Ok(Entity::find()
             .filter(Column::AppId.eq(app_id))
             .filter(Column::Key.eq(key))
-            .count(db)
+            .count(&self.db)
             .await?
             > 0)
     }
 
-    /// Remove all entries for an app, with no unbounded result materialization.
-    pub async fn clear(db: &DatabaseConnection, app_id: i32) -> Result<u64, DbErr> {
-        Ok(Entity::delete_many()
-            .filter(Column::AppId.eq(app_id))
-            .exec(db)
-            .await?
-            .rows_affected)
+    /// Clear only this app's entries in the installed pool.
+    pub async fn clear(&self, app_id: i32) -> Result<u64, DbErr> {
+        clear_app(&self.db, app_id).await
     }
 
     /// Count rows without loading keys or values.
-    pub async fn count(db: &DatabaseConnection, app_id: i32) -> Result<u64, DbErr> {
+    pub async fn count(&self, app_id: i32) -> Result<u64, DbErr> {
         Entity::find()
             .filter(Column::AppId.eq(app_id))
-            .count(db)
+            .count(&self.db)
             .await
     }
 
     /// Read a bounded key snapshot; oversized legacy values do not prevent listing keys.
     pub async fn keys(
-        db: &DatabaseConnection,
+        &self,
         app_id: i32,
         max_keys: usize,
         max_bytes: usize,
     ) -> Result<Vec<String>, ExtensionStoreError> {
-        Ok(Self::snapshot(db, app_id, None, max_keys, max_bytes)
+        Ok(self
+            .snapshot(app_id, None, max_keys, max_bytes)
             .await?
             .into_iter()
             .map(|(key, _)| key)
@@ -101,7 +100,7 @@ impl AppExtRepository {
 
     /// Preflight byte lengths before fetching JSON, within the same read transaction.
     pub async fn get_many(
-        db: &DatabaseConnection,
+        &self,
         app_id: i32,
         keys: &[&str],
         max_keys: usize,
@@ -113,14 +112,15 @@ impl AppExtRepository {
         if keys.is_empty() {
             return Ok(HashMap::new());
         }
-        Ok(Self::snapshot(db, app_id, Some(keys), max_keys, max_bytes)
+        Ok(self
+            .snapshot(app_id, Some(keys), max_keys, max_bytes)
             .await?
             .into_iter()
             .collect())
     }
 
     async fn snapshot(
-        db: &DatabaseConnection,
+        &self,
         app_id: i32,
         keys: Option<&[&str]>,
         max_keys: usize,
@@ -129,7 +129,7 @@ impl AppExtRepository {
         if !(1..=1024).contains(&max_keys) || max_bytes < 32 {
             return Err(ExtensionStoreError::Capacity);
         }
-        let transaction = db.begin().await?;
+        let transaction = self.db.begin().await?;
         let result = Self::read_snapshot(&transaction, app_id, keys, max_keys, max_bytes).await;
         match result {
             Ok(rows) => {
@@ -220,4 +220,16 @@ impl AppExtRepository {
             })
             .collect()
     }
+}
+
+/// Clear the app from the supplied original actor pool or deletion transaction.
+pub(crate) async fn clear_app(
+    connection: &impl ConnectionTrait,
+    app_id: i32,
+) -> Result<u64, DbErr> {
+    Ok(Entity::delete_many()
+        .filter(Column::AppId.eq(app_id))
+        .exec(connection)
+        .await?
+        .rows_affected)
 }

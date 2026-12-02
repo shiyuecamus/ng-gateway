@@ -1,7 +1,11 @@
 //! Real boot SQLite and original Web/native ownership for DriverInfo receiving tests.
 
 use crate::ingress::owner::{Origin, Owner};
-use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_domain::{
+    ports::driver_read::{DriverRead, DriverReadError, DriverRows},
+    web::input::RequestInput,
+};
+use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
     admission::{native::NativeJoinScope, ByteBudget, ByteLease},
     allocation::Shared,
@@ -9,13 +13,10 @@ use ng_gateway_runtime::{
     execution::{RuntimeContext, RuntimeOwner},
 };
 use ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT;
+use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{
-    sqlx::{
-        self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions,
-    },
-    DatabaseConnection, SqlxSqliteConnector,
+    sqlx::{self, ConnectOptions},
+    DatabaseConnection,
 };
 use std::{io, time::Instant};
 
@@ -99,6 +100,8 @@ pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) rows: ByteBudget,
     native: NativeJoinScope,
+    repository: SqliteRepository,
+    _installed: InstalledSqlite,
 }
 
 impl Fixture {
@@ -107,8 +110,13 @@ impl Fixture {
             NativeJoinScope::new(execution.handle(), execution.allocation_budget(), 2)
         })?;
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
+        let installed = InstalledSqlite::new().await?;
+        let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
+        let pool = db.get_sqlite_connection_pool();
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
             .admitted_on(&native)
             .row_data_budget(&rows)
             .max_value_bytes(8 * 1024 * 1024)
@@ -116,13 +124,38 @@ impl Fixture {
             .max_result_bytes(8 * 1024 * 1024)
             .foreign_keys(true)
             .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
+        let initial = pool.acquire().await?;
+        pool.set_connect_options(options);
+        initial.close().await?;
+        Ok(Self {
+            db,
+            rows,
+            native,
+            repository,
+            _installed: installed,
+        })
+    }
+
+    pub(super) async fn read_rows<T>(
+        &self,
+        reading: DriverRead,
+        input: &RequestInput<()>,
+        mut inspect: impl FnMut(&dyn DriverRows) -> T,
+    ) -> Result<Option<T>, DriverReadError> {
+        let mut observed = None;
+        let present = self
+            .repository
+            .driver_reader()
+            .read(reading, input, &mut |rows| {
+                assert!(
+                    observed.is_none(),
+                    "the installed driver selected more than one snapshot"
+                );
+                observed = Some(inspect(rows));
+            })
             .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
-        Ok(Self { db, rows, native })
+        assert_eq!(present, observed.is_some());
+        Ok(observed)
     }
 
     pub(super) async fn seed(&self, row: Seed<'_>) -> TestResult {
@@ -183,8 +216,15 @@ impl Fixture {
     }
 
     pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
-        let database_result = db.close().await;
+        let Self {
+            _installed,
+            db,
+            rows,
+            native,
+            repository,
+        } = self;
+        drop(db);
+        let database_result = repository.close().await;
         let native_result = native.shutdown().await;
         database_result?;
         native_result?;

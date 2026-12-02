@@ -1,9 +1,9 @@
 use chrono::{DateTime, NaiveDateTime, NaiveTime, Utc};
+use ng_gateway_models::value::{data_type::DataType, text::BoundedText, NGValue};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    southward::{codec::ValueCodec, types::DataType},
+    southward::codec::ValueCodec,
     transform::Transform,
-    value::{text::BoundedText, NGValue},
 };
 use ng_proto_s7::{scalar::ScalarType, value::Value};
 use std::{alloc::Layout, fmt::Write, mem, sync::Arc};
@@ -47,10 +47,12 @@ impl From<PreparedValue<'_>> for NGValue {
             PreparedKind::Scalar(value) => value,
             PreparedKind::Text(text) => Self::String(Arc::from(text)),
             PreparedKind::Byte(value) => {
-                Self::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(&[value]))
+                Self::Binary(ng_gateway_models::value::binary::BinaryValue::from(&[
+                    value,
+                ]))
             }
             PreparedKind::DoubleBytes(value) => {
-                Self::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(&value))
+                Self::Binary(ng_gateway_models::value::binary::BinaryValue::from(&value))
             }
         }
     }
@@ -97,7 +99,7 @@ impl S7Codec {
                 }
                 Value::TimeOfDay(value) => write!(text, "{value}").ok()?,
                 Value::Time(value) | Value::S5Time(value) | Value::Timer(value) => {
-                    write!(text, "{}ms", ValueCodec::duration_to_ms(*value)).ok()?
+                    write!(text, "{}ms", value.num_milliseconds()).ok()?
                 }
                 _ => {
                     let NGValue::Float64(value) =
@@ -190,9 +192,9 @@ impl S7Codec {
                 }
             },
             Value::Time(dur) | Value::S5Time(dur) | Value::Timer(dur) => match logical_dt {
-                DataType::Timestamp => Some(NGValue::Timestamp(ValueCodec::duration_to_ms(*dur))),
+                DataType::Timestamp => Some(NGValue::Timestamp(dur.num_milliseconds())),
                 _ => {
-                    let ms = ValueCodec::duration_to_ms(*dur) as f64;
+                    let ms = dur.num_milliseconds() as f64;
                     ValueCodec::coerce_f64_to_value(ms, logical_dt, t)
                 }
             },
@@ -205,7 +207,6 @@ impl S7Codec {
     /// `Driver::write_point` receives `NGValue` and should avoid round-tripping through
     /// `serde_json::Value` on the hot path. This API keeps `execute_action` flexible (JSON object
     /// parameters) while letting `write_point` stay strongly-typed.
-    #[inline]
     pub fn from_value(v: &NGValue, ts: ScalarType) -> DriverResult<Value> {
         if !matches!(
             ts,
@@ -398,7 +399,7 @@ mod tests {
             .ok_or("binary preparation failed")?;
         assert_eq!(
             NGValue::from(prepared),
-            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(
+            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(
                 &0.5_f64.to_be_bytes()
             ))
         );

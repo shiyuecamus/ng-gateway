@@ -11,10 +11,14 @@ use super::{
 };
 use crate::log::split_file::{LogRouteExtractorLayer, SplitFileLayer, SplitFileRegistry};
 use arc_swap::ArcSwapOption;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{domain::system_settings::LogLevel, settings::LoggingOutput};
+use ng_gateway_domain::{
+    domain::system_settings::LogLevel,
+    error::{NGError, NGResult},
+    ports::logging::HostLogging,
+    settings::LoggingOutput,
+};
 use std::{
-    io,
+    io, mem,
     path::PathBuf,
     sync::{
         atomic::{AtomicU8, Ordering},
@@ -33,7 +37,7 @@ use tracing_subscriber::{
     reload, Layer, Registry,
 };
 
-type ReloadableFileLayer = Option<Filtered<SplitFileLayer, LogFilter, Registry>>;
+type ReloadableFileLayer = Filtered<Option<SplitFileLayer>, LogFilter, Registry>;
 type FileLayerHandle = reload::Handle<ReloadableFileLayer, Registry>;
 
 /// Dynamic log filter used by all layers (console/file/realtime).
@@ -47,7 +51,6 @@ struct LogFilter {
 }
 
 impl LogFilter {
-    #[inline]
     fn new(level: Arc<AtomicU8>) -> Self {
         Self { level }
     }
@@ -108,15 +111,13 @@ where
 pub struct Logger {
     // Stored as u8 to keep the hot-path lock-free.
     //
-    // Mapping uses `ng_gateway_models::domain::system_settings::LogLevel`:
+    // Mapping uses `ng_gateway_domain::domain::system_settings::LogLevel`:
     // - 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE
     level: Arc<AtomicU8>,
     split_file_registry: ArcSwapOption<SplitFileRegistry>,
     file_layer_handle: Option<FileLayerHandle>,
-    filter: Option<LogFilter>,
 }
 
-#[allow(unused)]
 impl Logger {
     /// Create a new logger handle.
     pub fn new(level: Option<Level>) -> Self {
@@ -126,7 +127,6 @@ impl Logger {
             level: Arc::new(AtomicU8::new(level_u8)),
             split_file_registry: ArcSwapOption::empty(),
             file_layer_handle: None,
-            filter: None,
         }
     }
 
@@ -135,21 +135,14 @@ impl Logger {
         self.split_file_registry.load_full()
     }
 
-    /// Set the baseline (non-lease) log level.
-    pub fn set_level(&self, new_level: Level) {
-        let new_u8: u8 = LogLevel::from(new_level).into();
-        self.level.store(new_u8, Ordering::Relaxed);
-
-        // Keep override manager in sync (best-effort).
-        if let Some(rt) = control::global() {
-            rt.overrides().set_base_level(LogLevel::from(new_level));
-        }
-    }
-
-    /// Get the current baseline log level.
-    pub fn get_level(&self) -> Level {
-        let u8 = self.level.load(Ordering::Relaxed);
-        LogLevel::from(u8).into()
+    fn file_layer(output: &LoggingOutput) -> Option<SplitFileLayer> {
+        output.file.enabled.then(|| {
+            let log_dir = PathBuf::from(output.file.dir.as_str());
+            let mut layer = SplitFileLayer::new(log_dir, output.file.rotation.clone());
+            layer.set_format(output.format.clone());
+            layer.set_include_span_fields(output.include_span_fields);
+            layer
+        })
     }
 
     /// Install the global tracing subscriber.
@@ -164,7 +157,6 @@ impl Logger {
         }
 
         let filter = LogFilter::new(Arc::clone(&self.level));
-        self.filter = Some(filter.clone());
 
         // Console layer: output all logs to console
         let console_layer = {
@@ -185,21 +177,10 @@ impl Logger {
             layer.with_filter(filter.clone())
         };
 
-        let initial_file_layer = if output.file.enabled {
-            let log_dir = PathBuf::from(output.file.dir.as_str());
-            let mut split = SplitFileLayer::new(log_dir, output.file.rotation.clone());
-            split.set_format(output.format.clone());
-            split.set_include_span_fields(output.include_span_fields);
-            let registry = split.registry();
-            self.split_file_registry.store(Some(registry));
-            Some(split.with_filter(filter.clone()))
-        } else {
-            self.split_file_registry.store(None);
-            None
-        };
-
-        let (file_layer, file_handle) = reload::Layer::new(initial_file_layer);
-        self.file_layer_handle = Some(file_handle);
+        let initial_file_layer = Self::file_layer(output);
+        let registry = initial_file_layer.as_ref().map(SplitFileLayer::registry);
+        // Register this filter once, including when file output starts disabled.
+        let (file_layer, file_handle) = reload::Layer::new(initial_file_layer.with_filter(filter));
 
         // Important: install the reload layer first so it binds to `Registry`.
         // Subsequent `.with(...)` calls wrap it, and the reload layer does not need to implement
@@ -217,7 +198,23 @@ impl Logger {
             .with(console_layer);
 
         set_global_default(subscriber).map_err(|_| NGError::from("Failed to set logger"))?;
+        self.file_layer_handle = Some(file_handle);
+        self.split_file_registry.store(registry);
         Ok(())
+    }
+}
+
+impl HostLogging for Logger {
+    fn baseline(&self) -> LogLevel {
+        LogLevel::from(self.level.load(Ordering::Relaxed))
+    }
+
+    fn set_level(&self, level: LogLevel) {
+        self.level.store(level.into(), Ordering::Relaxed);
+
+        if let Some(rt) = control::global() {
+            rt.overrides().set_base_level(level);
+        }
     }
 
     /// Reload the logging output pipeline (best-effort).
@@ -229,30 +226,22 @@ impl Logger {
     ///
     /// # Note
     /// This does **not** rebuild the global subscriber; it reloads the file layer in-place.
-    pub fn reload_output(&self, output: &LoggingOutput) -> NGResult<()> {
+    fn reload_output(&self, output: &LoggingOutput) -> NGResult<()> {
         let Some(handle) = self.file_layer_handle.as_ref() else {
             return Err(NGError::from("Logger runtime is not initialized"));
         };
-        let Some(filter) = self.filter.as_ref() else {
-            return Err(NGError::from("Logger runtime is not initialized"));
-        };
-
-        let next_layer = if output.file.enabled {
-            let log_dir = PathBuf::from(output.file.dir.as_str());
-            let mut split = SplitFileLayer::new(log_dir, output.file.rotation.clone());
-            split.set_format(output.format.clone());
-            split.set_include_span_fields(output.include_span_fields);
-            let registry = split.registry();
-            self.split_file_registry.store(Some(registry));
-            Some(split.with_filter(filter.clone()))
-        } else {
-            self.split_file_registry.store(None);
-            None
-        };
-
+        let next_layer = Self::file_layer(output);
+        let next_registry = next_layer.as_ref().map(SplitFileLayer::registry);
+        let mut retired = None;
         handle
-            .reload(next_layer)
+            .modify(|registered| {
+                let layer = mem::replace(registered.inner_mut(), next_layer);
+                let registry = self.split_file_registry.swap(next_registry);
+                retired = Some((layer, registry));
+            })
             .map_err(|e| NGError::from(format!("Failed to reload logging output: {e}")))?;
+        // The detached writer guards can drain without holding the subscriber lock.
+        drop(retired);
         Ok(())
     }
 }

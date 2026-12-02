@@ -1,23 +1,17 @@
 //! Real boot SQLite, native row leases, and the actual original Web owner.
 use crate::ingress::owner::{Origin, Owner};
-use ng_gateway_models::web::input::RequestInput;
-use ng_gateway_repository::channel_configuration::ChannelConfigurationRepository;
+use ng_gateway_domain::{ports::topology::TopologyReader, web::input::RequestInput};
+use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
-    admission::{native::NativeJoinScope, ByteBudget, ByteLease},
+    admission::{ByteBudget, ByteLease},
     allocation::Shared,
     cancellation::Authority,
     execution::{RuntimeContext, RuntimeOwner},
 };
 use ng_gateway_sdk::sdk::{SDK_BOOT_CONTRACT, SDK_VERSION};
-use sea_orm::{
-    sqlx::{
-        self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions,
-    },
-    DatabaseConnection, SqlxSqliteConnector,
-};
-use std::{io, time::Instant};
+use ng_gateway_test_support::{sqlite::InstalledSqlite, sqlite_rows::ConfigurationRow};
+use sea_orm::{sqlx, DatabaseConnection};
+use std::{io, sync::Arc, time::Instant};
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 tokio::task_local! { static TEST_EXECUTION: RuntimeContext; }
@@ -100,36 +94,39 @@ impl<'a> Seed<'a> {
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) rows: ByteBudget,
-    native: NativeJoinScope,
+    repository: SqliteRepository,
+    _installed: InstalledSqlite,
 }
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
-        let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let native = TEST_EXECUTION
-            .with(|execution| NativeJoinScope::new(execution.handle(), &native_budget, 2))?;
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
-            .admitted_on(&native)
+        let installed = InstalledSqlite::new().await?;
+        let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
+        let pool = db.get_sqlite_connection_pool();
+        let initial = pool.acquire().await?;
+        // Keep the installed pool, including its only connection for TEMP projections.
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
             .row_data_budget(&rows)
             .max_value_bytes(8 * 1024 * 1024)
             .max_result_rows(2048)
-            .max_result_bytes(8 * 1024 * 1024)
-            .foreign_keys(true)
-            .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
+            .max_result_bytes(8 * 1024 * 1024);
+        pool.set_connect_options(options);
+        initial.close().await?;
         sqlx::query("INSERT INTO driver(id,name,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/driver',?,'{}')").bind(SDK_BOOT_CONTRACT).bind(SDK_VERSION).bind("a".repeat(64)).execute(db.get_sqlite_connection_pool()).await?;
         sqlx::query("INSERT INTO channel(id,driver_id,name,connection_policy,driver_config) VALUES(1,1,'fixture-channel','{}','{}')").execute(db.get_sqlite_connection_pool()).await?;
-        ChannelConfigurationRepository::insert_initial(&db, 1).await?;
+        ConfigurationRow::seed(&db, 1).await?;
         for id in [1_i32, 2] {
             sqlx::query("INSERT INTO device(id,channel_id,device_name,device_type,status,driver_config) VALUES(?,1,?,'fixture',0,'{}')").bind(id).bind(format!("fixture-device-{id}")).execute(db.get_sqlite_connection_pool()).await?;
         }
-        Ok(Self { db, rows, native })
+        Ok(Self {
+            db,
+            rows,
+            repository,
+            _installed: installed,
+        })
     }
     pub(super) async fn seed(&self, row: Seed<'_>) -> TestResult {
         let result=sqlx::query("INSERT INTO main.point(id,device_id,name,key,type,data_type,access_mode,unit,min_value,max_value,transform_data_type,transform_scale,transform_offset,transform_negate,driver_config) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -178,13 +175,13 @@ impl Fixture {
         .await?;
         Ok(())
     }
+    pub(super) fn reader(&self) -> Arc<dyn TopologyReader> {
+        self.repository.topology_reader()
+    }
+
     pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
-        let database = db.close().await;
-        let joined = native.shutdown().await;
-        database?;
-        joined?;
-        assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
+        self.repository.close().await?;
+        assert_eq!(self.rows.used_bytes(), ByteBudget::control_bytes()?);
         Ok(())
     }
 }

@@ -1,8 +1,8 @@
 //! Registered read-only interrogation and one canonical native request conversion.
 
 use crate::handle::Iec104Handle;
+use ng_gateway_models::artifact_platform::BinaryOsType;
 use ng_gateway_sdk::{
-    bin_inspect::BinaryOsType,
     capability::{Context, Definition, Reply, ResourcePermission},
     error::{DriverError, DriverResult},
 };

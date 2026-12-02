@@ -1,7 +1,6 @@
 //! Bounded immutable role grants, keyed by stable SQL identity and explicit namespace.
 use chrono::Utc;
-use ng_gateway_error::auth::AuthError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     authentication::{AuthorizationDecision, Permission},
     domain::{
         auth_session::{AuthorizationSnapshot, AuthorizationUser},
@@ -9,6 +8,7 @@ use ng_gateway_models::{
             authorization_policy::AuthorizationPolicyQuotaSnapshot, QuotaAmount, QuotaUsage,
         },
     },
+    error::auth::AuthError,
     rbac::SYSTEM_ADMIN_ROLE_CODE,
     settings::AuthorizationPolicyQuotaLimits,
 };
@@ -214,7 +214,7 @@ impl PolicyQuota {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_models::domain::auth_session::{AuthorizationPolicy, AuthorizationRole};
+    use ng_gateway_domain::domain::auth_session::{AuthorizationPolicy, AuthorizationRole};
 
     #[test]
     fn role_membership_generation_and_permission_namespaces_are_independent(

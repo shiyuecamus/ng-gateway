@@ -1,7 +1,6 @@
 //! Context-free observed primitive conversion at the actual protocol/business boundary.
 
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::enums::common::DataType;
+use ng_gateway_domain::{enums::common::DataType, error::engineering::EngineeringError};
 use ng_proto_iec61850::engineering::MmsScalar;
 
 /// Native observed facts are converted without inventing declared CDC semantics.

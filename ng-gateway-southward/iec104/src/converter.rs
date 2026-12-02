@@ -267,11 +267,9 @@ mod address_tests {
 #[cfg(test)]
 mod runtime_type_admission_tests {
     use super::*;
+    use ng_gateway_models::value::data_type::DataType;
     use ng_gateway_sdk::{
-        southward::{
-            model::Parameter,
-            types::{DataPointType, DataType},
-        },
+        southward::{model::Parameter, types::DataPointType},
         transform::Transform,
         ui_schema::{Node, UiDataType},
     };

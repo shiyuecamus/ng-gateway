@@ -1,25 +1,30 @@
+use ng_gateway_models::{
+    sample::PointSample,
+    value::{data_type::DataType, NGValue},
+};
+use ng_gateway_northward_codec::{
+    downlink::{
+        AckPolicy, DownlinkKind, DownlinkMessageMeta, DownlinkPayloadConfig, DownlinkRouteTable,
+        EventDownlink, FailurePolicy, MappedDownlinkFilterConfig,
+    },
+    payload::{
+        build_context, encode_uplink_payload, MappedJsonConfig, PayloadBuffer, UplinkEventKind,
+        UplinkPayloadConfig,
+    },
+};
 use ng_gateway_sdk::{
     northward::{
-        downlink::{
-            AckPolicy, DownlinkKind, DownlinkMessageMeta, DownlinkPayloadConfig,
-            DownlinkRouteTable, EventDownlink, FailurePolicy, MappedDownlinkFilterConfig,
-        },
         model::{PointMeta, TelemetryData},
-        payload::{
-            build_context, encode_uplink_payload, MappedJsonConfig, PayloadBuffer, UplinkEventKind,
-            UplinkPayloadConfig,
-        },
         runtime_api::NorthwardRuntimeApi,
         NorthwardData, NorthwardEvent,
     },
-    sample::PointSample,
-    southward::types::{AccessMode, DataPointType, DataType},
+    southward::types::{AccessMode, DataPointType},
     transform::Transform,
-    value::NGValue,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[path = "support/common.rs"]
 mod common;
 use common::MockRuntime;
 
@@ -82,7 +87,7 @@ fn test_uplink_mapped_json() {
         UplinkEventKind::Telemetry,
         &data,
         &(Arc::clone(&runtime) as Arc<dyn NorthwardRuntimeApi>),
-        ng_gateway_sdk::northward::mapping::control::MappingControl::default(),
+        ng_gateway_northward_codec::mapping::control::MappingControl::default(),
     )
     .expect("failed to build context");
 
@@ -140,8 +145,8 @@ fn test_downlink_mapped_json() {
         ack_policy: AckPolicy::OnSuccess,
         failure_policy: FailurePolicy::Drop,
     };
-    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(1024 * 1024)
-        .expect("test downlink budget");
+    let budget =
+        ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
     let table = DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &route)], &budget)
         .expect("compile configured route")
         .expect("enabled configured route");
@@ -176,7 +181,7 @@ fn test_downlink_mapped_json() {
         .decode(
             &meta,
             &input_bytes,
-            &ng_gateway_sdk::northward::mapping::control::MappingControl::default(),
+            &ng_gateway_northward_codec::mapping::control::MappingControl::default(),
         )
         .expect("decode failed")
         .expect("filter should match");
@@ -193,7 +198,7 @@ fn test_downlink_mapped_json() {
 }
 
 #[test]
-fn test_downlink_mapped_json_with_filter() {
+fn filtered_mapped_downlink() {
     // 1. Setup Filtered Route
     let mut mapping = MappedJsonConfig::new();
     mapping.insert("requestId".to_string(), "rid".to_string());
@@ -217,8 +222,8 @@ fn test_downlink_mapped_json_with_filter() {
         ack_policy: AckPolicy::OnSuccess,
         failure_policy: FailurePolicy::Drop,
     };
-    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(1024 * 1024)
-        .expect("test downlink budget");
+    let budget =
+        ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
     let table = DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &route)], &budget)
         .expect("compile configured route")
         .expect("enabled configured route");
@@ -247,7 +252,7 @@ fn test_downlink_mapped_json_with_filter() {
         .decode(
             &meta,
             &match_bytes,
-            &ng_gateway_sdk::northward::mapping::control::MappingControl::default(),
+            &ng_gateway_northward_codec::mapping::control::MappingControl::default(),
         )
         .expect("decode failed")
         .expect("should match");
@@ -270,7 +275,7 @@ fn test_downlink_mapped_json_with_filter() {
         .decode(
             &meta,
             &mismatch_bytes,
-            &ng_gateway_sdk::northward::mapping::control::MappingControl::default(),
+            &ng_gateway_northward_codec::mapping::control::MappingControl::default(),
         )
         .expect("decode shouldn't fail");
     assert!(result.is_none(), "should be ignored due to filter");
@@ -301,8 +306,8 @@ fn mapped_downlink_wide_values_require_declared_type_and_decimal_strings(
         ack_policy: AckPolicy::OnSuccess,
         failure_policy: FailurePolicy::Drop,
     };
-    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(1024 * 1024)
-        .expect("test downlink budget");
+    let budget =
+        ng_gateway_sdk::admission::ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
     let table = DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &route)], &budget)
         .expect("compile configured route")
         .expect("enabled configured route");
@@ -321,7 +326,7 @@ fn mapped_downlink_wide_values_require_declared_type_and_decimal_strings(
         let Some(NorthwardEvent::WritePoint(decoded)) = route.decode(
             &meta,
             &serde_json::to_vec(&wire)?,
-            &ng_gateway_sdk::northward::mapping::control::MappingControl::default(),
+            &ng_gateway_northward_codec::mapping::control::MappingControl::default(),
         )?
         else {
             return Err("missing declared typed write event".into());
@@ -333,7 +338,7 @@ fn mapped_downlink_wide_values_require_declared_type_and_decimal_strings(
         .decode(
             &meta,
             &serde_json::to_vec(&old_number)?,
-            &ng_gateway_sdk::northward::mapping::control::MappingControl::default()
+            &ng_gateway_northward_codec::mapping::control::MappingControl::default()
         )
         .is_err());
     let untyped = json!({"requestId":"correlation-3","idempotencyKey":"intent-3","pointId":7,"value":"18446744073709551615","timestamp":chrono::Utc::now()});
@@ -341,7 +346,7 @@ fn mapped_downlink_wide_values_require_declared_type_and_decimal_strings(
         .decode(
             &meta,
             &serde_json::to_vec(&untyped)?,
-            &ng_gateway_sdk::northward::mapping::control::MappingControl::default()
+            &ng_gateway_northward_codec::mapping::control::MappingControl::default()
         )
         .is_err());
     Ok(())

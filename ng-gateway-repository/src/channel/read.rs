@@ -1,21 +1,31 @@
 //! Channel read snapshots; database rows never escape through the Web API.
 
-use futures_util::StreamExt;
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{
-    domain::{
-        channel::ChannelPageParams,
-        common::{SortOrder, SortParams},
-        configuration::ConfigurationState,
-    },
-    enums::common::{CollectionType, ReportType, Status},
+use crate::persistence::{
+    configuration_state::ConfigurationState,
+    integer_enum::{CollectionType, ReportType, Status},
 };
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use ng_gateway_domain::{
+    domain::{
+        channel::ChannelPageQuery,
+        common::{SortOrder, SortParams},
+    },
+    error::storage::StorageError,
+    ports::{
+        channel_read::{
+            ChannelFields, ChannelRowView, ChannelRows, ConfigurationFields, PublicationFields,
+        },
+        topology::{TopologyJsonDecoder, TopologyJsonError, TopologyPageBounds, TopologyReadError},
+    },
+};
+use ng_gateway_models::query::PageWindowError;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
 };
+use ng_gateway_sdk::southward::model::ConnectionPolicy;
 use sea_orm::{
-    prelude::DateTimeUtc,
     sqlx::{
         self,
         sqlite::{SqliteArguments, SqliteRow},
@@ -24,36 +34,37 @@ use sea_orm::{
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError,
 };
-use std::mem::size_of;
+use serde_json::Value;
+use std::{mem::size_of, ops::ControlFlow};
 
 /// Capacity failures remain distinct from corrupt persisted data and invalid paging.
 #[derive(Debug, thiserror::Error)]
-pub enum ReadError {
+pub(crate) enum ReadError {
     /// Preserve database acquisition, decoding and persisted-domain failures.
     #[error(transparent)]
     Storage(#[from] StorageError),
     /// The original receiving domain or a fallible receiving allocation refused growth.
     #[error("channel page receiving capacity exhausted")]
     Capacity,
-    /// Required paging values are absent, zero, or have an unrepresentable SQLite offset.
-    #[error("page and pageSize must be positive and their offset must fit SQLite")]
-    InvalidPage,
+    /// The observed count cannot be represented by the page metadata.
+    #[error(transparent)]
+    PageCount(#[from] PageWindowError),
 }
 
 impl From<DbErr> for ReadError {
     fn from(error: DbErr) -> Self {
-        Self::Storage(error.into())
+        Self::Storage(StorageError::database(error))
     }
 }
 
 impl ReadError {
     /// Match ChannelConfigurationRepository::list's original outer error adaptation.
-    pub fn configuration(error: DbErr) -> Self {
+    fn configuration(error: impl std::fmt::Display) -> Self {
         DbErr::Custom(error.to_string()).into()
     }
 
     /// Apply the original configuration error wrapper without changing capacity failures.
-    pub fn configuration_phase(self) -> Self {
+    fn configuration_phase(self) -> Self {
         match self {
             Self::Storage(StorageError::DBError(error)) => Self::configuration(error),
             other => other,
@@ -61,23 +72,27 @@ impl ReadError {
     }
 
     /// Publication repository failures originally pass through NGError then DbErr::Custom.
-    pub fn publication_phase(self) -> Self {
+    fn publication_phase(self) -> Self {
         match self {
-            Self::Storage(StorageError::DBError(DbErr::Custom(message))) => {
-                DbErr::Custom(message).into()
+            Self::Storage(StorageError::DBError(error))
+                if matches!(error.downcast_ref::<DbErr>(), Some(DbErr::Custom(_))) =>
+            {
+                Self::Storage(StorageError::DBError(error))
             }
             Self::Storage(error) => {
-                DbErr::Custom(ng_gateway_error::NGError::from(error).to_string()).into()
+                DbErr::Custom(ng_gateway_domain::error::NGError::from(error).to_string()).into()
             }
             other => other,
         }
     }
 
     /// Reproduce the original persisted-publication digest rejection.
-    pub fn invalid_publication_digest() -> Self {
+    fn invalid_publication_digest() -> Self {
         DbErr::Custom(
-            ng_gateway_error::NGError::Error("persisted publication digest is invalid".into())
-                .to_string(),
+            ng_gateway_domain::error::NGError::Error(
+                "persisted publication digest is invalid".into(),
+            )
+            .to_string(),
         )
         .into()
     }
@@ -125,7 +140,7 @@ fn optional_text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a st
 
 /// The two existing JSON columns keep SQL NULL/TEXT checks and native JSON errors.
 #[derive(Clone, Copy)]
-pub enum ChannelJson {
+enum ChannelJson {
     /// Persisted policy JSON, decoded through Value before ConnectionPolicy validation.
     ConnectionPolicy,
     /// Opaque driver configuration JSON with native Value number and duplicate-key rules.
@@ -140,16 +155,25 @@ impl ChannelJson {
         }
     }
 
-    /// Preserve the storage decode error category without exposing a SQLx type to Web.
-    pub fn decode_error(self, error: serde_json::Error) -> StorageError {
-        DbErr::Query(RuntimeErr::SqlxError(
-            sqlx::Error::ColumnDecode {
-                index: format!("{:?}", self.column()),
-                source: Box::new(error),
+    fn decode(
+        self,
+        row: &QueryResult,
+        decode: &mut TopologyJsonDecoder<'_>,
+    ) -> Result<Value, TopologyReadError> {
+        let bytes = self.borrow(row)?;
+        decode(bytes).map_err(|error| match error {
+            TopologyJsonError::Capacity => TopologyReadError::Capacity,
+            TopologyJsonError::Decode(error) => {
+                StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
+                    sqlx::Error::ColumnDecode {
+                        index: format!("{:?}", self.column()),
+                        source: Box::new(error),
+                    }
+                    .into(),
+                )))
+                .into()
             }
-            .into(),
-        ))
-        .into()
+        })
     }
 
     fn borrow(self, row: &QueryResult) -> Result<&[u8], ReadError> {
@@ -172,118 +196,73 @@ impl ChannelJson {
 }
 
 /// A borrowed row is valid only while the snapshot retains its native SQLite lease.
-pub struct ChannelRow<'a>(&'a QueryResult);
+struct ChannelRow<'a>(&'a QueryResult);
 
-/// Fixed channel fields and borrowed text from the original selected row.
-pub struct ChannelFields<'a> {
-    /// Persisted channel identity.
-    pub id: i32,
-    /// Channel name; any receiving copy must be admitted before allocation.
-    pub name: &'a str,
-    /// Persisted driver identity.
-    pub driver_id: i32,
-    /// Required driver type/version projection from the original left join.
-    pub driver_type: &'a str,
-    /// Collection mode decoded through the existing ActiveEnum mapping.
-    pub collection_type: CollectionType,
-    /// Nullable persisted collection period, without a fabricated default.
-    pub period: Option<u32>,
-    /// Reporting mode decoded through the existing ActiveEnum mapping.
-    pub report_type: ReportType,
-    /// Persisted enabled/disabled state.
-    pub status: Status,
+impl ChannelRowView for ChannelRow<'_> {
+    fn connection_policy(
+        &self,
+        decode: &mut TopologyJsonDecoder<'_>,
+    ) -> Result<ConnectionPolicy, TopologyReadError> {
+        let value = ChannelJson::ConnectionPolicy.decode(self.0, decode)?;
+        let policy: ConnectionPolicy = serde_json::from_value(value)
+            .map_err(|error| StorageError::database(DbErr::Json(error.to_string())))?;
+        policy
+            .validate()
+            .map_err(|error| StorageError::database(DbErr::Type(error.to_string())))?;
+        Ok(policy)
+    }
+
+    fn driver_config(
+        &self,
+        decode: &mut TopologyJsonDecoder<'_>,
+    ) -> Result<Value, TopologyReadError> {
+        ChannelJson::DriverConfig.decode(self.0, decode)
+    }
+
+    fn fields(&self) -> Result<ChannelFields<'_>, TopologyReadError> {
+        self.fixed_fields().map_err(TopologyReadError::from)
+    }
 }
 
 impl ChannelRow<'_> {
-    /// ConnectionPolicy is decoded before the other original ChannelInfo columns.
-    pub fn policy_json(&self) -> Result<&[u8], ReadError> {
-        ChannelJson::ConnectionPolicy.borrow(self.0)
-    }
-    /// Borrow the required driver JSON bytes after the original SQL type/NULL checks.
-    pub fn driver_json(&self) -> Result<&[u8], ReadError> {
-        ChannelJson::DriverConfig.borrow(self.0)
-    }
-    /// Preserve Value's duplicate-key behavior before the existing typed policy validation.
-    pub fn policy(
-        &self,
-        value: serde_json::Value,
-    ) -> Result<ng_gateway_sdk::southward::model::ConnectionPolicy, StorageError> {
-        let policy: ng_gateway_sdk::southward::model::ConnectionPolicy =
-            serde_json::from_value(value).map_err(|error| DbErr::Json(error.to_string()))?;
-        policy
-            .validate()
-            .map_err(|error| DbErr::Type(error.to_string()))?;
-        Ok(policy)
-    }
-    /// Decode fixed fields and borrow text after this row's policy has been validated.
-    pub fn fields(&self) -> Result<ChannelFields<'_>, ReadError> {
+    fn fixed_fields(&self) -> Result<ChannelFields<'_>, ReadError> {
         Ok(ChannelFields {
             id: self.0.try_get("", "id")?,
             name: text(self.0, "name")?,
             driver_id: self.0.try_get("", "driver_id")?,
             driver_type: text(self.0, "driver_type")?,
-            collection_type: self.0.try_get("", "collection_type")?,
+            collection_type: self
+                .0
+                .try_get::<CollectionType>("", "collection_type")?
+                .into(),
             period: self.0.try_get("", "period")?,
-            report_type: self.0.try_get("", "report_type")?,
-            status: self.0.try_get("", "status")?,
+            report_type: self.0.try_get::<ReportType>("", "report_type")?.into(),
+            status: self.0.try_get::<Status>("", "status")?.into(),
         })
     }
 }
 
-/// Decoded configuration fields; model-level validation remains a later whole-result phase.
-pub struct ConfigurationFields<'a> {
-    /// Channel owning the configuration row.
-    pub channel_id: i32,
-    /// Original signed revision, retained for canonical positive-revision validation.
-    pub desired_revision: i64,
-    /// Nullable original applied revision, without string coercion.
-    pub applied_revision: Option<i64>,
-    /// Original state enum; cross-field invariants have not yet been validated.
-    pub state: ConfigurationState,
-    /// Borrowed diagnostic; a receiving String copy requires admission.
-    pub last_error: Option<&'a str>,
-    /// Persisted configuration update timestamp.
-    pub updated_at: DateTimeUtc,
-}
-
 /// A view into one retained configuration batch, valid until the next mutable phase call.
-pub struct ConfigurationRow<'a>(&'a QueryResult);
-impl ConfigurationRow<'_> {
+struct ConfigurationRow<'a>(&'a QueryResult);
+impl<'a> ConfigurationRow<'a> {
     /// Decode fields only; validate all models after every configuration batch is received.
-    pub fn fields(&self) -> Result<ConfigurationFields<'_>, ReadError> {
+    fn fields(&self) -> Result<ConfigurationFields<&'a str>, ReadError> {
         Ok(ConfigurationFields {
             channel_id: self.0.try_get("", "channel_id")?,
             desired_revision: self.0.try_get("", "desired_revision")?,
             applied_revision: self.0.try_get("", "applied_revision")?,
-            state: self.0.try_get("", "state")?,
+            state: self.0.try_get::<ConfigurationState>("", "state")?.into(),
             last_error: optional_text(self.0, "last_error")?,
             updated_at: self.0.try_get("", "updated_at")?,
         })
     }
 }
 
-/// Publication provenance fields from one native row, without historical request bodies.
-pub struct PublicationFields<'a> {
-    /// Channel owning the publication.
-    pub channel_id: i32,
-    /// Original signed desired revision, to be formatted only after String admission.
-    pub desired_revision: i64,
-    /// Original nullable base revision; this projection adds no new positivity rule.
-    pub base_revision: Option<i64>,
-    /// Parsed original source digest.
-    pub source_digest: ng_gateway_sdk::engineering::AssetDigest,
-    /// Parsed original preview digest.
-    pub preview_digest: ng_gateway_sdk::engineering::AssetDigest,
-    /// Borrowed publishing principal text.
-    pub published_by: &'a str,
-    /// Persisted publication timestamp.
-    pub created_at: DateTimeUtc,
-}
 /// A view into a retained publication batch, valid only while its row remains borrowed.
-pub struct PublicationRow<'a>(&'a QueryResult);
-impl PublicationRow<'_> {
+struct PublicationRow<'a>(&'a QueryResult);
+impl<'a> PublicationRow<'a> {
     /// Decode original revision types and digests before borrowing the remaining metadata.
-    pub fn fields(&self) -> Result<PublicationFields<'_>, ReadError> {
+    fn fields(&self) -> Result<PublicationFields<'a>, ReadError> {
         let desired_revision: i64 = self.0.try_get("", "desired_revision")?;
         let base_revision: Option<i64> = self.0.try_get("", "base_revision")?;
         Ok(PublicationFields {
@@ -302,26 +281,13 @@ impl PublicationRow<'_> {
     }
 }
 
-/// Paging metadata belongs only to the paginated read, never to list/detail queries.
-#[derive(Clone, Copy)]
-pub struct PageBounds {
-    /// Count from the original name/status filter, before selected rows are read.
-    pub total: u64,
-    /// Original page-count calculation for the requested page size.
-    pub pages: u32,
-    /// Validated one-based requested page.
-    pub page: u32,
-    /// Requested page size; receiving arrays grow only from actual rows.
-    pub page_size: u32,
-}
-
 /// Native rows and every receiving array retain their original owners across phases.
 ///
 /// Decode every `rows()` entry first, then call `finish_channels()`. Receive and decode
 /// all configuration batches before validating models and constructing views. Only then
 /// receive publication batches, decoding each batch before requesting the next one.
 /// Missing-configuration and desired-revision matching belong after those phases.
-pub struct ChannelSnapshot {
+pub(crate) struct ChannelSnapshot {
     rows: Buffer<QueryResult>,
     channel_ids: Buffer<i32>,
     configuration_ids: Buffer<i32>,
@@ -331,29 +297,19 @@ pub struct ChannelSnapshot {
     receiving: Shared<DataLease>,
     configuration_offset: usize,
     publication_offset: usize,
-    pagination: Option<PageBounds>,
+    pagination: Option<TopologyPageBounds>,
 }
 
 impl ChannelSnapshot {
     /// Capture only the selected channel rows; configuration/publication remain later phases.
     /// Receiving arrays grow from actual rows under the supplied original byte domain.
-    pub async fn page(
+    pub(crate) async fn page(
         db: DatabaseConnection,
-        params: ChannelPageParams,
+        params: ChannelPageQuery,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
-        let page = params
-            .page
-            .page
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let page_size = params
-            .page
-            .page_size
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let offset = u64::from(page - 1) * u64::from(page_size);
-        let offset = i64::try_from(offset).map_err(|_| ReadError::InvalidPage)?;
+        let window = params.window;
+        let page_size = window.page_size();
         Self::sqlite(&db)?;
         let filter = match (params.name.is_some(), params.status.is_some()) {
             (false, false) => "",
@@ -395,7 +351,7 @@ impl ChannelSnapshot {
             .map_err(sqlx::Error::Encode)
             .map_err(database_error)?;
         arguments
-            .add(offset)
+            .add(window.offset())
             .map_err(sqlx::Error::Encode)
             .map_err(database_error)?;
         let mut rows = Buffer::default();
@@ -410,10 +366,10 @@ impl ChannelSnapshot {
             receiving: receiving.clone(),
             configuration_offset: 0,
             publication_offset: 0,
-            pagination: Some(PageBounds {
+            pagination: Some(TopologyPageBounds {
                 total,
-                pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-                page,
+                pages: window.page_count(total)?,
+                page: window.page(),
                 page_size,
             }),
         })
@@ -421,7 +377,7 @@ impl ChannelSnapshot {
 
     /// Read every channel with the original list default of name ASC, then id ASC.
     /// Unknown sort fields ignore direction and retain that same default ordering.
-    pub async fn list(
+    pub(crate) async fn list(
         db: DatabaseConnection,
         sort: SortParams,
         receiving: &Shared<DataLease>,
@@ -449,7 +405,7 @@ impl ChannelSnapshot {
 
     /// Read one original channel row; absence is distinct from later missing configuration.
     /// All selected JSON and enrichment validation remains in the receiving phases.
-    pub async fn detail(
+    pub(crate) async fn detail(
         db: DatabaseConnection,
         id: i32,
         receiving: &Shared<DataLease>,
@@ -477,11 +433,6 @@ impl ChannelSnapshot {
             return Ok(None);
         }
         Ok(Some(Self::selected(db, rows, receiving)))
-    }
-
-    /// Return the original page metadata only for the paginated entry point.
-    pub fn pagination(&self) -> Option<PageBounds> {
-        self.pagination
     }
 
     fn sqlite(db: &DatabaseConnection) -> Result<(), ReadError> {
@@ -518,21 +469,8 @@ impl ChannelSnapshot {
         }
     }
 
-    /// Borrow channel rows before `finish_channels()` retires their native storage.
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = ChannelRow<'_>> {
-        self.rows.iter().map(ChannelRow)
-    }
-    /// Borrow only the batch most recently received by `next_configurations()`.
-    pub fn configurations(&self) -> impl ExactSizeIterator<Item = ConfigurationRow<'_>> {
-        self.configurations.iter().map(ConfigurationRow)
-    }
-    /// Borrow only the batch most recently received by `next_publications()`.
-    pub fn publications(&self) -> impl ExactSizeIterator<Item = PublicationRow<'_>> {
-        self.publications.iter().map(PublicationRow)
-    }
-
     /// Call only after every selected channel DTO has decoded; retain IDs and retire raw JSON rows.
-    pub fn finish_channels(&mut self) -> Result<(), ReadError> {
+    fn finish_channel_rows(&mut self) -> Result<(), ReadError> {
         if self.rows.is_empty() {
             return Ok(());
         }
@@ -551,7 +489,7 @@ impl ChannelSnapshot {
 
     /// Preserve sorted/deduplicated 500-ID configuration batches, without a pageSize allocation.
     /// Call after `finish_channels()`; `false` ends this phase and retires its last raw batch.
-    pub async fn next_configurations(&mut self) -> Result<bool, ReadError> {
+    async fn read_configuration_batch(&mut self) -> Result<bool, ReadError> {
         if self.configuration_ids.is_empty() && !self.channel_ids.is_empty() {
             for id in self.channel_ids.iter().copied() {
                 Self::push(&mut self.configuration_ids, self.receiving.budget(), id)?;
@@ -585,7 +523,7 @@ impl ChannelSnapshot {
 
     /// Read original-order 512-ID publication batches only after all configurations validate.
     /// Decode each returned batch before advancing; `false` retires the final raw batch.
-    pub async fn next_publications(&mut self) -> Result<bool, ReadError> {
+    async fn read_publication_batch(&mut self) -> Result<bool, ReadError> {
         self.publications = Buffer::default();
         if self.publication_offset >= self.channel_ids.len() {
             return Ok(false);
@@ -611,7 +549,7 @@ impl ChannelSnapshot {
     }
 
     fn filters(
-        params: &ChannelPageParams,
+        params: &ChannelPageQuery,
         original: &ByteBudget,
     ) -> Result<SqliteArguments, ReadError> {
         let owner = Shared::try_new(original, || {
@@ -748,5 +686,84 @@ impl ChannelSnapshot {
             )));
         }
         Ok(())
+    }
+}
+
+#[async_trait(?Send)]
+impl ChannelRows for ChannelSnapshot {
+    fn pagination(&self) -> Option<TopologyPageBounds> {
+        self.pagination
+    }
+
+    fn visit_channels(&self, inspect: &mut dyn FnMut(&dyn ChannelRowView) -> ControlFlow<()>) {
+        for row in self.rows.iter() {
+            if inspect(&ChannelRow(row)).is_break() {
+                break;
+            }
+        }
+    }
+
+    fn finish_channels(&mut self) -> Result<(), TopologyReadError> {
+        self.finish_channel_rows().map_err(TopologyReadError::from)
+    }
+
+    async fn next_configurations(&mut self) -> Result<bool, TopologyReadError> {
+        self.read_configuration_batch()
+            .await
+            .map_err(|error| error.configuration_phase().into())
+    }
+
+    fn configuration_at(
+        &self,
+        index: usize,
+    ) -> Option<Result<ConfigurationFields<&str>, TopologyReadError>> {
+        let row = self.configurations.get(index)?;
+        Some(
+            ConfigurationRow(row)
+                .fields()
+                .map_err(|error| error.configuration_phase().into()),
+        )
+    }
+
+    fn validate_configuration(
+        &self,
+        configuration: &ConfigurationFields<String>,
+    ) -> Result<(), TopologyReadError> {
+        configuration
+            .state
+            .validate_stored(
+                configuration.desired_revision,
+                configuration.applied_revision,
+                configuration.last_error.as_deref(),
+            )
+            .map_err(|error| ReadError::configuration(DbErr::Type(error.to_string())).into())
+    }
+
+    async fn next_publications(&mut self) -> Result<bool, TopologyReadError> {
+        self.read_publication_batch()
+            .await
+            .map_err(|error| error.publication_phase().into())
+    }
+
+    fn publication_at(
+        &self,
+        index: usize,
+    ) -> Option<Result<PublicationFields<'_>, TopologyReadError>> {
+        let row = self.publications.get(index)?;
+        Some(
+            PublicationRow(row)
+                .fields()
+                .map_err(|error| error.publication_phase().into()),
+        )
+    }
+}
+
+impl From<ReadError> for TopologyReadError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Storage(error) => Self::Storage(error),
+            ReadError::Capacity => Self::Capacity,
+            ReadError::PageCount(error) => Self::PageCount(error),
+        }
     }
 }

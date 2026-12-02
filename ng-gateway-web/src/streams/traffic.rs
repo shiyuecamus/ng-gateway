@@ -1,7 +1,7 @@
 //! Measure the original connection's traffic admission and ACK lifecycle.
 
 use super::{record_peak, record_refusal};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         websocket_traffic::WebSocketTrafficQuotaSnapshot, QuotaAmount, QuotaUsage,
     },

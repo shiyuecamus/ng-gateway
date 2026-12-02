@@ -2,7 +2,7 @@
 
 use super::*;
 use actix_web::{web, App, HttpResponse, HttpServer};
-use ng_gateway_models::settings::Web;
+use ng_gateway_domain::settings::Web;
 use std::{
     collections::HashSet,
     sync::{Condvar, OnceLock},

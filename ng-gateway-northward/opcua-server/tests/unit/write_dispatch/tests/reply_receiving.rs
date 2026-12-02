@@ -1,7 +1,6 @@
 //! Pure reply receiving ownership; no control execution or Session is started.
 
 use super::*;
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -89,7 +88,7 @@ fn received_reply_mapping_and_fixed_failures_keep_receipts_without_control_execu
         // start a server, enqueue a command or establish a Session.
         let (dispatcher, _events, _node, _incarnation) =
             fixture(DataType::Boolean, 1, 16, Transform::default())?;
-        let original = dispatcher.node_cache.allocation_budget().clone();
+        let original = ByteBudget::try_new(1024 * 1024)?;
         let baseline = original.used_bytes();
         let request_id = "pure-reply-target".to_owned();
         let receiving = response_credit(&original, &request_id, ["device", "value"]);
@@ -140,14 +139,14 @@ fn received_reply_mapping_and_fixed_failures_keep_receipts_without_control_execu
             .reserve(original.limit() - original.used_bytes())
             .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
         let refused = dispatcher
-            .on_write_point_response(Arc::clone(&data))
+            .on_write_point_response(Arc::clone(&data).into())
             .err()
             .ok_or("full received-error domain unexpectedly admitted a message")?;
         assert!(matches!(refused, NorthwardError::MemoryAdmission { .. }));
         drop(refused);
         drop(pressure);
         let error = dispatcher
-            .on_write_point_response(data)
+            .on_write_point_response(data.into())
             .err()
             .ok_or("fixed received failure was not returned")?;
         assert!(matches!(&error, NorthwardError::ReceivedGatewayError(_)));

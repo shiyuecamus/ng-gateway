@@ -7,11 +7,11 @@ use crate::{
 };
 use chrono::Utc;
 use futures::{stream::FuturesUnordered, StreamExt};
+use ng_gateway_models::value::NGValue;
 use ng_gateway_sdk::{
     collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
     error::{DriverError, DriverResult},
     southward::{CollectItem, RuntimePoint},
-    value::NGValue,
 };
 use opcua_client::{services::Read, UARequest};
 use opcua_types::{constants::MAX_ARRAY_LENGTH, NodeId, ReadValueId, TimestampsToReturn};

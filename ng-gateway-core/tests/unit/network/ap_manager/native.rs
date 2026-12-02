@@ -1,11 +1,15 @@
 //! Actual bounded systemd jobs and original-authority recovery against an independent private Gio peer.
 
 use super::*;
-use crate::network::platform::bus::NativeBus;
-use crate::request_input_fixture::{revocable_input, InputControl};
-use ng_gateway_models::{lifecycle::StartupContext, settings::NetworkBusSettings};
-use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_runtime::cancellation::{Authority, Cancellation};
+use crate::{
+    network::platform::bus::NativeBus,
+    request_input_fixture::{revocable_input, InputControl},
+};
+use ng_gateway_domain::{lifecycle::StartupContext, settings::NetworkBusSettings};
+use ng_gateway_runtime::{
+    admission::ByteBudget,
+    cancellation::{Authority, Cancellation},
+};
 use std::{env, error::Error, fs, num::NonZeroUsize, time::Duration};
 use tempfile::TempDir;
 use zbus::Address;

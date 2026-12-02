@@ -1,0 +1,38 @@
+[package]
+name = "ng-gateway-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Host-owned inspection, admission and retention of native Gateway images"
+
+[features]
+phase01-observation = []
+
+[dependencies]
+ng-gateway-domain.workspace = true
+ng-gateway-models.workspace = true
+ng-gateway-plugin-runtime.workspace = true
+ng-gateway-plugin-wire.workspace = true
+ng-gateway-runtime.workspace = true
+ng-gateway-sdk.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+goblin = "0.10.7"
+hex.workspace = true
+libc.workspace = true
+libloading = "0.9.0"
+maitake-sync.workspace = true
+once_cell.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.1"
+tempfile = "3.27.0"
+thiserror.workspace = true
+tokio = { version = "1.53.3", features = ["full", "tracing"] }
+tracing.workspace = true
+uuid = { version = "1.28.0", features = ["v4"] }
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../tests/support"

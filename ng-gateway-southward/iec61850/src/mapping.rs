@@ -4,16 +4,17 @@ use crate::{
     model::Point,
 };
 use chrono::{DateTime, Utc};
-use ng_gateway_sdk::sample::time::SourceTimeStatus;
+use ng_gateway_models::{
+    sample::{
+        time::SourceTimeStatus, Freshness, PointSample, QualityValidity, RawQuality, SampleOrigin,
+        SourceQuality, TimeQuality,
+    },
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
-    sample::{
-        Freshness, PointSample, QualityValidity, RawQuality, SampleOrigin, SourceQuality,
-        TimeQuality,
-    },
-    southward::{codec::ValueCodec, types::DataType},
-    value::NGValue,
+    southward::codec::ValueCodec,
 };
 use ng_proto_iec61850::{
     asn1::BitStringValue,
@@ -493,7 +494,7 @@ pub(crate) fn scalar(value: &Data<'_>, typ: DataType) -> DriverResult<NGValue> {
             NGValue::Float64(f64::from_bits(*v))
         }
         (Data::OctetString(v), DataType::Binary) => {
-            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(&v[..]))
+            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(&v[..]))
         }
         (Data::BitString(v), DataType::Binary) => {
             let bits = v
@@ -505,10 +506,10 @@ pub(crate) fn scalar(value: &Data<'_>, typ: DataType) -> DriverResult<NGValue> {
             NGValue::Binary(bytes.into())
         }
         (Data::BinaryTime(BinaryTime::TimeOnly(v)), DataType::Binary) => {
-            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(v))
+            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(v))
         }
         (Data::BinaryTime(BinaryTime::TimeAndDate(v)), DataType::Binary) => {
-            NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(v))
+            NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(v))
         }
         (Data::VisibleString(v) | Data::MmsString(v), DataType::String) => {
             NGValue::String(Arc::from(v.as_ref()))

@@ -1,11 +1,11 @@
 //! Strict projection of native measurement values; exactly one configured SDK Transform.
 
 use crate::points::PointMeta;
+use ng_gateway_models::value::NGValue;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::codec::ValueCodec,
     transform::Transform,
-    value::NGValue,
 };
 use std::sync::Arc;
 
@@ -41,10 +41,10 @@ impl Value<'_> {
                 ))
             }
             Self::Octets(bytes) => match meta.wire_data_type() {
-                ng_gateway_sdk::southward::types::DataType::Binary => {
-                    NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(*bytes))
+                ng_gateway_models::value::data_type::DataType::Binary => {
+                    NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(*bytes))
                 }
-                ng_gateway_sdk::southward::types::DataType::String => {
+                ng_gateway_models::value::data_type::DataType::String => {
                     NGValue::String(Arc::from(std::str::from_utf8(bytes).map_err(|_| {
                         DriverError::CodecError("DNP3 octet string is not UTF-8".into())
                     })?))

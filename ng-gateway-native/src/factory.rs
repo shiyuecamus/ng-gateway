@@ -1,0 +1,407 @@
+//! Host ownership of an opaque factory and its verified original-image release.
+
+use crate::{
+    artifact_abi::ArtifactApi,
+    budget::HostBudgetProvider,
+    capability_manifest::{CapabilityManifest, VisitCapabilities},
+    driver_conversion::{Convert, Converter},
+    driver_properties::{DriverProperties, Project},
+    northward_instance::NorthwardServices,
+    operation::{
+        NativeObject, NativeOperation, OperationCallbacks, OperationInput, OperationOutcome,
+    },
+    plugin_identity::resident::ResidentImage,
+    southward_instance::{SouthwardServices, SouthwardTopology},
+    southward_material::{MaterialRequest, MaterialServices},
+    wire,
+};
+use ng_gateway_domain::{domain::native_artifact::PluginKind, enums::common::SourceType};
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    allocation::{BackingOwner, Shared},
+};
+use ng_gateway_sdk::{
+    ffi::{
+        abi::{
+            NgDriverModelIdentity, NgFactoryBootstrap, NgFactoryHandle, NgFactoryResult,
+            NgNativeObject, NgOperationKey, NG_FACTORY_DEBUG, NG_OBJECT_DRIVER_ACTION,
+            NG_OBJECT_DRIVER_CHANNEL, NG_OBJECT_DRIVER_DEVICE, NG_OBJECT_DRIVER_POINT,
+            NG_OBJECT_PREPARED_MATERIAL, NG_STATUS_INVALID_BUFFER, NG_STATUS_NATIVE_IO,
+            NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
+        },
+        northward_instance::NorthwardIdentity,
+    },
+    southward::model::{ActionModel, ChannelModel, DeviceModel, PointModel},
+};
+use std::{
+    ffi::c_void,
+    io,
+    num::{NonZeroU32, NonZeroU64},
+    ptr::{self, NonNull},
+    sync::Arc,
+};
+use thiserror::Error;
+
+type Release = unsafe extern "C" fn(NgFactoryHandle) -> u32;
+type PreparationBytes =
+    unsafe extern "C" fn(NgFactoryHandle, NgNativeObject, NgNativeObject, *mut u64) -> u32;
+
+pub(crate) struct FactoryCallbacks {
+    pub(crate) create: unsafe extern "C" fn(NgFactoryBootstrap, *mut NgFactoryResult) -> u32,
+    pub(crate) release: Release,
+    pub(crate) visit_capabilities: VisitCapabilities,
+    pub(crate) preparation: Option<PreparationBytes>,
+    pub(crate) project_driver_properties: Option<Project>,
+    pub(crate) convert_driver_model: Option<Convert>,
+    pub(crate) operations: OperationCallbacks,
+}
+
+/// A factory failed admission or reported a terminal native error.
+#[derive(Debug, Error)]
+pub enum FactoryError {
+    #[error("native factory table refused: {0}")]
+    Table(String),
+    #[error("native factory returned status {0}")]
+    Status(u32),
+    /// A configuration rejection retained in the original binding receiver's byte domain.
+    #[error("{0}")]
+    BindingDiagnostic(BackingOwner<String, ByteLease>),
+    #[error("native factory reported an operating system error: {0}")]
+    Io(#[source] io::Error),
+    #[error("native factory returned an inconsistent output")]
+    InvalidOutput,
+}
+
+/// The existing host configuration sent to the corresponding native driver converter.
+pub enum DriverConfiguration<'a> {
+    Channel(&'a ChannelModel),
+    Device(&'a DeviceModel),
+    Point(&'a PointModel),
+    Action(&'a ActionModel),
+}
+
+/// Unique responsibility to release a factory through its creating image.
+pub struct NativeFactory {
+    raw: Option<NonNull<c_void>>,
+    release: Release,
+    visit_capabilities: VisitCapabilities,
+    preparation: Option<PreparationBytes>,
+    project_driver_properties: Option<Project>,
+    convert_driver_model: Option<Convert>,
+    image: Arc<ResidentImage>,
+    original: ByteBudget,
+    operations: OperationCallbacks,
+    kind: PluginKind,
+}
+
+// SAFETY: The ABI creates a thread-safe factory and this unique owner may retire it on any worker.
+unsafe impl Send for NativeFactory {}
+// SAFETY: The immutable handle can only be released after its exclusive owner is consumed.
+unsafe impl Sync for NativeFactory {}
+
+impl NativeFactory {
+    /// Invoke only verified factory operations from this admitted resident image.
+    pub fn create(
+        image: Arc<ResidentImage>,
+        kind: PluginKind,
+        source: SourceType,
+        budget: &HostBudgetProvider,
+        workers: NonZeroU32,
+        debug: bool,
+    ) -> Result<Self, FactoryError> {
+        let callbacks = ArtifactApi::load(&image, kind, source)
+            .and_then(|api| api.factory_callbacks())
+            .map_err(|error| FactoryError::Table(error.to_string()))?;
+        let mut output = NgFactoryResult {
+            handle: ptr::null_mut(),
+            os_error: 0,
+            reserved: 0,
+        };
+        let bootstrap = NgFactoryBootstrap {
+            budget: budget.callbacks(),
+            worker_threads: workers.get(),
+            flags: if debug { NG_FACTORY_DEBUG } else { 0 },
+        };
+        // SAFETY: Both functions were verified in the retained image. The output
+        // is exclusively owned and the host budget remains available for retention.
+        let status = unsafe { (callbacks.create)(bootstrap, &mut output) };
+        let raw = NonNull::new(output.handle);
+        if output.reserved != 0 || (status != NG_STATUS_OK && raw.is_some()) {
+            return Err(FactoryError::InvalidOutput);
+        }
+        match (status, output.os_error, raw) {
+            (NG_STATUS_OK, 0, Some(raw)) => Ok(Self {
+                raw: Some(raw),
+                release: callbacks.release,
+                visit_capabilities: callbacks.visit_capabilities,
+                preparation: callbacks.preparation,
+                project_driver_properties: callbacks.project_driver_properties,
+                convert_driver_model: callbacks.convert_driver_model,
+                image,
+                original: budget.original(),
+                operations: callbacks.operations,
+                kind,
+            }),
+            (NG_STATUS_NATIVE_IO, errno, None) if errno != 0 => {
+                Err(FactoryError::Io(io::Error::from_raw_os_error(errno)))
+            }
+            (code, 0, None) if code != NG_STATUS_OK && code != NG_STATUS_NATIVE_IO => {
+                Err(FactoryError::Status(code))
+            }
+            _ => Err(FactoryError::InvalidOutput),
+        }
+    }
+
+    /// Copy the exact installed factory's observational contracts into the host budget.
+    pub fn capability_manifest(&self) -> Result<CapabilityManifest, FactoryError> {
+        let handle = self.raw.ok_or(FactoryError::InvalidOutput)?;
+        // SAFETY: This borrow retains the factory and its verified image through every visit.
+        unsafe { CapabilityManifest::read(&self.original, handle, self.visit_capabilities) }
+    }
+
+    /// Copy the exact effective model while the issuing image retains its protocol object.
+    pub fn driver_properties(
+        &self,
+        model: &NativeObject,
+        identity: NgDriverModelIdentity,
+        maximum: usize,
+    ) -> Result<DriverProperties, FactoryError> {
+        if !matches!(
+            model.kind(),
+            NG_OBJECT_DRIVER_CHANNEL
+                | NG_OBJECT_DRIVER_DEVICE
+                | NG_OBJECT_DRIVER_POINT
+                | NG_OBJECT_DRIVER_ACTION
+        ) || !model.is_driver_model_of(&self.image, model.kind())
+        {
+            return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+        }
+        let project = self
+            .project_driver_properties
+            .ok_or(FactoryError::InvalidOutput)?;
+        let factory = self.raw.ok_or(FactoryError::InvalidOutput)?;
+        // SAFETY: Both opaque objects and the already verified projection function belong to this image.
+        unsafe {
+            DriverProperties::read(
+                &self.original,
+                project,
+                factory.as_ptr(),
+                model.borrow(),
+                identity,
+                maximum,
+            )
+        }
+    }
+
+    /// Measure the actual requirement and synchronously verify any already prepared material policy.
+    pub fn southward_preparation_bytes(
+        &self,
+        channel: &NativeObject,
+        prepared: Option<&NativeObject>,
+    ) -> Result<usize, FactoryError> {
+        if !channel.is_driver_model_of(&self.image, NG_OBJECT_DRIVER_CHANNEL)
+            || prepared.is_some_and(|value| {
+                !value.is_driver_model_of(&self.image, NG_OBJECT_PREPARED_MATERIAL)
+            })
+        {
+            return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+        }
+        let measure = self.preparation.ok_or(FactoryError::InvalidOutput)?;
+        let factory = self.raw.ok_or(FactoryError::InvalidOutput)?;
+        let mut bytes = 0;
+        // SAFETY: The verified issuing factory and exact channel are retained through this call.
+        let status = unsafe {
+            measure(
+                factory.as_ptr(),
+                channel.borrow(),
+                prepared.map_or_else(NgNativeObject::absent, NativeObject::borrow),
+                &mut bytes,
+            )
+        };
+        if status != NG_STATUS_OK {
+            return Err(FactoryError::Status(status));
+        }
+        usize::try_from(bytes).map_err(|_| FactoryError::InvalidOutput)
+    }
+
+    /// Start exact material preparation or verification in the issuing driver.
+    pub fn start_southward_material(
+        &self,
+        key: NgOperationKey,
+        channel: Shared<NativeObject>,
+        request: MaterialRequest,
+        services: MaterialServices,
+    ) -> Result<NativeOperation, FactoryError> {
+        if self.kind != PluginKind::Southward
+            || !channel.is_driver_model_of(&self.image, NG_OBJECT_DRIVER_CHANNEL)
+            || matches!(&request, MaterialRequest::Verify { material }
+                if !material.is_driver_model_of(&self.image, NG_OBJECT_PREPARED_MATERIAL))
+        {
+            return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+        }
+        let generation = NonZeroU64::new(key.generation)
+            .ok_or(FactoryError::Status(NG_STATUS_INVALID_BUFFER))?;
+        let services = services
+            .bind(&self.original, generation, Arc::clone(&self.image))
+            .map_err(FactoryError::Io)?;
+        self.start_operation(
+            key,
+            OperationInput::Material {
+                channel,
+                request,
+                services,
+            },
+        )
+    }
+
+    /// Submit the existing northward configuration under the original allocation domain.
+    pub fn start_configuration(
+        &self,
+        key: NgOperationKey,
+        input: &serde_json::Value,
+    ) -> Result<NativeOperation, FactoryError> {
+        if self.kind != PluginKind::Northward {
+            return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+        }
+        let bytes = wire::json(&self.original, input).map_err(|error| match error.kind() {
+            io::ErrorKind::OutOfMemory => FactoryError::Status(NG_STATUS_RESOURCE_LIMIT),
+            _ => FactoryError::Io(error),
+        })?;
+        self.start_operation(key, OperationInput::Convert { bytes })
+    }
+
+    /// Run the original pure converter in the caller's admitted validation phase.
+    pub fn convert_driver_model(
+        &self,
+        model: DriverConfiguration<'_>,
+    ) -> Result<OperationOutcome, FactoryError> {
+        let converter = Converter {
+            object: self.raw.ok_or(FactoryError::InvalidOutput)?.as_ptr(),
+            convert: self
+                .convert_driver_model
+                .ok_or(FactoryError::InvalidOutput)?,
+            release: self.operations.release_object,
+            image: &self.image,
+            original: &self.original,
+        };
+        // SAFETY: The retained verified factory and its callbacks all belong to one resident image.
+        unsafe { converter.execute(model) }
+    }
+
+    /// Validate a new northward configuration against the previously installed identity.
+    pub fn validate_configuration_transition(
+        &self,
+        key: NgOperationKey,
+        previous: Shared<NativeObject>,
+        candidate: Shared<NativeObject>,
+    ) -> Result<NativeOperation, FactoryError> {
+        if !matches!(self.kind, PluginKind::Northward)
+            || !previous.is_plugin_config_of(&self.image)
+            || !candidate.is_plugin_config_of(&self.image)
+        {
+            return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+        }
+        self.start_operation(
+            key,
+            OperationInput::ValidateTransition {
+                previous,
+                candidate,
+            },
+        )
+    }
+
+    fn start_operation(
+        &self,
+        key: NgOperationKey,
+        input: OperationInput,
+    ) -> Result<NativeOperation, FactoryError> {
+        let raw = self.raw.ok_or(FactoryError::InvalidOutput)?;
+        NativeOperation::start(
+            Arc::clone(&self.image),
+            self.operations,
+            &self.original,
+            raw,
+            key,
+            input,
+        )
+    }
+
+    /// Construct the driver with original same-image models and the installed channel services.
+    pub fn create_southward_instance(
+        &self,
+        key: NgOperationKey,
+        topology: SouthwardTopology,
+        services: Shared<SouthwardServices>,
+        prepared: Option<Shared<NativeObject>>,
+    ) -> Result<NativeOperation, FactoryError> {
+        if self.kind != PluginKind::Southward
+            || !services.is_admitted_by(&self.original)
+            || prepared.as_ref().is_some_and(|material| {
+                !material.is_driver_model_of(&self.image, NG_OBJECT_PREPARED_MATERIAL)
+            })
+        {
+            return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+        }
+        topology
+            .validate_image(&self.image)
+            .map_err(FactoryError::Status)?;
+        self.start_operation(
+            key,
+            OperationInput::CreateSouthward {
+                topology: Shared::try_new(&self.original, || topology).map_err(FactoryError::Io)?,
+                services,
+                prepared,
+            },
+        )
+    }
+
+    /// Construct a plugin bound to the original app's installed services.
+    pub fn create_northward_instance(
+        &self,
+        key: NgOperationKey,
+        configuration: Shared<NativeObject>,
+        identity: &NorthwardIdentity<&str>,
+        services: Shared<NorthwardServices>,
+    ) -> Result<NativeOperation, FactoryError> {
+        if !matches!(self.kind, PluginKind::Northward)
+            || !configuration.is_plugin_config_of(&self.image)
+            || !services.is_admitted_by(&self.original)
+            || services.app_id <= 0
+        {
+            return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+        }
+        let identity = wire::json(&self.original, identity).map_err(FactoryError::Io)?;
+        self.start_operation(
+            key,
+            OperationInput::CreateNorthward {
+                identity,
+                configuration,
+                services,
+            },
+        )
+    }
+
+    /// Observe the original plugin's terminal release result.
+    pub fn retire(mut self) -> Result<(), FactoryError> {
+        self.release()
+    }
+
+    fn release(&mut self) -> Result<(), FactoryError> {
+        if let Some(raw) = self.raw.take() {
+            // SAFETY: Only this owner releases the issued address, with the image still retained.
+            let status = unsafe { (self.release)(raw.as_ptr()) };
+            if status != NG_STATUS_OK {
+                return Err(FactoryError::Status(status));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NativeFactory {
+    fn drop(&mut self) {
+        if let Err(error) = self.release() {
+            tracing::error!(%error, "native factory release failed");
+        }
+    }
+}

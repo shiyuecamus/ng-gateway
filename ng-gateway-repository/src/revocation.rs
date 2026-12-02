@@ -1,7 +1,11 @@
-//! Atomic complete-CRL admission; the caller retains the transaction and concurrency owner.
+//! Complete CRL transactions on the original installed SQLite pool.
 
+use chrono::Utc;
 use ng_gateway_sdk::revocation::{CrlGeneration, CrlNumber};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, DbErr, Statement};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr, Statement,
+    TransactionTrait,
+};
 use std::collections::BTreeSet;
 
 /// One precise rejection remains distinct from a database/commit fault.
@@ -27,16 +31,19 @@ pub enum Error {
     Corrupt,
 }
 
-/// Durable revocation operations use the host's existing SQLite connection only.
-pub struct RevocationRepository;
+/// The original boot catalog handle for loading and committing the durable revocation floor.
+pub struct RevocationStore {
+    db: DatabaseConnection,
+}
 
-impl RevocationRepository {
+impl RevocationStore {
+    pub(crate) fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
     /// Load a bounded startup snapshot, preserving expired generations as historical floors.
-    pub async fn list<C: ConnectionTrait>(
-        db: &C,
-        maximum: usize,
-    ) -> Result<Vec<CrlGeneration>, Error> {
-        let rows = db.query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+    pub async fn list(&self, maximum: usize) -> Result<Vec<CrlGeneration>, Error> {
+        let rows = self.db.query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
             "SELECT scope,number,fingerprint,this_update,next_update FROM security_crl_generation ORDER BY scope LIMIT ?",
             [i64::try_from(maximum.checked_add(1).ok_or(Error::Capacity)?).map_err(|_| Error::Capacity)?.into()])).await?;
         if rows.len() > maximum {
@@ -64,8 +71,21 @@ impl RevocationRepository {
             .collect()
     }
 
-    /// Validate the entire batch before mutating any row in the caller's transaction.
-    pub async fn admit(
+    /// Validate and persist a complete batch in one transaction before the caller publishes it.
+    pub async fn admit(&self, generations: &[CrlGeneration], maximum: usize) -> Result<(), Error> {
+        let transaction = self.db.begin().await?;
+        if let Err(cause) =
+            Self::admit_in(&transaction, generations, maximum, Utc::now().timestamp()).await
+        {
+            transaction.rollback().await?;
+            return Err(cause);
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    // Validate all candidates before the first row is updated in this transaction.
+    async fn admit_in(
         db: &DatabaseTransaction,
         generations: &[CrlGeneration],
         maximum: usize,

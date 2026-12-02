@@ -42,10 +42,11 @@
 //! - all entries parse cleanly
 //! - the canonical `host:port/path` triplet is unique across the list
 
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::NorthwardError,
     northward::model::PointMeta,
-    southward::types::{AccessMode, DataPointType, DataType},
+    southward::types::{AccessMode, DataPointType},
 };
 use opcua_types::{
     admission::{DecodeScope, Decoded},
@@ -93,30 +94,27 @@ pub mod opcua_data_type {
 }
 
 /// Map a gateway `DataType` to the canonical OPC UA built-in type name.
-#[inline]
 pub fn opcua_data_type_name(data_type: DataType) -> &'static str {
-    use opcua_data_type::*;
     match data_type {
-        DataType::Boolean => BOOLEAN,
-        DataType::Int8 => SBYTE,
-        DataType::UInt8 => BYTE,
-        DataType::Int16 => INT16,
-        DataType::UInt16 => UINT16,
-        DataType::Int32 => INT32,
-        DataType::UInt32 => UINT32,
-        DataType::Int64 => INT64,
-        DataType::Int128 => STRING,
-        DataType::UInt64 => UINT64,
-        DataType::Float32 => FLOAT,
-        DataType::Float64 => DOUBLE,
-        DataType::String => STRING,
-        DataType::Binary => BYTE_STRING,
-        DataType::Timestamp => DATE_TIME,
+        DataType::Boolean => opcua_data_type::BOOLEAN,
+        DataType::Int8 => opcua_data_type::SBYTE,
+        DataType::UInt8 => opcua_data_type::BYTE,
+        DataType::Int16 => opcua_data_type::INT16,
+        DataType::UInt16 => opcua_data_type::UINT16,
+        DataType::Int32 => opcua_data_type::INT32,
+        DataType::UInt32 => opcua_data_type::UINT32,
+        DataType::Int64 => opcua_data_type::INT64,
+        DataType::Int128 => opcua_data_type::STRING,
+        DataType::UInt64 => opcua_data_type::UINT64,
+        DataType::Float32 => opcua_data_type::FLOAT,
+        DataType::Float64 => opcua_data_type::DOUBLE,
+        DataType::String => opcua_data_type::STRING,
+        DataType::Binary => opcua_data_type::BYTE_STRING,
+        DataType::Timestamp => opcua_data_type::DATE_TIME,
     }
 }
 
 /// Render gateway access mode as the human-readable OPC UA `AccessLevel` flag set.
-#[inline]
 pub fn opcua_access_level_label(access_mode: AccessMode) -> &'static str {
     match access_mode {
         AccessMode::Read => "CurrentRead",
@@ -126,7 +124,6 @@ pub fn opcua_access_level_label(access_mode: AccessMode) -> &'static str {
 }
 
 /// Render `DataPointType` for inspector responses.
-#[inline]
 pub fn point_type_label(point_type: DataPointType) -> &'static str {
     match point_type {
         DataPointType::Telemetry => "telemetry",
@@ -135,7 +132,6 @@ pub fn point_type_label(point_type: DataPointType) -> &'static str {
 }
 
 /// Render gateway `AccessMode` for inspector responses.
-#[inline]
 pub fn access_mode_label(access_mode: AccessMode) -> &'static str {
     match access_mode {
         AccessMode::Read => "read",
@@ -145,7 +141,6 @@ pub fn access_mode_label(access_mode: AccessMode) -> &'static str {
 }
 
 /// Render `DataType` for inspector responses (snake_case, stable).
-#[inline]
 pub fn data_type_label(data_type: DataType) -> &'static str {
     match data_type {
         DataType::Boolean => "boolean",
@@ -407,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn data_type_mapping_is_total() {
+    fn data_type_mapping() {
         let cases = [
             (DataType::Boolean, "Boolean"),
             (DataType::Int8, "SByte"),
@@ -430,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn access_level_label_includes_pipe_for_readwrite() {
+    fn read_write_access_label() {
         assert_eq!(opcua_access_level_label(AccessMode::Read), "CurrentRead");
         assert_eq!(opcua_access_level_label(AccessMode::Write), "CurrentWrite");
         assert_eq!(
@@ -449,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_segment_preserves_utf8_and_dot() {
+    fn escape_preserves_literal_segments() {
         assert_eq!(EscapedSegment("通道一").to_string(), "通道一");
         assert_eq!(EscapedSegment("dev.1").to_string(), "dev.1");
         assert_eq!(EscapedSegment("ch 1").to_string(), "ch 1");
@@ -457,18 +452,18 @@ mod tests {
     }
 
     #[test]
-    fn escape_segment_replaces_separator_with_fullwidth() {
+    fn escape_segment_separators() {
         assert_eq!(EscapedSegment("a/b/c").to_string(), "a／b／c");
     }
 
     #[test]
-    fn escape_segment_collapses_control_characters() {
+    fn escape_segment_controls() {
         assert_eq!(EscapedSegment("a\nb\tc\u{0001}d").to_string(), "a_b_c_d");
         assert_eq!(EscapedSegment("\u{007F}x").to_string(), "_x");
     }
 
     #[test]
-    fn make_node_id_identifier_uses_slash_separator() {
+    fn node_id_path_separators() {
         let budget = {
             let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
                 .expect("test root layout");
@@ -483,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn make_node_id_preserves_chinese_segments() {
+    fn node_id_keeps_unicode() {
         let m = meta("通道一", "1号温湿度计", "湿度");
         let budget = {
             let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
@@ -499,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn make_node_id_escapes_collision_slashes() {
+    fn node_id_escapes_slashes() {
         let m = meta("ch/1", "dev", "key");
         let budget = {
             let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
@@ -540,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn browse_path_escapes_segment_slashes() {
+    fn browse_path_escapes_slashes() {
         assert_eq!(
             BrowsePath {
                 channel: "ch/1",
@@ -569,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_endpoint_accepts_ipv6_bracketed() {
+    fn parse_bracketed_ipv6() {
         let e = parse_advertised_endpoint("opc.tcp://[fe80::1]:4840/path").unwrap();
         assert_eq!(e.host, "fe80::1");
         assert_eq!(e.port, 4840);
@@ -577,13 +572,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_endpoint_uses_default_port_when_missing() {
+    fn endpoint_default_port() {
         let e = parse_advertised_endpoint("opc.tcp://gateway.local/").unwrap();
         assert_eq!(e.port, DEFAULT_OPCUA_TCP_PORT);
     }
 
     #[test]
-    fn parse_endpoint_rejects_wildcard_ipv4() {
+    fn reject_ipv4_wildcards() {
         let err = parse_advertised_endpoint("opc.tcp://0.0.0.0:4840/").unwrap_err();
         let NorthwardError::ConfigurationError { message } = err else {
             panic!("expected ConfigurationError");
@@ -592,12 +587,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_endpoint_rejects_wildcard_ipv6() {
+    fn reject_ipv6_wildcards() {
         assert!(parse_advertised_endpoint("opc.tcp://[::]:4840/").is_err());
     }
 
     #[test]
-    fn parse_endpoint_rejects_non_opc_scheme() {
+    fn reject_non_opc_scheme() {
         let err = parse_advertised_endpoint("https://gateway.local:4840/").unwrap_err();
         let NorthwardError::ConfigurationError { message } = err else {
             panic!("expected ConfigurationError");
@@ -612,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_endpoints_rejects_empty_list() {
+    fn reject_empty_endpoint_list() {
         let err = validate_advertised_endpoints(&[]).unwrap_err();
         let NorthwardError::ConfigurationError { message } = err else {
             panic!("expected ConfigurationError");
@@ -634,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_endpoints_preserves_order_for_unique_entries() {
+    fn preserve_endpoint_order() {
         let endpoints = vec![
             "opc.tcp://gateway.local:4840/".to_string(),
             "opc.tcp://192.168.1.10:4840/".to_string(),
@@ -645,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_addr_canonical_brackets_ipv6() {
+    fn canonical_ipv6_endpoint() {
         let e = parse_advertised_endpoint("opc.tcp://[fe80::1]:4840/").unwrap();
         assert_eq!(e.canonical(), "opc.tcp://[fe80::1]:4840/");
     }

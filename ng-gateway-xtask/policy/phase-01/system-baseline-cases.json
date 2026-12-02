@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "phase": "P01",
+  "scope": "p00_archived_rust_behavior",
+  "cases": [
+    {
+      "id": "batch-rejection",
+      "invariant": "INV01",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::one_gi_batch_across_two_devices_rejects_all_before_any_current_state",
+      "source": "ng-gateway-core/tests/unit/southward/ingress.rs"
+    },
+    {
+      "id": "batch-snapshot-atomicity",
+      "invariant": "INV01",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::snapshot_readers_cannot_observe_a_batch_between_device_envelopes",
+      "source": "ng-gateway-core/tests/unit/southward/ingress.rs"
+    },
+    {
+      "id": "retired-delivery-ack",
+      "invariant": "INV02",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "northward::latest_delivery::tests::old_ack_cannot_clear_new_latest_and_one_point_has_one_attempt",
+      "source": "ng-gateway-core/src/northward/latest_delivery.rs"
+    },
+    {
+      "id": "late-configuration-completion",
+      "invariant": "INV02",
+      "package": "ng-gateway-repository",
+      "target": "channel_configuration",
+      "name": "repeated_advance_and_late_finish_cannot_overwrite_a_new_desire",
+      "source": "ng-gateway-repository/tests/channel_configuration.rs"
+    },
+    {
+      "id": "repeated-observation-time",
+      "invariant": "INV03",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "southward::ingress::tests::repeated_collection_retains_state_clock_and_refreshes_observation_clock",
+      "source": "ng-gateway-core/tests/unit/southward/ingress.rs"
+    },
+    {
+      "id": "queued-and-started-sql-retirement",
+      "invariant": "INV04",
+      "package": "ng-gateway-core",
+      "target": "lib",
+      "name": "northward::extension::tests::deadline_expires_queued_work_but_shutdown_retains_started_sql_until_join",
+      "source": "ng-gateway-core/tests/unit/northward/extension.rs"
+    },
+    {
+      "id": "native-sql-argument-retirement",
+      "invariant": "INV04",
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "name": "control_operation::native::native_tests::audit_argument_receipt_survives_waiter_abort_until_native_reset_and_join",
+      "source": "ng-gateway-repository/tests/unit/control_operation/native.rs"
+    },
+    {
+      "id": "native-thread-retirement",
+      "invariant": "INV04",
+      "package": "ng-gateway-runtime",
+      "target": "lib",
+      "name": "admission::native::tests::cancelled_supervisor_preserves_completion_until_actual_native_and_tls_join",
+      "source": "ng-gateway-runtime/tests/unit/admission/native.rs"
+    },
+    {
+      "id": "physical-claim-transaction",
+      "invariant": "INV05",
+      "package": "ng-gateway-repository",
+      "target": "control_operation",
+      "name": "physical_authority::complete_multi_target_claims_roll_back_together_and_unknown_holds_the_union",
+      "source": "ng-gateway-repository/tests/control_operation/physical_authority.rs"
+    },
+    {
+      "id": "control-cancellation-race",
+      "invariant": "INV05",
+      "package": "ng-gateway-repository",
+      "target": "control_operation",
+      "name": "operator_cancellation::writer_race_between_cancel_and_operate_never_authorizes_both",
+      "source": "ng-gateway-repository/tests/control_operation/operator_cancellation.rs"
+    },
+    {
+      "id": "control-late-completion",
+      "invariant": "INV05",
+      "package": "ng-gateway-repository",
+      "target": "control_operation",
+      "name": "completion_evidence::late_completion_does_not_resolve_unknown_and_canonical_replay_is_idempotent",
+      "source": "ng-gateway-repository/tests/control_operation/completion_evidence.rs"
+    },
+    {
+      "id": "alarm-transaction-retry",
+      "invariant": "INV06",
+      "package": "ng-gateway-repository",
+      "target": "lib",
+      "name": "resource_alarm::app_queue::tests::failed_page_commit_preserves_previous_pages_and_retries_the_same_sweep",
+      "source": "ng-gateway-repository/tests/unit/resource_alarm/app_queue/mod.rs"
+    },
+    {
+      "id": "startup-constructor-retirement",
+      "invariant": "INV09",
+      "package": "ng-gateway-common",
+      "target": "lib",
+      "name": "process::tests::cancellation_retains_constructor_until_real_exit_and_preserves_late_error",
+      "source": "ng-gateway-common/tests/unit/process.rs"
+    },
+    {
+      "id": "shutdown-original-deadline",
+      "invariant": "INV09",
+      "package": "ng-gateway-common",
+      "target": "lib",
+      "name": "shutdown::tests::cancelled_shutdown_does_not_renew_its_deadline_or_close_the_journal_early",
+      "source": "ng-gateway-common/tests/unit/shutdown.rs"
+    }
+  ]
+}

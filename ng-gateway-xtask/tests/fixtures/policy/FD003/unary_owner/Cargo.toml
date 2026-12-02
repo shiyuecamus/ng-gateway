@@ -1,0 +1,12 @@
+[package]
+name = "unary-owner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+members = ["foreign"]
+resolver = "2"
+
+[dependencies]
+foreign = { package = "foreign-owner", path = "foreign" }

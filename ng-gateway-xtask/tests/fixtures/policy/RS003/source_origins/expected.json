@@ -1,0 +1,46 @@
+{
+  "cargo_targets": {
+    "src/lib.rs": ["lib"],
+    "tests/reuse_source.rs": ["test"]
+  },
+  "normal": {
+    "src/reused.rs": {
+      "src/lib.rs": [
+        {"span": {"start": 52, "end": 53}, "inline_modules": [], "inside_block": false},
+        {"span": {"start": 187, "end": 188}, "inline_modules": ["production_cfg"], "inside_block": false}
+      ]
+    }
+  },
+  "harness": {
+    "src/reused.rs": {
+      "src/lib.rs": [
+        {"span": {"start": 52, "end": 53}, "inline_modules": [], "inside_block": false},
+        {"span": {"start": 672, "end": 673}, "inline_modules": ["test_probe"], "inside_block": false}
+      ],
+      "tests/reuse_source.rs": [
+        {"span": {"start": 52, "end": 53}, "inline_modules": [], "inside_block": false},
+        {"span": {"start": 672, "end": 673}, "inline_modules": ["test_probe"], "inside_block": false}
+      ]
+    },
+    "src/test_helpers.rs": {
+      "src/lib.rs": [
+        {"span": {"start": 11, "end": 12}, "inline_modules": [], "inside_block": false}
+      ]
+    },
+    "tests/reuse_source.rs": {
+      "tests/reuse_source.rs": [
+        {"span": {"start": 114, "end": 115}, "inline_modules": [], "inside_block": false}
+      ]
+    }
+  },
+  "alternate_harness": {
+    "src/reused.rs": {
+      "src/lib.rs": [
+        {"span": {"start": 52, "end": 53}, "inline_modules": [], "inside_block": false}
+      ],
+      "tests/reuse_source.rs": [
+        {"span": {"start": 52, "end": 53}, "inline_modules": [], "inside_block": false}
+      ]
+    }
+  }
+}

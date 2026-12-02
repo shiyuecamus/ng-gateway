@@ -1,0 +1,9 @@
+[package]
+name = "glob-origin"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[features]
+alternate = []

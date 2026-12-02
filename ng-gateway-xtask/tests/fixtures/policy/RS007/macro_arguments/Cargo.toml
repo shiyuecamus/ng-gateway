@@ -1,0 +1,14 @@
+[package]
+name = "p01_native_macro_arguments"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+alternate = []
+
+[dev-dependencies.tokio]
+version = "=1.53.3"
+features = ["macros", "rt"]

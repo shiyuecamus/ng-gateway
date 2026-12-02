@@ -4,9 +4,12 @@
 //! certify route/RBAC wiring, database parameter ownership, or native SQL completion.
 
 use super::{read_single_file_multipart, AssetKind, Upload, MAX_FAVICON_BYTES};
-use crate::ingress::{
-    owner::{Origin, Owner},
-    RequestArrival,
+use crate::{
+    ingress::{
+        owner::{Origin, Owner},
+        RequestArrival,
+    },
+    response::{error::WebError, WebResult},
 };
 use actix_multipart::Multipart;
 use actix_web::{
@@ -22,8 +25,7 @@ use futures_util::{
     stream,
     task::{waker_ref, ArcWake},
 };
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_domain::web::input::RequestInput;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::{Buffer, Shared},

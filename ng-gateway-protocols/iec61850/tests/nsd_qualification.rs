@@ -1,8 +1,11 @@
 use ng_proto_iec61850::{
     engineering::{
+        comparison::Status,
         observation::{Fcd, Input, Limits as ObservationLimits},
+        type_qualification::Assessment,
         FunctionalConstraint, Model,
     },
+    error::ProtocolError,
     mms::{
         codec::{TypeComponent, TypeSpecification},
         data::{AccessResult, Data},
@@ -1499,8 +1502,6 @@ fn whole_namespace_qualification_has_one_work_byte_and_final_cancellation_envelo
 /// Complete FCD closure is independent of namespace values and selected data-set membership.
 #[test]
 fn complete_fcd_relationship_keeps_missing_extra_and_unselected_sibling_conflicts() -> TestResult {
-    use ng_proto_iec61850::engineering::{comparison::Status, type_qualification::Assessment};
-    use ng_proto_iec61850::error::ProtocolError;
     let declared = declaration(false)?;
     let device = &declared.servers()[0].logical_devices[0];
     let expected = observation("Vendor:2020A", true, -255, None)?;

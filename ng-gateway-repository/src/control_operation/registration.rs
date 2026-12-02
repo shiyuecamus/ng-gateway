@@ -5,41 +5,42 @@ use super::{
     history::{decode::Receiving, typed::BindingReceiving},
     integer, invalid,
     native::AuditArguments,
-    nonnegative, uuid, ControlError, ControlOperationRepository, IdentityFingerprint, JsonLimits,
-    RegistrationOutcome, StoredOperation,
+    nonnegative, uuid, ControlError, IdentityFingerprint, JsonLimits, RegistrationOutcome,
+    SqliteControlOperations, StoredOperation,
 };
 use crate::{
     control_authority::ControlAuthorityRepository,
     native_text::{self, TextError},
 };
 use chrono::Utc;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::control::{
         maximum_control_events, ControlCapacity, ControlOperation, ControlRegistration,
         ControlTransition,
     },
     json_copy::{self, Source},
 };
+use ng_gateway_models::control::{
+    binding::{ControlFootprint, PhysicalAuthorityId},
+    state::ControlOperationState,
+};
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
 };
-use ng_gateway_sdk::{
-    control_binding::{ControlFootprint, PhysicalAuthorityId},
-    control_operation::ControlOperationState,
-};
-use sea_orm::{DatabaseConnection, DatabaseTransaction, QueryResult};
+use sea_orm::{DatabaseTransaction, QueryResult};
 use uuid::Uuid;
 
-impl ControlOperationRepository {
+impl SqliteControlOperations {
     /// Borrow the authenticated input; identity replay remains inside the original writer transaction.
     /// Every returned operation owns its own original-domain receipt through its actual consumer.
     pub async fn register(
-        db: &DatabaseConnection,
+        &self,
         registration: &ControlRegistration,
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
     ) -> Result<RegistrationOutcome, ControlError> {
+        let db = &self.db;
         let IdentityFingerprint {
             client_request,
             fingerprint,
@@ -467,10 +468,8 @@ impl FootprintColumns<'_> {
         row.map(|row| {
             let text = native_text::text(&row, "operation_id")
                 .map_err(|error| match error {
-                    TextError::Storage(ng_gateway_error::storage::StorageError::DBError(error)) => {
-                        ControlError::Database(error)
-                    }
-                    TextError::Storage(_) | TextError::Capacity => ControlError::ReceivingCapacity,
+                    TextError::Database(error) => ControlError::Database(error),
+                    TextError::Capacity => ControlError::ReceivingCapacity,
                 })?
                 .ok_or_else(|| {
                     ControlError::Database(sea_orm::DbErr::Type(

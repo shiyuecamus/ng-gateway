@@ -85,7 +85,7 @@ fn identifier_cause_bits_and_count_keep_independent_exact_meanings() -> Result<(
 
 /// A rejected COT must retain the original flag octet and its address context.
 #[test]
-fn unknown_cot_error_keeps_the_wire_identifier() {
+fn unknown_cot_retains_octet() {
     let raw = [1, 1, 0xd3, 9, 0x34, 0x12];
     let error = Identifier::try_from(raw.as_slice()).expect_err("reserved cause is inadmissible");
     assert_eq!(error, Error::IdentifierTransmission(raw));

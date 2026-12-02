@@ -48,16 +48,6 @@ impl Mutable {
         &mut self.value
     }
 
-    /// Number of initialized bytes in this native view.
-    pub fn len(&self) -> usize {
-        self.value.len()
-    }
-
-    /// Whether this view contains any initialized bytes.
-    pub fn is_empty(&self) -> bool {
-        self.value.is_empty()
-    }
-
     /// Discard visible data while retaining its real allocation and original credit.
     pub fn clear(&mut self) {
         self.value.clear();
@@ -198,5 +188,16 @@ impl bytes::Buf for Mutable {
     }
     fn advance(&mut self, count: usize) {
         bytes::Buf::advance(&mut self.value, count);
+    }
+}
+
+impl io::Write for Mutable {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.extend(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

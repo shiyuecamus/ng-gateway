@@ -11,7 +11,10 @@ use super::types::{
     ControlCode as NgControlCode, Dnp3Action, Dnp3Channel, Dnp3CommandType, Dnp3ControlMode,
     Dnp3Parameter, Dnp3Point, Dnp3PointGroup,
 };
-use crate::points::Points;
+use crate::{
+    control::{classify_command, classify_command_error, classify_task_error, Dnp3ControlGate},
+    points::Points,
+};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use dnp3::{
@@ -21,25 +24,19 @@ use dnp3::{
     },
     master::{control::ControlOptions, AssociationHandle, CommandBuilder, CommandSupport as _},
 };
+use ng_gateway_models::value::{data_type::DataType, NGValue, NGValueCastError};
 use ng_gateway_sdk::{
     collection::output::CollectionOutput,
     control::{ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
     southward::{
-        supervised::SouthwardHandle,
-        types::{AccessMode, DataType},
-        validation::downcast_parameters,
+        supervised::SouthwardHandle, types::AccessMode, validation::downcast_parameters,
         CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
-    value::{NGValue, NGValueCastError},
 };
 use serde_json::json;
 use std::{collections::HashSet, sync::Arc};
-
-use crate::control::{
-    classify_command, classify_command_error, classify_task_error, Dnp3ControlGate,
-};
 
 fn parse_crob_control_code(value: &NGValue) -> DriverResult<Dnp3ControlCode> {
     let code_u8 = u8::try_from(value).map_err(|_| {
@@ -258,9 +255,9 @@ impl Dnp3Handle {
 impl SouthwardHandle for Dnp3Handle {
     fn resolve_control_binding(
         &self,
-        authority_id: ng_gateway_sdk::control_binding::PhysicalAuthorityId,
+        authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
         request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
-    ) -> DriverResult<ng_gateway_sdk::control_binding::ControlBinding> {
+    ) -> DriverResult<ng_gateway_models::control::binding::ControlBinding> {
         crate::control::resolve(self.inner.config.remote_addr, authority_id, request)
     }
 

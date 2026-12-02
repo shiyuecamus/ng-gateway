@@ -1,3 +1,4 @@
+#[path = "support/common.rs"]
 mod common;
 use ng_gateway_test_support::control_context;
 #[path = "support/manual_settings.rs"]
@@ -9,18 +10,14 @@ use ng_driver_modbus::{
     connector::ModbusConnector,
     types::{ModbusAction, ModbusFunctionCode, ModbusParameter},
 };
+use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_gateway_sdk::{
-    southward::{
-        supervised::SupervisedDriver,
-        types::{AccessMode, DataType},
-        Driver, RuntimeAction,
-    },
+    southward::{supervised::SupervisedDriver, types::AccessMode, Driver, RuntimeAction},
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
     },
     transform::Transform,
-    value::NGValue,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -100,7 +97,7 @@ async fn test_modbus_tcp_actions() {
         loop {
             let state = conn_rx.borrow().clone();
             tracing::debug!("Current connection state: {:?}", state);
-            if state.is_connected() {
+            if state.phase.is_connected() {
                 break;
             }
             if conn_rx.changed().await.is_err() {

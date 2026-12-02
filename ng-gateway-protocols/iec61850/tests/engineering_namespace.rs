@@ -717,7 +717,7 @@ fn metadata_shape_complete_work_and_final_cancellation_are_enforced() -> Result<
 
 /// Complete-path lookup grows with index depth rather than the number of unrelated DAI records.
 #[test]
-fn concrete_namespace_lookup_uses_the_compiled_path_index() -> Result<(), Box<dyn Error>> {
+fn indexed_namespace_lookup() -> Result<(), Box<dyn Error>> {
     let mut work = Vec::new();
     for count in [10, 1000] {
         let instances = (0..count).map(|index| format!(r#"<SDI name="sub" ix="{index}"><DAI name="dataNs"><Val>Element:2020A</Val></DAI></SDI>"#)).collect::<String>();

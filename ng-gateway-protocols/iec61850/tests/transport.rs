@@ -92,7 +92,7 @@ fn control_parameter_lengths_duplicates_and_class_are_checked() {
 }
 
 #[test]
-fn selectors_are_opaque_and_connections_round_trip() -> Result<(), ProtocolError> {
+fn opaque_transport_selectors() -> Result<(), ProtocolError> {
     let request = Tpdu::ConnectionRequest(Connect {
         source_reference: 0x1234,
         tpdu_size: TpduSize::Explicit(10),

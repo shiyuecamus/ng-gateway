@@ -98,10 +98,6 @@ pub struct Operation {
     termination: Option<Termination>,
 }
 
-fn invalid(reason: &'static str) -> ProtocolError {
-    ProtocolError::InvalidMms(reason)
-}
-
 impl Operation {
     /// Bind the attempt to one previously verified online control layout.
     pub fn new(
@@ -117,17 +113,23 @@ impl Operation {
                 .operate()
                 .accepts_origin_identifier(origin.identifier.len())
         {
-            return Err(invalid("control origin is outside IEC bounds"));
+            return Err(ProtocolError::InvalidMms(
+                "control origin is outside IEC bounds",
+            ));
         }
         if layout.operate().has_control_number() != control_number.is_some() {
-            return Err(invalid("control number differs from online Oper type"));
+            return Err(ProtocolError::InvalidMms(
+                "control number differs from online Oper type",
+            ));
         }
         if !matches!(
             (layout.operate().timestamp(), timestamp),
             (TimestampKind::Utc, ControlTimestamp::Utc(_))
                 | (TimestampKind::Binary, ControlTimestamp::Binary(_))
         ) {
-            return Err(invalid("control T differs from online Oper type"));
+            return Err(ProtocolError::InvalidMms(
+                "control T differs from online Oper type",
+            ));
         }
         let initial = match layout.model() {
             Model::DirectNormal | Model::DirectEnhanced => SendPhase::Operate,
@@ -214,7 +216,9 @@ impl Operation {
     /// A successful host `before_send` is the only event that grants a send.
     pub fn granted(&mut self, phase: SendPhase) -> Result<(), ProtocolError> {
         if self.stage != Stage::AwaitGrant(phase) {
-            return Err(invalid("control send phase lacks its expected host grant"));
+            return Err(ProtocolError::InvalidMms(
+                "control send phase lacks its expected host grant",
+            ));
         }
         self.stage = Stage::Granted(phase);
         Ok(())
@@ -224,7 +228,9 @@ impl Operation {
     /// have reached the peer. Subsequent transport loss is always uncertain.
     pub fn send_started(&mut self, phase: SendPhase) -> Result<(), ProtocolError> {
         if self.stage != Stage::Granted(phase) {
-            return Err(invalid("control send started without a durable grant"));
+            return Err(ProtocolError::InvalidMms(
+                "control send started without a durable grant",
+            ));
         }
         self.stage = Stage::Sending(phase);
         if phase == SendPhase::Operate {
@@ -236,7 +242,9 @@ impl Operation {
     /// Complete byte submission is not a service acceptance or physical result.
     pub fn sent(&mut self, phase: SendPhase) -> Result<(), ProtocolError> {
         if self.stage != Stage::Sending(phase) {
-            return Err(invalid("control send completion has another phase"));
+            return Err(ProtocolError::InvalidMms(
+                "control send completion has another phase",
+            ));
         }
         self.stage = Stage::AwaitResponse(phase);
         Ok(())
@@ -245,7 +253,9 @@ impl Operation {
     /// Classify one invoke-ID-correlated MMS service response.
     pub fn response(&mut self, response: &Response<'_>) -> Result<Effect, ProtocolError> {
         let Stage::AwaitResponse(phase) = self.stage else {
-            return Err(invalid("control service response has no waiting phase"));
+            return Err(ProtocolError::InvalidMms(
+                "control service response has no waiting phase",
+            ));
         };
         let accepted = match (phase, response) {
             (SendPhase::Select, Response::Read { results, .. }) => match results.as_slice() {
@@ -258,13 +268,17 @@ impl Operation {
                         true
                     } else {
                         self.stage = Stage::Indeterminate;
-                        return Err(invalid("SBO selected another control object"));
+                        return Err(ProtocolError::InvalidMms(
+                            "SBO selected another control object",
+                        ));
                     }
                 }
                 [AccessResult::Failure(_)] => false,
                 _ => {
                     self.stage = Stage::Indeterminate;
-                    return Err(invalid("SBO Select response has another value shape"));
+                    return Err(ProtocolError::InvalidMms(
+                        "SBO Select response has another value shape",
+                    ));
                 }
             },
             (
@@ -275,12 +289,14 @@ impl Operation {
                 [WriteResult::Failure(_)] => false,
                 _ => {
                     self.stage = Stage::Indeterminate;
-                    return Err(invalid("control Write response has another result count"));
+                    return Err(ProtocolError::InvalidMms(
+                        "control Write response has another result count",
+                    ));
                 }
             },
             _ => {
                 self.stage = Stage::Indeterminate;
-                return Err(invalid(
+                return Err(ProtocolError::InvalidMms(
                     "control response service differs from its send phase",
                 ));
             }
@@ -330,7 +346,9 @@ impl Operation {
     /// An invoke-ID-correlated confirmed error is a definite service rejection.
     pub fn service_rejected(&mut self) -> Result<Effect, ProtocolError> {
         let Stage::AwaitResponse(phase) = self.stage else {
-            return Err(invalid("control rejection has no waiting service"));
+            return Err(ProtocolError::InvalidMms(
+                "control rejection has no waiting service",
+            ));
         };
         if self.termination.is_some() || phase == SendPhase::Cancel {
             self.stage = Stage::Indeterminate;
@@ -347,7 +365,9 @@ impl Operation {
     /// Persist selection before any Operate or Cancel grant is requested.
     pub fn selected_recorded(&mut self) -> Result<(), ProtocolError> {
         if self.stage != Stage::SelectedAwaitRecord {
-            return Err(invalid("selection was not accepted by this attempt"));
+            return Err(ProtocolError::InvalidMms(
+                "selection was not accepted by this attempt",
+            ));
         }
         self.stage = Stage::AwaitGrant(SendPhase::Operate);
         Ok(())
@@ -356,7 +376,9 @@ impl Operation {
     /// Replace the next Operate with Cancel while selection is still owned.
     pub fn request_cancel(&mut self) -> Result<(), ProtocolError> {
         if self.stage != Stage::AwaitGrant(SendPhase::Operate) || !self.selection_observed {
-            return Err(invalid("Cancel requires a persisted live selection"));
+            return Err(ProtocolError::InvalidMms(
+                "Cancel requires a persisted live selection",
+            ));
         }
         self.stage = Stage::AwaitGrant(SendPhase::Cancel);
         Ok(())
@@ -376,7 +398,7 @@ impl Operation {
                 )
             )
         {
-            return Err(invalid(
+            return Err(ProtocolError::InvalidMms(
                 "selection release requires a recorded Operate result",
             ));
         }
@@ -387,7 +409,9 @@ impl Operation {
     /// Persist enhanced service acceptance before releasing a termination.
     pub fn accepted_recorded(&mut self) -> Result<Effect, ProtocolError> {
         if self.stage != Stage::AcceptedAwaitRecord {
-            return Err(invalid("enhanced Operate has no accepted service"));
+            return Err(ProtocolError::InvalidMms(
+                "enhanced Operate has no accepted service",
+            ));
         }
         if let Some(termination) = self.termination {
             self.stage = Stage::Finished(if termination.succeeded {
@@ -415,7 +439,9 @@ impl Operation {
             ControlReport::ApplicationError(error) => {
                 let phase = self
                     .diagnostic_phase(error)
-                    .ok_or_else(|| invalid("LastApplError belongs to another control intent"))?;
+                    .ok_or(ProtocolError::InvalidMms(
+                        "LastApplError belongs to another control intent",
+                    ))?;
                 if self.control_number != Some(error.control_number) {
                     return Ok(Effect::UncorrelatedDiagnostic);
                 }
@@ -426,7 +452,7 @@ impl Operation {
                         Stage::Sending(SendPhase::SelectWithValue)
                             | Stage::AwaitResponse(SendPhase::SelectWithValue)
                     ) {
-                        return Err(invalid(
+                        return Err(ProtocolError::InvalidMms(
                             "SBOw LastApplError arrived outside SelectWithValue",
                         ));
                     }
@@ -435,7 +461,9 @@ impl Operation {
                         .is_some_and(|previous| previous != diagnosis)
                     {
                         self.stage = Stage::Indeterminate;
-                        return Err(invalid("SBOw LastApplError diagnosis changed"));
+                        return Err(ProtocolError::InvalidMms(
+                            "SBOw LastApplError diagnosis changed",
+                        ));
                     }
                     self.selection_diagnosis = Some(diagnosis);
                     return Ok(Effect::Diagnostic);
@@ -445,14 +473,18 @@ impl Operation {
                         self.stage,
                         Stage::Sending(SendPhase::Cancel) | Stage::AwaitResponse(SendPhase::Cancel)
                     ) {
-                        return Err(invalid("Cancel LastApplError arrived outside Cancel"));
+                        return Err(ProtocolError::InvalidMms(
+                            "Cancel LastApplError arrived outside Cancel",
+                        ));
                     }
                     if self
                         .cancel_diagnosis
                         .is_some_and(|previous| previous != diagnosis)
                     {
                         self.stage = Stage::Indeterminate;
-                        return Err(invalid("Cancel LastApplError diagnosis changed"));
+                        return Err(ProtocolError::InvalidMms(
+                            "Cancel LastApplError diagnosis changed",
+                        ));
                     }
                     self.cancel_diagnosis = Some(diagnosis);
                     return Ok(Effect::Diagnostic);
@@ -465,14 +497,16 @@ impl Operation {
                         | Stage::Indeterminate
                 ) || !self.operate_started
                 {
-                    return Err(invalid("LastApplError arrived outside Operate"));
+                    return Err(ProtocolError::InvalidMms(
+                        "LastApplError arrived outside Operate",
+                    ));
                 }
                 if self
                     .operate_diagnosis
                     .is_some_and(|previous| previous != diagnosis)
                 {
                     self.stage = Stage::Indeterminate;
-                    return Err(invalid("LastApplError diagnosis changed"));
+                    return Err(ProtocolError::InvalidMms("LastApplError diagnosis changed"));
                 }
                 self.operate_diagnosis = Some(diagnosis);
                 Ok(Effect::Diagnostic)
@@ -483,10 +517,12 @@ impl Operation {
                 error,
             } => {
                 if !matches!(self.model, Model::DirectEnhanced | Model::SelectEnhanced) {
-                    return Err(invalid("normal-security control has no CommandTermination"));
+                    return Err(ProtocolError::InvalidMms(
+                        "normal-security control has no CommandTermination",
+                    ));
                 }
                 if !self.operate_started {
-                    return Err(invalid(
+                    return Err(ProtocolError::InvalidMms(
                         "CommandTermination arrived without an Operate send",
                     ));
                 }
@@ -499,21 +535,25 @@ impl Operation {
                     || operate.test != self.test
                     || operate.control_value != *requested_value
                 {
-                    return Err(invalid("CommandTermination differs from issued Operate"));
+                    return Err(ProtocolError::InvalidMms(
+                        "CommandTermination differs from issued Operate",
+                    ));
                 }
                 let check = operate.check.as_bits()?;
                 if check.len() != 2
                     || check.bit(0) != Some(self.checks.synchronism)
                     || check.bit(1) != Some(self.checks.interlocking)
                 {
-                    return Err(invalid("CommandTermination Check differs from Operate"));
+                    return Err(ProtocolError::InvalidMms(
+                        "CommandTermination Check differs from Operate",
+                    ));
                 }
                 let expected_operate_time = self.operate_time.map(|kind| match kind {
                     TimestampKind::Utc => ControlTimestamp::Utc([0; 8]),
                     TimestampKind::Binary => ControlTimestamp::Binary([0; 6]),
                 });
                 if operate.operate_time != expected_operate_time {
-                    return Err(invalid(
+                    return Err(ProtocolError::InvalidMms(
                         "CommandTermination operTm differs from immediate control",
                     ));
                 }
@@ -528,7 +568,9 @@ impl Operation {
                         return Ok(Effect::DuplicateTermination);
                     }
                     self.stage = Stage::Indeterminate;
-                    return Err(invalid("conflicting CommandTermination for one operation"));
+                    return Err(ProtocolError::InvalidMms(
+                        "conflicting CommandTermination for one operation",
+                    ));
                 }
                 if !matches!(
                     self.stage,
@@ -538,7 +580,9 @@ impl Operation {
                         | Stage::AwaitTermination
                         | Stage::Indeterminate
                 ) {
-                    return Err(invalid("CommandTermination arrived before Operate"));
+                    return Err(ProtocolError::InvalidMms(
+                        "CommandTermination arrived before Operate",
+                    ));
                 }
                 self.termination = Some(termination);
                 match self.stage {

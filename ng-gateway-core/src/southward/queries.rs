@@ -8,8 +8,7 @@ use super::{
     NGSouthwardManager, SubscriptionFilter,
 };
 use dashmap::mapref::one::Ref;
-use ng_gateway_error::NGResult;
-use ng_gateway_models::core::metrics::DeviceStatsSnapshot;
+use ng_gateway_domain::{core::metrics::DeviceStatsSnapshot, error::NGResult};
 use ng_gateway_runtime::allocation::{Buffer, Shared};
 use ng_gateway_sdk::{
     northward::model::PointMeta,
@@ -19,7 +18,6 @@ use std::{io, sync::Arc};
 
 impl NGSouthwardManager {
     /// Get enabled channel instances that are configured for polling collection.
-    #[inline]
     pub fn get_collectable_channels(&self) -> Vec<i32> {
         self.runtime
             .index
@@ -36,7 +34,6 @@ impl NGSouthwardManager {
     ///
     /// This method snapshots the runtime indexes without holding long-lived locks,
     /// making it safe to call from high-throughput paths such as subscription updates.
-    #[inline]
     pub fn list_connected_devices(
         &self,
         filter: SubscriptionFilter,
@@ -53,7 +50,6 @@ impl NGSouthwardManager {
     }
 
     /// Get channel instance by ID.
-    #[inline]
     pub fn get_channel(&self, channel_id: i32) -> Option<Ref<'_, i32, ChannelInstance>> {
         self.runtime.index.channels.get(&channel_id)
     }
@@ -62,7 +58,6 @@ impl NGSouthwardManager {
     ///
     /// # Notes
     /// This is used by control-plane metrics to keep label cardinality bounded.
-    #[inline]
     pub fn snapshot_channel_driver_label(&self, channel_id: i32) -> Option<Arc<str>> {
         self.runtime
             .index
@@ -72,7 +67,6 @@ impl NGSouthwardManager {
     }
 
     /// Get all channel IDs.
-    #[inline]
     pub fn get_channel_ids(&self) -> Vec<i32> {
         self.runtime
             .index
@@ -83,7 +77,6 @@ impl NGSouthwardManager {
     }
 
     /// Get enabled channel IDs.
-    #[inline]
     pub fn get_enabled_channel_ids(&self) -> Vec<i32> {
         self.runtime
             .index
@@ -95,18 +88,16 @@ impl NGSouthwardManager {
     }
 
     /// Check if a channel is connected.
-    #[inline]
     pub fn is_channel_connected(&self, channel_id: i32) -> bool {
         self.runtime
             .index
             .channels
             .get(&channel_id)
-            .map(|entry| entry.state.is_connected())
+            .map(|entry| entry.state.phase.is_connected())
             .unwrap_or(false)
     }
 
     /// Check if a channel is collectable (enabled + polling + connected).
-    #[inline]
     pub fn is_channel_collectable(&self, channel_id: i32) -> bool {
         self.runtime
             .index
@@ -115,19 +106,17 @@ impl NGSouthwardManager {
             .map(|entry| {
                 entry.status == Status::Enabled
                     && entry.config.collectable()
-                    && entry.state.is_connected()
+                    && entry.state.phase.is_connected()
             })
             .unwrap_or(false)
     }
 
     /// Get device instance by ID.
-    #[inline]
     pub fn get_device(&self, device_id: i32) -> Option<Ref<'_, i32, DeviceInstance>> {
         self.runtime.index.devices.get(&device_id)
     }
 
     /// Snapshot basic device info for UIs (best-effort, O(1)).
-    #[inline]
     pub fn snapshot_device_basic(&self, device_id: i32) -> Option<DeviceBasicSnapshot> {
         let dev = self.runtime.index.devices.get(&device_id)?;
         let channel_id = dev.config.channel_id();
@@ -155,7 +144,6 @@ impl NGSouthwardManager {
     ///
     /// An oversized set is rejected before allocating DTOs. Release the map guard before
     /// looking up devices individually.
-    #[inline]
     pub fn get_channel_device_snapshots(
         &self,
         channel_id: i32,
@@ -198,8 +186,7 @@ impl NGSouthwardManager {
     }
 
     /// Get the channel id for a specific device, if present in the index.
-    #[inline]
-    pub fn get_device_channel_id(&self, device_id: i32) -> Option<i32> {
+    pub(crate) fn get_device_channel_id(&self, device_id: i32) -> Option<i32> {
         self.runtime
             .index
             .devices
@@ -211,7 +198,6 @@ impl NGSouthwardManager {
     ///
     /// # Performance
     /// This is an **O(1)** lookup backed by `DashMap` and returns `Arc<PointMeta>` so clones are cheap.
-    #[inline]
     pub fn get_point_meta(&self, point_id: i32) -> Option<Arc<PointMeta>> {
         self.runtime
             .index
@@ -224,7 +210,6 @@ impl NGSouthwardManager {
     }
 
     /// Get runtime point by `point_id` (O(1)).
-    #[inline]
     pub fn get_runtime_point(&self, point_id: i32) -> Option<Arc<dyn RuntimePoint>> {
         self.runtime
             .index
@@ -237,7 +222,6 @@ impl NGSouthwardManager {
     }
 
     /// Get both `PointMeta` and runtime point with a single DashMap lookup (hot-path helper).
-    #[inline]
     pub fn get_point_entry(
         &self,
         point_id: i32,
@@ -253,8 +237,7 @@ impl NGSouthwardManager {
     }
 
     /// Find device id by name.
-    #[inline]
-    pub fn find_device_id_by_name(&self, device_name: &str) -> Option<i32> {
+    pub fn device_id_by_name(&self, device_name: &str) -> Option<i32> {
         self.runtime
             .index
             .device_name_index
@@ -263,7 +246,6 @@ impl NGSouthwardManager {
     }
 
     /// Get collectable device IDs for a specific channel (enabled devices only).
-    #[inline]
     pub fn get_collectable_device_ids(&self, channel_id: i32) -> Vec<i32> {
         self.runtime
             .index
@@ -290,7 +272,7 @@ impl NGSouthwardManager {
                 .index
                 .channels
                 .iter()
-                .filter(|entry| entry.state.is_connected())
+                .filter(|entry| entry.state.phase.is_connected())
         };
         let mut connected_channels =
             Buffer::try_with_capacity(&self.allocation_budget, channels().count())?;
@@ -371,7 +353,7 @@ impl NGSouthwardManager {
             let Some(channel) = self.runtime.index.channels.get(&channel_id) else {
                 continue;
             };
-            if !channel.state.is_connected() {
+            if !channel.state.phase.is_connected() {
                 continue;
             }
 

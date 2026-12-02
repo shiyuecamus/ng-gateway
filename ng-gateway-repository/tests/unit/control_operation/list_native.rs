@@ -3,7 +3,7 @@
 
 use super::{
     fixture::{Fixture, TestResult},
-    ControlOperationRepository, ControlOperationSearch,
+    ControlOperationSearch, SqliteControlOperations,
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
@@ -79,7 +79,7 @@ async fn list_principal_receipt_survives_waiter_abort_until_native_reset_and_joi
     let database = fixture.db.clone();
     let submitted = receiving.clone();
     let mut waiter = tokio::spawn(async move {
-        ControlOperationRepository::list(
+        SqliteControlOperations::list(
             &database,
             ControlOperationSearch {
                 principal: Some(&principal),
@@ -90,7 +90,7 @@ async fn list_principal_receipt_survives_waiter_abort_until_native_reset_and_joi
                 authority_id: None,
                 from: None,
                 until: None,
-                before: None,
+                continuation: None,
                 limit: 1,
             },
             &submitted,

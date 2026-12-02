@@ -4,14 +4,12 @@
 //! intentionally rejected at configuration conversion: their URI cannot be safely
 //! inferred from a later connection to a potentially different namespace table.
 
+use ng_gateway_models::control::binding::ControlFootprint;
 use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::{
-    control_binding::ControlFootprint,
-    error::{DriverError, DriverResult},
-};
-use opcua_types::namespaces::NamespaceMap;
+use ng_gateway_sdk::error::{DriverError, DriverResult};
 use opcua_types::{
     array::{values::Values, Array},
+    namespaces::NamespaceMap,
     Identifier, NodeId, StatusCode,
 };
 use serde::{Deserialize, Serialize};

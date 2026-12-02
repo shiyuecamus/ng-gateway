@@ -32,14 +32,12 @@ pub struct S7Connector {
 }
 
 impl S7Connector {
-    #[inline]
     fn socket_addr(&self) -> DriverResult<SocketAddr> {
         format!("{}:{}", self.channel.config.host, self.channel.config.port)
             .parse::<SocketAddr>()
             .map_err(|e| DriverError::ConfigurationError(format!("Invalid socket address: {e}")))
     }
 
-    #[inline]
     fn build_session_config(&self) -> DriverResult<Arc<ConnectionConfig>> {
         let (src, dst) = match self.channel.config.tsap {
             TsapConfig::RackSlot { rack, slot } => {
@@ -80,7 +78,6 @@ impl Connector for S7Connector {
     type Handle = S7Handle;
     type Session = S7Session;
 
-    #[inline]
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where
         Self: Sized,

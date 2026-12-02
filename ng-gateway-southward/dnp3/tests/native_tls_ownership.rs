@@ -14,7 +14,7 @@ use std::{
     error::Error,
     io::{self, Read, Write},
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 use tokio::{sync::oneshot, time::timeout};
@@ -45,20 +45,6 @@ fn checkpoint(phase: &str) -> io::Result<()> {
     io::stdin().read_exact(&mut [0])
 }
 
-/// Keep the actual client's material path identifiable in the allocator call stacks.
-#[inline(never)]
-fn traced_dnp3_identity(directory: &Path, minimum: MinTlsVersion) -> TestResult<TlsClientConfig> {
-    let config = TlsClientConfig::full_pki(
-        Some("localhost".into()),
-        &directory.join("authority.pem"),
-        &directory.join("client.pem"),
-        &directory.join("client.key"),
-        None,
-        minimum,
-    )?;
-    Ok(std::hint::black_box(config))
-}
-
 /// Join the original native task after the independently verified TLS outcome.
 #[tokio::test]
 #[ignore = "requires the disposable loopback OpenSSL peer and lifetime observer"]
@@ -77,7 +63,14 @@ async fn native_dnp3_tls_geometry_releases_signer_at_join() -> TestResult<()> {
     let expect_refusal = env::var_os("NG_DNP3_TLS_EXPECT_REFUSAL").is_some();
 
     checkpoint("before-material")?;
-    let config = traced_dnp3_identity(&directory, minimum)?;
+    let config = TlsClientConfig::full_pki(
+        Some("localhost".into()),
+        &directory.join("authority.pem"),
+        &directory.join("client.pem"),
+        &directory.join("client.key"),
+        None,
+        minimum,
+    )?;
     checkpoint("prepared")?;
     let (mut builder, channel) =
         MasterBuilder::new(MasterChannelConfig::new(EndpointAddress::try_new(1)?));

@@ -4,13 +4,11 @@
 //! The endpoint is intentionally mounted outside the `/api` router prefix to make
 //! Kubernetes `ServiceMonitor` / `PodMonitor` configuration straightforward.
 
-use crate::AppState;
+use crate::ManagementServices;
 use actix_web::{web, HttpResponse};
-use std::sync::Arc;
 use tracing::warn;
 
 /// Configure Prometheus metrics routes.
-#[inline]
 pub fn configure_metrics_routes(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::resource("/metrics")
@@ -28,8 +26,8 @@ pub fn configure_metrics_routes(cfg: &mut web::ServiceConfig) {
 /// # Notes
 /// - For Phase 0, system metrics are updated right before encoding.
 /// - All other metrics registered into the global registry will be included automatically.
-async fn metrics_handler(state: web::Data<Arc<AppState>>) -> HttpResponse {
-    match state.gateway.export_prometheus_metrics().await {
+async fn metrics_handler(state: web::Data<ManagementServices>) -> HttpResponse {
+    match state.metrics.export_prometheus_metrics().await {
         Ok(payload) => HttpResponse::Ok()
             .content_type(payload.content_type)
             .body(payload.body),

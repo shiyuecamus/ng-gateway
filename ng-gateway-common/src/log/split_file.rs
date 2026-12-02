@@ -9,7 +9,7 @@
 
 use super::span_ext::ChannelIdExt;
 use dashmap::{DashMap, Entry};
-use ng_gateway_models::settings::{LoggingFileRotation, LoggingFormat, RotationMode, TimeRotation};
+use ng_gateway_domain::settings::{LoggingFileRotation, LoggingFormat, RotationMode, TimeRotation};
 use ng_gateway_sdk::log::fields as log_fields;
 use serde_json;
 use std::{
@@ -41,7 +41,6 @@ use tracing_subscriber::{layer::Context, registry::LookupSpan, Layer};
 /// - Replace other characters with `_`
 /// - Trim `_` on both ends
 /// - Trim to a reasonable length to avoid filesystem/path issues
-#[inline]
 fn sanitize_file_stem_label(raw: &str) -> Arc<str> {
     const MAX_LEN: usize = 64;
     let mut out = String::with_capacity(raw.len().min(MAX_LEN));
@@ -223,7 +222,6 @@ impl SplitFileRegistry {
         }
     }
 
-    #[inline]
     fn get_or_create_writer(&self, key: Arc<str>, file_name: String) -> NonBlocking {
         match self.writers.entry(Arc::clone(&key)) {
             Entry::Occupied(o) => o.get().clone(),
@@ -245,14 +243,14 @@ impl SplitFileRegistry {
     }
 
     /// Get or create a writer for a specific driver type.
-    fn get_or_create_driver_writer(&self, driver_type: Arc<str>) -> NonBlocking {
+    fn driver_writer(&self, driver_type: Arc<str>) -> NonBlocking {
         let file = format!("driver_{}.log", &*driver_type);
         let key: Arc<str> = Arc::<str>::from(format!("driver::{driver_type}"));
         self.get_or_create_writer(key, file)
     }
 
     /// Get or create a writer for a specific plugin type.
-    fn get_or_create_plugin_writer(&self, plugin_type: Arc<str>) -> NonBlocking {
+    fn plugin_writer(&self, plugin_type: Arc<str>) -> NonBlocking {
         let file = format!("plugin_{}.log", &*plugin_type);
         let key: Arc<str> = Arc::<str>::from(format!("plugin::{plugin_type}"));
         self.get_or_create_writer(key, file)
@@ -405,12 +403,10 @@ impl Write for RotatingFileAppender {
     }
 }
 
-#[inline]
 fn rotation_has_size(mode: &RotationMode) -> bool {
     matches!(mode, RotationMode::Size | RotationMode::Both)
 }
 
-#[inline]
 fn rotation_has_time(mode: &RotationMode) -> bool {
     matches!(mode, RotationMode::Time | RotationMode::Both)
 }
@@ -431,7 +427,6 @@ fn compute_active_name(
     }
 }
 
-#[inline]
 fn rotated_path(dir: &Path, base_name: &str, idx: usize) -> PathBuf {
     dir.join(format!("{base_name}.{idx}"))
 }
@@ -490,7 +485,6 @@ struct EventFieldsFormatter {
 }
 
 impl EventFieldsFormatter {
-    #[inline]
     fn push_kv(&mut self, key: &str, value: impl Display) {
         if key == log_fields::MESSAGE {
             // `message` is handled separately to keep output stable.
@@ -556,12 +550,10 @@ impl SplitFileLayer {
         }
     }
 
-    #[inline]
     pub fn set_format(&mut self, format: LoggingFormat) {
         self.format = format;
     }
 
-    #[inline]
     pub fn set_include_span_fields(&mut self, enabled: bool) {
         self.include_span_fields = enabled;
     }
@@ -610,8 +602,8 @@ where
 
         // Get appropriate writer
         let mut writer = match (source, driver_type, plugin_type) {
-            (Some(LogSource::Driver), Some(dt), _) => self.registry.get_or_create_driver_writer(dt),
-            (Some(LogSource::Plugin), _, Some(pt)) => self.registry.get_or_create_plugin_writer(pt),
+            (Some(LogSource::Driver), Some(dt), _) => self.registry.driver_writer(dt),
+            (Some(LogSource::Plugin), _, Some(pt)) => self.registry.plugin_writer(pt),
             _ => self.registry.get_host_writer(),
         };
 

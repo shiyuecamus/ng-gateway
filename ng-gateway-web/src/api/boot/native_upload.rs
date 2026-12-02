@@ -2,13 +2,14 @@
 
 use crate::{
     ingress::{input_error, RequestArrival},
-    AppState,
+    response::{error::WebError, WebResult},
+    ManagementServices,
 };
 use actix_multipart::Multipart;
 use futures_util::Stream;
-use ng_gateway_error::{web::WebError, NGError, WebResult};
+use ng_gateway_domain::{domain::native_artifact::PluginKind, error::NGError};
+use ng_gateway_models::artifact_platform::BinaryOsType;
 use ng_gateway_runtime::admission::output::Output;
-use ng_gateway_sdk::{bin_inspect::BinaryOsType, plugin_identity::PluginKind};
 use std::{
     future::poll_fn,
     io::Write,
@@ -35,7 +36,7 @@ async fn next<S: Stream + Unpin>(stream: &mut S, request: &Output) -> WebResult<
 pub(super) async fn receive(
     multipart: &mut Multipart,
     arrival: &RequestArrival,
-    state: &AppState,
+    state: &ManagementServices,
     kind: PluginKind,
     directory: Option<PathBuf>,
 ) -> WebResult<(NamedTempFile, OwnedSemaphorePermit)> {

@@ -10,7 +10,6 @@
 
 use super::super::{
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
-    control_binding::{ControlBinding, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
     southward::{
         concurrency::CollectorConcurrencyProfile, CollectItem, CollectionGroupKey, Driver,
@@ -21,10 +20,13 @@ use super::super::{
         r#loop::{SupervisorHandle, SupervisorLoop},
         state::ConnectionState,
     },
-    value::NGValue,
 };
 use async_trait::async_trait;
 use downcast_rs::{impl_downcast, DowncastSync};
+use ng_gateway_models::{
+    control::binding::{ControlBinding, PhysicalAuthorityId},
+    value::NGValue,
+};
 use std::{mem, sync::Arc};
 use tokio::sync::{watch, Mutex};
 
@@ -50,7 +52,6 @@ pub trait SouthwardHandle: DowncastSync + Send + Sync + 'static {
     ///
     /// When connected, `SupervisedDriver` will prefer this value over any connector/default hint.
     /// Implementations should return a stable value and avoid allocations.
-    #[inline]
     fn collector_concurrency_profile(&self) -> CollectorConcurrencyProfile {
         CollectorConcurrencyProfile::serial()
     }
@@ -109,13 +110,11 @@ where
     C::Handle: SouthwardHandle,
 {
     /// Create a supervised driver from an already configured supervisor loop.
-    #[inline]
     pub fn new(supervisor: SupervisorLoop<C>) -> Self {
         Self::new_with_concurrency_profile(supervisor, CollectorConcurrencyProfile::serial())
     }
 
     /// Create a supervised driver with an explicit default concurrency profile.
-    #[inline]
     pub fn new_with_concurrency_profile(
         supervisor: SupervisorLoop<C>,
         concurrency_profile_default: CollectorConcurrencyProfile,
@@ -127,7 +126,6 @@ where
         }
     }
 
-    #[inline]
     fn load_handle(&self) -> DriverResult<Arc<C::Handle>> {
         self.supervisor
             .load_handle()
@@ -199,14 +197,12 @@ where
         Ok(())
     }
 
-    #[inline]
     fn collection_group_key(&self, device: &dyn RuntimeDevice) -> Option<CollectionGroupKey> {
         self.supervisor
             .load_handle()
             .and_then(|h| h.collection_group_key(device))
     }
 
-    #[inline]
     fn collector_concurrency_profile(&self) -> CollectorConcurrencyProfile {
         self.supervisor
             .load_handle()
@@ -214,7 +210,6 @@ where
             .unwrap_or(self.concurrency_profile_default)
     }
 
-    #[inline]
     async fn collect_data(
         &self,
         items: &[CollectItem],
@@ -227,7 +222,6 @@ where
         h.collect_data(items, context).await
     }
 
-    #[inline]
     async fn execute_action(
         &self,
         device: Arc<dyn RuntimeDevice>,
@@ -247,7 +241,6 @@ where
         h.execute_action(device, action, parameters, context).await
     }
 
-    #[inline]
     async fn write_point(
         &self,
         device: Arc<dyn RuntimeDevice>,
@@ -267,7 +260,6 @@ where
         h.write_point(device, point, value, context).await
     }
 
-    #[inline]
     fn subscribe_connection_state(&self) -> watch::Receiver<Arc<ConnectionState>> {
         self.supervisor.subscribe_state()
     }

@@ -1,7 +1,7 @@
 //! Pure native fingerprint and real SQLite replay receiving; no registration or control execution.
 use super::{
     fixture::{Fixture, TestResult},
-    ControlCapacity, ControlError, ControlOperationRepository,
+    ControlCapacity, ControlError, SqliteControlOperations,
 };
 use crate::control_operation::{
     canonical_json, encoded_size, invalid, validate_identity, IdentityFingerprint,
@@ -265,53 +265,53 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
     let stable = original.used_bytes();
     let rows = occupy(&fixture.rows)?;
     assert!(matches!(
-        ControlOperationRepository::get_by_idempotency(
-            &fixture.db,
-            "user:7",
-            "control",
-            "saved-key",
-            &body,
-            &limits(),
-            &receiving
-        )
-        .await,
+        SqliteControlOperations::new(fixture.db.clone())
+            .get_by_idempotency(
+                "user:7",
+                "control",
+                "saved-key",
+                &body,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::Database(_))
     ));
     drop(rows);
     let pressure = occupy(&original)?;
     assert!(matches!(
-        ControlOperationRepository::get_by_idempotency(
-            &fixture.db,
-            "user:7",
-            "control",
-            "saved-key",
-            &body,
-            &limits(),
-            &receiving
-        )
-        .await,
+        SqliteControlOperations::new(fixture.db.clone())
+            .get_by_idempotency(
+                "user:7",
+                "control",
+                "saved-key",
+                &body,
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::ReceivingCapacity)
     ));
     drop(pressure);
     for _ in 0..3 {
-        let result = ControlOperationRepository::get_by_idempotency(
-            &fixture.db,
-            "user:7",
-            "control",
-            "saved-key",
-            &body,
-            &limits(),
-            &receiving,
-        )
-        .await?
-        .ok_or("saved intent absent")?;
+        let result = SqliteControlOperations::new(fixture.db.clone())
+            .get_by_idempotency(
+                "user:7",
+                "control",
+                "saved-key",
+                &body,
+                &limits(),
+                &receiving,
+            )
+            .await?
+            .ok_or("saved intent absent")?;
         assert_eq!(result.client_request, body);
         assert!(result.state.is_terminal());
         assert_eq!(receiving.bytes(), 0);
         drop(result);
         assert_eq!(original.used_bytes(), stable);
     }
-    assert!(ControlOperationRepository::find_by_identity(
+    assert!(SqliteControlOperations::find_by_identity(
         &fixture.db,
         "other",
         "control",
@@ -322,19 +322,19 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
     .await?
     .is_none());
     assert!(matches!(
-        ControlOperationRepository::get_by_idempotency(
-            &fixture.db,
-            "user:7",
-            "control",
-            "saved-key",
-            &serde_json::json!({"different":true}),
-            &limits(),
-            &receiving
-        )
-        .await,
+        SqliteControlOperations::new(fixture.db.clone())
+            .get_by_idempotency(
+                "user:7",
+                "control",
+                "saved-key",
+                &serde_json::json!({"different":true}),
+                &limits(),
+                &receiving
+            )
+            .await,
         Err(ControlError::IdempotencyConflict)
     ));
-    let result = ControlOperationRepository::find_by_identity(
+    let result = SqliteControlOperations::find_by_identity(
         &fixture.db,
         "user:7",
         "control",
@@ -368,18 +368,18 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
                 .await
                 .err()
                 .ok_or("original complete identity decode accepted corrupt row")?;
-        let actual = ControlOperationRepository::get_by_idempotency(
-            &fixture.db,
-            "user:7",
-            "control",
-            "saved-key",
-            &body,
-            &limits(),
-            &receiving,
-        )
-        .await
-        .err()
-        .ok_or("replay skipped corrupt complete record")?;
+        let actual = SqliteControlOperations::new(fixture.db.clone())
+            .get_by_idempotency(
+                "user:7",
+                "control",
+                "saved-key",
+                &body,
+                &limits(),
+                &receiving,
+            )
+            .await
+            .err()
+            .ok_or("replay skipped corrupt complete record")?;
         assert!(!matches!(actual, ControlError::IdempotencyConflict));
         assert_eq!(actual.to_string(), expected.to_string());
         drop(actual);
@@ -456,7 +456,7 @@ async fn received_identity_arguments_survive_waiter_abort_until_actual_native_re
             max_footprints: 16,
             max_binding_bytes: 4096,
         };
-        ControlOperationRepository::find_by_identity(
+        SqliteControlOperations::find_by_identity(
             &database,
             &principal,
             &scope,

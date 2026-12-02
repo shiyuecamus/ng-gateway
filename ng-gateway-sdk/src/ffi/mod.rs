@@ -4,6 +4,48 @@
 //! - This module is **not** part of the public SDK surface.
 //! - It exists to keep `ng_driver_factory!` / `ng_plugin_factory!` expansions small and readable.
 
+pub mod abi;
+pub mod budget;
+pub mod capability_invoke;
+pub mod capability_response;
+pub(crate) mod client;
+pub mod control_binding;
+pub mod control_progress;
+pub mod deadline;
+pub mod driver_conversion;
+pub mod driver_properties;
+pub mod engineering_compilation;
+pub mod engineering_model;
+pub mod engineering_original;
+mod engineering_sources;
+pub mod ethernet_capture;
+pub mod extension;
+pub mod factory;
+pub mod ingress;
+pub mod lease;
+mod lifecycle;
+mod northward_delivery;
+pub mod northward_instance;
+pub mod northward_runtime;
+pub mod object;
+pub mod observer;
+pub mod operation;
+mod owned;
+pub mod point_metadata;
+pub mod point_sample;
+#[cfg(feature = "phase01-observation")]
+#[doc(hidden)]
+pub mod preparation_observer;
+pub mod revocation;
 pub mod runtime;
 pub mod runtime_aware;
-pub mod util;
+pub mod runtime_changes;
+pub mod sample_batch;
+pub mod sample_generation;
+pub mod sample_ingress;
+pub mod sample_work;
+pub mod scalar;
+pub mod southward_instance;
+pub mod southward_material;
+pub mod transport_meter;
+pub mod wire;

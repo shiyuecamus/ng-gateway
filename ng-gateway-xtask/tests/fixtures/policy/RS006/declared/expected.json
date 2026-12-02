@@ -1,0 +1,11 @@
+[
+  [".cargo/config.toml", "build", "warnings=allow", "\"allow\"", null],
+  [".cargo/config.toml", "build.rustdocflags", "--force-warn=unused-imports", "\"--force-warn unused-imports\"", 0],
+  [".cargo/config.toml", "target.cfg(unix).rustflags", "--allow=unused-variables", "\"-vAunused-variables\"", 0],
+  [".cargo/config.toml", "target.cfg(unix).rustflags", "--allow=clippy::let_unit_value", "\"--allow=clippy::let_unit_value\"", 1],
+  [".cargo/config.toml", "target.cfg(unix).rustflags", "--cap-lints=warn", "\"--cap-lints=warn\"", 2],
+  ["Cargo.toml", "workspace.lints", "--allow=unused", "\"allow\"", null],
+  ["Cargo.toml", "workspace.lints", "--allow=clippy::wildcard_imports", "\"allow\"", null],
+  ["local/Cargo.toml", "lint-local", "--allow=dead_code", "\"allow\"", null],
+  ["local/Cargo.toml", "lint-local", "--allow=clippy::needless_borrow", "\"allow\"", null]
+]

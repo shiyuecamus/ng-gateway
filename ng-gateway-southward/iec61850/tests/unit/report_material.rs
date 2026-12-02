@@ -1,7 +1,7 @@
 //! Physical text sharing, independent logical transforms and failed-group fencing.
 
 use super::*;
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_sdk::admission::ByteBudget;
 use std::alloc::Layout;
 
 /// A real configured private VisibleString member supports both text and numeric views.

@@ -17,20 +17,20 @@ use super::{
     handle::PulsarHandle,
     session::{PulsarSession, PulsarSessionArgs},
 };
+use ng_gateway_northward_codec::downlink::{DownlinkKind, DownlinkRouteTable};
+use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
-    northward::{
-        downlink::{DownlinkKind, DownlinkRouteTable},
-        runtime_api::NorthwardRuntimeApi,
-        NorthwardIngress, NorthwardInitContext,
-    },
+    northward::event_ingress::NorthwardEventSender,
+    northward::{runtime_api::NorthwardRuntimeApi, NorthwardInitContext},
     retry::RetryPolicy,
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
+
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
@@ -45,7 +45,7 @@ pub struct PulsarConnector {
     app_id: i32,
     app_name: String,
     runtime: Arc<dyn NorthwardRuntimeApi>,
-    events_tx: mpsc::Sender<NorthwardIngress>,
+    events_tx: NorthwardEventSender,
     retry_policy: RetryPolicy,
     downlink_routes: Option<Arc<DownlinkRouteTable>>,
 }
@@ -74,15 +74,17 @@ impl PulsarConnector {
             ],
             &ctx.allocation_budget,
         )?;
+        let allocation_budget = native_budget(&ctx.allocation_budget)
+            .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
 
         Ok(Self {
             config,
-            allocation_budget: ctx.allocation_budget.clone(),
-            attempt: Shared::try_new(&ctx.allocation_budget, || Mutex::new(None)).map_err(
-                |error| NorthwardError::RuntimeError {
+            attempt: Shared::try_new(&allocation_budget, || Mutex::new(None)).map_err(|error| {
+                NorthwardError::RuntimeError {
                     reason: format!("Pulsar connector owner admission failed: {error}"),
-                },
-            )?,
+                }
+            })?,
+            allocation_budget,
             app_id: ctx.app_id,
             app_name: ctx.app_name,
             runtime: ctx.runtime,
@@ -99,7 +101,6 @@ impl Connector for PulsarConnector {
     type Handle = PulsarHandle;
     type Session = PulsarSession;
 
-    #[inline]
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where
         Self: Sized,
@@ -149,7 +150,7 @@ impl Connector for PulsarConnector {
                 self.app_name.clone(),
                 Arc::clone(&self.runtime),
                 outbound_tx,
-                ng_gateway_runtime::cancellation::Cancellation::from(&attempt.cancel),
+                ng_gateway_sdk::cancellation::Cancellation::from(&attempt.cancel),
                 self.allocation_budget.clone(),
             )),
             pulsar,

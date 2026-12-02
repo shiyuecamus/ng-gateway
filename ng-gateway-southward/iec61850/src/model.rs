@@ -2,10 +2,11 @@
 use crate::config::{
     ControlPointConfig, MmsConfig, ParameterWritePointConfig, ReadPointConfig, RootReference,
 };
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     southward::{
         model::ConnectionPolicy,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         DriverConfig, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
     transform::Transform,

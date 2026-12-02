@@ -1346,7 +1346,7 @@ fn mapping_limits_field(path: String) -> Node {
     Node::Field(Box::new(Field {
         path, label:ui_text!(en="Mapping resource limits",zh="映射资源上限"),
         data_type:UiDataType::Any,
-        default_value:Some(json!(ng_gateway_sdk::northward::mapping::MappingLimits::default())),
+        default_value:Some(json!(ng_gateway_northward_codec::mapping::MappingLimits::default())),
         order:Some(2), ui:Some(UiProps {help:Some(ui_text!(
             en="Limits for rules, expression bytes, depth, value nodes/bytes and shared work units. Resource denial is never ignored by lossy mapping.",
             zh="限制规则数、表达式字节、深度、值节点/字节及共享工作量；资源拒绝不会被容错映射忽略。")),..Default::default()}),

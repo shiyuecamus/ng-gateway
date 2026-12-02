@@ -1,15 +1,22 @@
 //! Per-destination latest-state delivery ledger, separate from event ordering.
 
+#[cfg(feature = "phase01-observation")]
+use crate::dirty_observation::{self, Point, MAX_CHANGED_POINTS};
 use crate::southward::snapshot_cache::{SnapshotDispatch, SnapshotRevision, SnapshotScope};
 use chrono::{DateTime, Utc};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::domain::resource_quota::{
-    northward_app_queue::{
-        AppQueueAdmissionRefusals, AppQueueDeliveryCompletions, AppQueueDeliveryProgress,
-        AppQueueRefusals, AppQueueRetention,
+use ng_gateway_domain::{
+    domain::resource_quota::{
+        northward_app_queue::{
+            AppQueueAdmissionRefusals, AppQueueDeliveryCompletions, AppQueueDeliveryProgress,
+            AppQueueRefusals, AppQueueRetention,
+        },
+        QuotaAmount, QuotaUsage,
     },
-    QuotaAmount, QuotaUsage,
+    error::{NGError, NGResult},
 };
+use ng_gateway_models::sample::{PointSample, SampleOrigin};
+#[cfg(feature = "phase01-observation")]
+use ng_gateway_models::value::NGValue;
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryError, DeliveryReceipt, DeliveryRequest},
@@ -17,7 +24,6 @@ use ng_gateway_sdk::{
         model::{AttributeData, QueuePolicy, TelemetryData},
         NorthwardData,
     },
-    sample::{PointSample, SampleOrigin},
 };
 use serde::Serialize;
 use std::{
@@ -112,6 +118,9 @@ pub(crate) struct DeliveryFailure {
     pub scope: RejectionScope,
     /// Actual terminal diagnostic data retires before its received responsibility.
     _receiving: Option<Shared<DataLease>>,
+    #[cfg(test)]
+    _linked_receiving:
+        Option<ng_gateway_sdk::allocation::Shared<ng_gateway_sdk::admission::DataLease>>,
 }
 
 impl std::fmt::Debug for DeliveryFailure {
@@ -126,6 +135,16 @@ impl std::fmt::Debug for DeliveryFailure {
 
 impl DeliveryFailure {
     /// Keep an admitted terminal error until the worker has applied and logged it.
+    #[cfg(test)]
+    pub(crate) fn received_linked(
+        error: DeliveryError,
+        receiving: ng_gateway_sdk::allocation::Shared<ng_gateway_sdk::admission::DataLease>,
+    ) -> Self {
+        let mut failure = Self::from(error);
+        failure._linked_receiving = Some(receiving);
+        failure
+    }
+
     pub(crate) fn received(error: DeliveryError, receiving: Shared<DataLease>) -> Self {
         let mut failure = Self::from(error);
         failure._receiving = Some(receiving);
@@ -143,6 +162,8 @@ impl From<DeliveryError> for DeliveryFailure {
             error,
             scope,
             _receiving: None,
+            #[cfg(test)]
+            _linked_receiving: None,
         }
     }
 }
@@ -443,6 +464,21 @@ impl LatestDelivery {
                     current.token.origin.config_epoch != candidate.token.origin.config_epoch;
                 self.latest_bytes = self.latest_bytes.saturating_sub(current.bytes);
                 if changed {
+                    #[cfg(feature = "phase01-observation")]
+                    if let (true, Some(NGValue::UInt16(previous)), Some(NGValue::UInt16(next))) = (
+                        slot.in_flight.is_some()
+                            || slot.queued && slot.dirty && slot.blocked.is_none(),
+                        current.sample.value.as_ref(),
+                        candidate.sample.value.as_ref(),
+                    ) {
+                        dirty_observation::superseded(
+                            slot.in_flight,
+                            key.point_id,
+                            *previous,
+                            *next,
+                            now,
+                        );
+                    }
                     slot.dirty = true;
                     slot.retry_at = now;
                 }
@@ -643,8 +679,14 @@ impl LatestDelivery {
         let mut selected = Vec::new();
         let mut estimated_bytes = 0usize;
         let mut first: Option<LatestPoint> = None;
+        #[cfg(feature = "phase01-observation")]
+        let mut scans = (0, 0);
         for _ in 0..self.ready.len() {
             let key = self.ready.pop_front()?;
+            #[cfg(feature = "phase01-observation")]
+            {
+                scans.0 += 1;
+            }
             let Some(slot) = self.points.get_mut(&key) else {
                 continue;
             };
@@ -659,6 +701,10 @@ impl LatestDelivery {
                     && initial.device_name == point.device_name
                     && initial.metadata == point.metadata
             });
+            #[cfg(feature = "phase01-observation")]
+            {
+                scans.1 += usize::from(slot.retry_at > now);
+            }
             if slot.retry_at > now
                 || self.lifecycle_barriers.contains_key(&key.device_id)
                 || self.replay_needed.contains(&key.device_id)
@@ -676,6 +722,8 @@ impl LatestDelivery {
             }
             selected.push((key, point.token.clone(), point.sample.clone()));
         }
+        #[cfg(feature = "phase01-observation")]
+        dirty_observation::scanned(scans.0, scans.1, selected.len(), now);
         let first = first?;
         let id = Uuid::new_v4();
         let mut revisions = Vec::with_capacity(selected.len());
@@ -687,6 +735,28 @@ impl LatestDelivery {
             revisions.push((key, token));
             samples.push(sample);
         }
+        #[cfg(feature = "phase01-observation")]
+        dirty_observation::submitted(
+            id,
+            samples.len(),
+            || {
+                samples
+                    .iter()
+                    .take(MAX_CHANGED_POINTS)
+                    .map(|sample| {
+                        let value = match sample.value.as_ref() {
+                            Some(NGValue::UInt16(value)) => Some(*value),
+                            _ => None,
+                        };
+                        Point {
+                            id: sample.point_id,
+                            value,
+                        }
+                    })
+                    .collect()
+            },
+            now,
+        );
         let data = point_envelope(&first, samples);
         self.attempts.insert(
             id,
@@ -697,7 +767,7 @@ impl LatestDelivery {
         );
         Some(DeliveryRequest {
             delivery_id: id,
-            data: Arc::new(data),
+            data: Arc::new(data).into(),
             deadline: now + Duration::from_millis(self.policy.delivery_timeout_ms),
             max_payload_bytes: self.policy.delivery_max_payload_bytes as usize,
         })
@@ -723,6 +793,12 @@ impl LatestDelivery {
             }
             other => other,
         };
+        #[cfg(feature = "phase01-observation")]
+        dirty_observation::completed(
+            id,
+            matches!(result, Ok(receipt) if receipt.confirmation == DeliveryConfirmation::BrokerAcknowledged),
+            now,
+        );
         let outcome = match result {
             Ok(receipt) if receipt.confirmation == DeliveryConfirmation::NotApplicable => {
                 CompletionOutcome::NotApplicable
@@ -779,6 +855,8 @@ impl LatestDelivery {
                 Err(_) => {
                     slot.dirty = true;
                     slot.retry_at = now + Duration::from_millis(self.policy.delivery_retry_ms);
+                    #[cfg(feature = "phase01-observation")]
+                    dirty_observation::scheduled_retry(key.point_id, now);
                 }
             }
             if slot.dirty && slot.blocked.is_none() && !slot.queued {
@@ -819,6 +897,7 @@ impl LatestDelivery {
         self.refresh_pending_period(|| now);
     }
 
+    #[cfg(test)]
     pub(crate) fn repair_configuration(&mut self, now: Instant) -> NGResult<()> {
         self.repair_epoch = self
             .repair_epoch
@@ -1048,7 +1127,8 @@ impl Write for SizeCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_sdk::{northward::model::DeviceConnectedData, value::NGValue};
+    use ng_gateway_models::value::NGValue;
+    use ng_gateway_sdk::northward::model::DeviceConnectedData;
 
     fn dispatch(revision: u64, values: &[(i32, i64)]) -> SnapshotDispatch {
         let now = Utc::now();
@@ -1322,8 +1402,8 @@ mod tests {
             .expect("unchanged state retries");
         assert_ne!(retry.delivery_id, first.delivery_id);
         assert_eq!(
-            serde_json::to_value(&retry.data)?,
-            serde_json::to_value(&first.data)?
+            serde_json::to_value(retry.data.as_ref())?,
+            serde_json::to_value(first.data.as_ref())?
         );
         Ok(())
     }

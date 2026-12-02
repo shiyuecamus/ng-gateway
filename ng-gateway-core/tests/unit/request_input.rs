@@ -2,13 +2,17 @@
 //! These factories exercise receiving ownership; JSON backing is tested at actual Web ingress.
 
 use futures::task::AtomicWaker;
-use ng_gateway_models::web::input::{RequestInput, RequestOrigin};
+use ng_gateway_domain::web::input::{RequestInput, RequestOrigin};
 use ng_gateway_runtime::{
     admission::{output::Output, ByteBudget},
     allocation::Shared,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{alloc::Layout, io, time::Instant};
+use std::{
+    alloc::Layout,
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 
 /// A direct native fixture preserves one mutable original authority without creating HTTP input.
 #[derive(Debug)]

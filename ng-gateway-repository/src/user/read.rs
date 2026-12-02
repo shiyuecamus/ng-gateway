@@ -1,8 +1,19 @@
 //! Complete UserInfo snapshots, preserving original nullable/decode stage order.
-use crate::native_text::{self, TextError};
+use crate::{
+    native_text::{self, TextError},
+    persistence::integer_enum::Status as StoredStatus,
+};
 use futures_util::StreamExt;
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{domain::user::UserPageParams, enums::common::Status};
+use ng_gateway_domain::{
+    domain::user::UserPageQuery,
+    enums::common::Status,
+    error::storage::StorageError,
+    ports::user_profile::{
+        UserProfileFields, UserProfileJsonDecoder, UserProfileJsonError, UserProfilePageBounds,
+        UserProfileReadError, UserProfileRows,
+    },
+};
+use ng_gateway_models::query::PageWindowError;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
@@ -16,26 +27,36 @@ use sea_orm::{
 const COLUMNS: &str = r#""id","username","nickname","avatar","phone","email","status","additional_info","created_at","updated_at""#;
 /// Typed receiving/storage failures for this complete DTO surface.
 #[derive(Debug, thiserror::Error)]
-pub enum ReadError {
+pub(super) enum ReadError {
     /// Original storage/decoder error.
     #[error(transparent)]
     Storage(#[from] StorageError),
     /// Actual receiving capacity was refused.
     #[error("user receiving capacity exhausted")]
     Capacity,
-    /// Named invalid paging repair, without an arbitrary page-size cap.
-    #[error("page and pageSize must be positive and their offset must fit SQLite")]
-    InvalidPage,
+    /// The observed count cannot be represented by the page metadata.
+    #[error(transparent)]
+    PageCount(#[from] PageWindowError),
 }
+impl From<ReadError> for UserProfileReadError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Storage(error) => Self::Storage(error),
+            ReadError::Capacity => Self::Capacity,
+            ReadError::PageCount(error) => Self::PageCount(error),
+        }
+    }
+}
+
 impl From<DbErr> for ReadError {
     fn from(error: DbErr) -> Self {
-        Self::Storage(error.into())
+        Self::Storage(StorageError::database(error))
     }
 }
 impl From<TextError> for ReadError {
     fn from(error: TextError) -> Self {
         match error {
-            TextError::Storage(error) => Self::Storage(error),
+            TextError::Database(error) => Self::Storage(StorageError::database(error)),
             TextError::Capacity => Self::Capacity,
         }
     }
@@ -59,7 +80,7 @@ fn deferred<T: TryGetable>(row: &QueryResult, column: &str) -> Result<Option<T>,
     }
 }
 /// Prefix attempts retain required NULL until JSON and both dates have decoded.
-pub struct UserPrefix<'a> {
+struct UserPrefix<'a> {
     /// Original id decode attempt.
     pub id: Option<i32>,
     /// Original username decode attempt.
@@ -75,40 +96,17 @@ pub struct UserPrefix<'a> {
     /// Original status decode attempt.
     pub status: Option<Status>,
 }
-/// Resolved fields whose borrowed text remains attached to the snapshot.
-pub struct UserFields<'a> {
-    /// Original id field.
-    pub id: i32,
-    /// Original username field.
-    pub username: &'a str,
-    /// Original nickname field.
-    pub nickname: &'a str,
-    /// Original avatar field.
-    pub avatar: Option<&'a str>,
-    /// Original phone field.
-    pub phone: Option<&'a str>,
-    /// Original email field.
-    pub email: Option<&'a str>,
-    /// Original status field.
-    pub status: Status,
-    /// SQL NULL stays None; JSON null stays Some(Value::Null).
-    pub additional_info: Option<serde_json::Value>,
-    /// Original nullable creation date.
-    pub created_at: Option<DateTimeUtc>,
-    /// Original nullable update date.
-    pub updated_at: Option<DateTimeUtc>,
-}
 impl<'a> UserPrefix<'a> {
     /// Resolve required NULL in declaration order only after JSON/date attempts.
-    pub fn finish(
+    fn finish(
         self,
         additional_info: Option<serde_json::Value>,
         dates: (Option<DateTimeUtc>, Option<DateTimeUtc>),
-    ) -> Result<UserFields<'a>, ReadError> {
+    ) -> Result<UserProfileFields<'a>, ReadError> {
         fn required<T>(value: Option<T>, column: &str) -> Result<T, ReadError> {
             value.ok_or_else(|| DbErr::from(TryGetError::Null(format!("{column:?}"))).into())
         }
-        Ok(UserFields {
+        Ok(UserProfileFields {
             id: required(self.id, "id")?,
             username: required(self.username, "username")?,
             nickname: required(self.nickname, "nickname")?,
@@ -123,13 +121,13 @@ impl<'a> UserPrefix<'a> {
     }
 }
 /// A borrowed native row; Web never receives SQLx or QueryResult.
-pub struct UserRow<'a> {
+struct UserRow<'a> {
     row: &'a QueryResult,
     receiving: &'a Shared<DataLease>,
 }
-impl UserRow<'_> {
+impl<'row> UserRow<'row> {
     /// Try every prefix field in its original macro order.
-    pub fn prefix(&self) -> Result<UserPrefix<'_>, ReadError> {
+    fn prefix(&self) -> Result<UserPrefix<'row>, ReadError> {
         Ok(UserPrefix {
             id: deferred(self.row, "id")?,
             username: native_text::text(self.row, "username")?,
@@ -137,69 +135,76 @@ impl UserRow<'_> {
             avatar: native_text::text(self.row, "avatar")?,
             phone: native_text::text(self.row, "phone")?,
             email: native_text::text(self.row, "email")?,
-            status: deferred(self.row, "status")?,
+            status: deferred::<StoredStatus>(self.row, "status")?.map(Into::into),
         })
     }
     /// Borrow optional JSON with the original SQL type checks.
-    pub fn additional_json(&self) -> Result<Option<&[u8]>, ReadError> {
+    fn additional_json(&self) -> Result<Option<&'row [u8]>, ReadError> {
         Ok(native_text::json(self.row, "additional_info")?)
     }
     /// Preserve the original column and native serde error object.
-    pub fn json_error(error: serde_json::Error) -> StorageError {
+    fn json_error(error: serde_json::Error) -> StorageError {
         native_text::json_error("additional_info", error)
     }
     /// Try creation then update date, retaining input-bearing diagnostic text.
-    pub fn dates(&self) -> Result<(Option<DateTimeUtc>, Option<DateTimeUtc>), ReadError> {
+    fn dates(&self) -> Result<(Option<DateTimeUtc>, Option<DateTimeUtc>), ReadError> {
         let a = native_text::date(self.row, "created_at", self.receiving)?;
         let b = native_text::date(self.row, "updated_at", self.receiving)?;
         Ok((a, b))
     }
 }
-/// Original valid page metadata.
-#[derive(Clone, Copy)]
-pub struct PageBounds {
-    /// Count before the independent row query.
-    pub total: u64,
-    /// Original floating-point ceiling page count.
-    pub pages: u32,
-    /// Positive one-based page.
-    pub page: u32,
-    /// Positive limit, not a receiving allocation size.
-    pub page_size: u32,
-}
 /// Complete selected rows and their original receiving source.
-pub struct UserSnapshot {
+pub(super) struct UserSnapshot {
     rows: Buffer<QueryResult>,
     receiving: Shared<DataLease>,
-    pagination: Option<PageBounds>,
+    pagination: Option<UserProfilePageBounds>,
 }
+impl UserProfileRows for UserSnapshot {
+    fn pagination(&self) -> Option<UserProfilePageBounds> {
+        self.pagination
+    }
+
+    fn fields_at(
+        &self,
+        index: usize,
+        decode: &mut UserProfileJsonDecoder<'_>,
+    ) -> Option<Result<UserProfileFields<'_>, UserProfileReadError>> {
+        let row = UserRow {
+            row: self.rows.get(index)?,
+            receiving: &self.receiving,
+        };
+        Some((|| {
+            let prefix = row.prefix()?;
+            let additional = match row.additional_json()? {
+                None => None,
+                Some(bytes) => Some(decode(bytes).map_err(|error| match error {
+                    UserProfileJsonError::Capacity => UserProfileReadError::Capacity,
+                    UserProfileJsonError::Decode(error) => UserRow::json_error(error).into(),
+                })?),
+            };
+            let dates = row.dates()?;
+            prefix.finish(additional, dates).map_err(Into::into)
+        })())
+    }
+}
+
 impl UserSnapshot {
     /// Count then fetch, preserving inclusive naive-UTC time bounds and created_at DESC.
-    pub async fn page(
+    pub(super) async fn page(
         db: DatabaseConnection,
-        params: UserPageParams,
+        params: UserPageQuery,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
-        let page = params
-            .page
-            .page
-            .filter(|v| *v != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let page_size = params
-            .page
-            .page_size
-            .filter(|v| *v != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let offset = i64::try_from(u64::from(page - 1) * u64::from(page_size))
-            .map_err(|_| ReadError::InvalidPage)?;
+        let window = params.window;
+        let page_size = window.page_size();
         Self::sqlite(&db)?;
         let mut filter = String::new();
         for (present, clause) in [
             (params.username.is_some(), "username LIKE ?"),
             (params.status.is_some(), "status = ?"),
             (params.email.is_some(), "email LIKE ?"),
-            (params.time_range.start_time.is_some(), "created_at >= ?"),
-            (params.time_range.end_time.is_some(), "created_at <= ?"),
+            (params.start_time.is_some(), "created_at >= ?"),
+            (params.end_time.is_some(), "created_at <= ?"),
         ] {
             if present {
                 filter.push_str(if filter.is_empty() {
@@ -233,7 +238,7 @@ impl UserSnapshot {
             .map_err(sqlx::Error::Encode)
             .map_err(database)?;
         arguments
-            .add(offset)
+            .add(window.offset())
             .map_err(sqlx::Error::Encode)
             .map_err(database)?;
         let mut rows = Buffer::default();
@@ -250,16 +255,16 @@ impl UserSnapshot {
         Ok(Self {
             rows,
             receiving: receiving.clone(),
-            pagination: Some(PageBounds {
+            pagination: Some(UserProfilePageBounds {
                 total,
-                pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-                page,
+                pages: window.page_count(total)?,
+                page: window.page(),
                 page_size,
             }),
         })
     }
     /// Preserve the original absence of ORDER BY for list reads.
-    pub async fn list(
+    pub(super) async fn list(
         db: DatabaseConnection,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
@@ -280,7 +285,7 @@ impl UserSnapshot {
         })
     }
     /// Capture one row without decoding unrelated data on absence.
-    pub async fn detail(
+    pub(super) async fn detail(
         db: DatabaseConnection,
         id: i32,
         receiving: &Shared<DataLease>,
@@ -302,7 +307,7 @@ impl UserSnapshot {
         }))
     }
     /// Preserve the role-dialog's existence-only precheck, without decoding UserInfo.
-    pub async fn exists(
+    pub(super) async fn exists(
         db: DatabaseConnection,
         id: i32,
         receiving: &Shared<DataLease>,
@@ -323,17 +328,6 @@ impl UserSnapshot {
         .try_get(0)
         .map_err(database)?;
         Ok(count > 0)
-    }
-    /// Borrow the original selected rows.
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = UserRow<'_>> {
-        self.rows.iter().map(move |row| UserRow {
-            row,
-            receiving: &self.receiving,
-        })
-    }
-    /// Page metadata exists only on the page constructor.
-    pub fn pagination(&self) -> Option<PageBounds> {
-        self.pagination
     }
     fn sqlite(db: &DatabaseConnection) -> Result<(), ReadError> {
         if matches!(
@@ -365,7 +359,7 @@ impl UserSnapshot {
         Ok(args)
     }
     fn arguments(
-        params: &UserPageParams,
+        params: &UserPageQuery,
         original: &ByteBudget,
     ) -> Result<SqliteArguments, ReadError> {
         let owner = Shared::try_new(original, || {
@@ -411,10 +405,7 @@ impl UserSnapshot {
         if let Some(value) = &params.email {
             like(&mut args, &owner, value)?;
         }
-        for value in [params.time_range.start_time, params.time_range.end_time]
-            .into_iter()
-            .flatten()
-        {
+        for value in [params.start_time, params.end_time].into_iter().flatten() {
             args.add(native_text::time_parameter(value, &owner)?)
                 .map_err(sqlx::Error::Encode)
                 .map_err(database)?;

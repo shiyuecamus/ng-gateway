@@ -1,11 +1,13 @@
+#[path = "support/common.rs"]
 mod common;
+#[path = "common/control.rs"]
+mod control;
 #[path = "support/journal.rs"]
 mod journal;
 use journal::Journal;
 
-use common::{
-    build_init_context, build_test_actions, build_test_topology, init_tracing, CapturingIngress,
-};
+use common::{build_init_context, build_test_topology, init_tracing, CapturingIngress};
+use control::build_test_actions;
 use dnp3::{
     app::{control::CommandStatus, NullListener},
     link::{EndpointAddress, LinkErrorMode},
@@ -19,9 +21,9 @@ use ng_driver_dnp3::{
     connector::Dnp3Connector,
     types::{ControlCode, Dnp3ControlMode, Dnp3Parameter},
 };
+use ng_gateway_models::control::{binding::PhysicalAuthorityId, phase::ControlSendPhase};
 use ng_gateway_sdk::{
-    control::{ControlBindingRequest, ControlOutcome, ControlSendPhase},
-    control_binding::PhysicalAuthorityId,
+    control::{ControlBindingRequest, ControlOutcome},
     southward::{
         supervised::SupervisedDriver,
         validation::{ActionInputLimits, ActionInputs},
@@ -99,7 +101,7 @@ async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestR
     driver.start().await?;
     let mut connection = driver.subscribe_connection_state();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !connection.borrow().is_connected() {
+        while !connection.borrow().phase.is_connected() {
             connection
                 .changed()
                 .await

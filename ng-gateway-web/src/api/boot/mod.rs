@@ -1,9 +1,9 @@
 //! Boot API routes
-mod action;
-mod app;
-mod app_sub;
+pub(crate) mod action;
+pub(crate) mod app;
+pub(crate) mod app_sub;
 mod auth;
-mod branding;
+pub(crate) mod branding;
 mod certificate;
 mod channel;
 mod channel_capability;
@@ -12,23 +12,24 @@ mod device;
 mod driver;
 mod engineering;
 pub(crate) mod import;
-mod menu;
+pub(crate) mod menu;
 mod native_upload;
 mod net_debug;
 mod network;
 mod opcua_client;
 mod opcua_server;
-mod plugin;
+mod page_projection;
+pub(crate) mod plugin;
 mod point;
-mod role;
+pub(crate) mod role;
 pub(crate) mod system;
-mod user;
+pub(crate) mod topology;
+pub(crate) mod user;
 mod ws;
 
 use crate::{
     ingress::{self, owner::Owner, ApiJsonLimits, JsonPolicy},
     middleware::{auth::Authentication, authorization::Authorization},
-    validation::EntityValidator,
 };
 use actix_web::{
     dev::HttpServiceFactory,
@@ -36,11 +37,11 @@ use actix_web::{
     middleware::{from_fn, Compress},
     web,
 };
-use ng_gateway_common::permission::NGPermChecker;
-use ng_gateway_error::{rbac::RBACError, NGResult};
+use ng_gateway_domain::{
+    error::{rbac::RBACError, NGResult},
+    PermChecker,
+};
 use ng_gateway_runtime::allocation::Shared;
-use std::sync::Arc;
-use tracing::instrument;
 
 /// Require the sole product API contract.
 pub struct ApiBootGuard;
@@ -61,11 +62,13 @@ pub(crate) fn quota_management_scope(
     router_prefix: &str,
     owner: Shared<Owner>,
     policy: JsonPolicy,
+    settings: web::Data<system::SettingsRead>,
 ) -> impl HttpServiceFactory {
     web::scope(&system::quota_mount_path(router_prefix))
         .guard(ApiBootGuard)
         .app_data(owner)
         .app_data(policy)
+        .app_data(settings)
         .wrap(Authorization)
         .wrap(Authentication)
         .wrap(from_fn(ingress::bind_output))
@@ -75,23 +78,39 @@ pub(crate) fn quota_management_scope(
 }
 
 /// Configure all boot routes
-pub fn configure_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
+pub(crate) fn configure_routes(
+    cfg: &mut web::ServiceConfig,
+    limits: ApiJsonLimits,
+    settings_read: web::Data<system::SettingsRead>,
+    branding: web::Data<branding::BrandingWrites>,
+    logging: web::Data<system::LoggingAccess>,
+) {
     cfg.configure(configure_public_routes)
-        .configure(move |cfg| configure_protected_routes(cfg, limits));
+        .configure(move |cfg| {
+            configure_protected_routes(cfg, limits, settings_read, branding, logging)
+        });
 }
 
 /// Configure public routes that don't require authentication
 fn configure_public_routes(cfg: &mut web::ServiceConfig) {
     cfg.route(
         format!("{}/login", auth::ROUTER_PREFIX).as_str(),
-        web::post().guard(ApiBootGuard).to(auth::login),
+        web::post()
+            .guard(ApiBootGuard)
+            .to(crate::response::handler::RetainedHandler(auth::login)),
     )
     // Upgrade endpoints consume an authenticated one-time ticket before producing 101.
     .service(web::scope(ws::ROUTER_PREFIX).configure(ws::configure_routes));
 }
 
 /// Protected endpoints use the persistent session and shared permission authority.
-fn configure_protected_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimits) {
+fn configure_protected_routes(
+    cfg: &mut web::ServiceConfig,
+    limits: ApiJsonLimits,
+    settings_read: web::Data<system::SettingsRead>,
+    branding: web::Data<branding::BrandingWrites>,
+    logging: web::Data<system::LoggingAccess>,
+) {
     cfg.service(
         web::scope("")
             .guard(ApiBootGuard)
@@ -107,7 +126,11 @@ fn configure_protected_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimit
                 web::scope(user::ROUTER_PREFIX)
                     .configure(move |cfg| user::configure_routes(cfg, limits)),
             )
-            .service(web::scope(branding::ROUTER_PREFIX).configure(branding::configure_routes))
+            .service(
+                web::scope(branding::ROUTER_PREFIX)
+                    .app_data(branding)
+                    .configure(branding::configure_routes),
+            )
             .service(
                 web::scope(channel::ROUTER_PREFIX)
                     .configure(channel::configure_routes)
@@ -144,7 +167,12 @@ fn configure_protected_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimit
             .service(web::scope(app_sub::ROUTER_PREFIX).configure(app_sub::configure_routes))
             .service(web::scope(net_debug::ROUTER_PREFIX).configure(net_debug::configure_routes))
             .service(web::scope(network::ROUTER_PREFIX).configure(network::configure_routes))
-            .service(web::scope(system::ROUTER_PREFIX).configure(system::configure_routes)),
+            .service(
+                web::scope(system::ROUTER_PREFIX)
+                    .app_data(settings_read)
+                    .app_data(logging)
+                    .configure(system::configure_routes),
+            ),
     );
 }
 
@@ -158,7 +186,7 @@ fn configure_protected_routes(cfg: &mut web::ServiceConfig, limits: ApiJsonLimit
 /// * `NGResult<()>` - Success or error result
 pub async fn init_rbac_rules(
     router_prefix: &str,
-    perm_checker: &NGPermChecker,
+    perm_checker: &dyn PermChecker,
 ) -> NGResult<(), RBACError> {
     auth::init_rbac_rules(router_prefix, perm_checker).await?;
 
@@ -216,17 +244,4 @@ pub async fn init_rbac_rules(
     system::init_rbac_rules(router_prefix, perm_checker).await?;
 
     Ok(())
-}
-
-/// Collects additional entity validators from all boot API modules.
-///
-/// # Returns
-/// * `Vec<Arc<dyn EntityValidator>>` - A vector of validators to be registered.
-#[inline]
-#[allow(clippy::let_and_return)]
-#[instrument(name = "collect-boot-validators", skip_all)]
-pub fn collect_additional_validators() -> Vec<Arc<dyn EntityValidator>> {
-    let validators = Vec::new();
-    // TODO: Add validators
-    validators
 }

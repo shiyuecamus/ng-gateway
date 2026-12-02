@@ -1,0 +1,544 @@
+//! One-register Modbus consumer for the public SDK installation journey.
+
+use chrono::Utc;
+use ng_gateway_models::{
+    control::{
+        binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+    },
+    sample::PointSample,
+    value::{data_type::DataType, NGValue},
+};
+use ng_gateway_sdk::{
+    admission::ByteBudget,
+    collection::{output::CollectionOutput, CollectionContext, CollectionOutcome},
+    control::{ControlBindingRequest, ControlContext, ControlOutcome},
+    error::{DriverError, DriverResult},
+    southward::{
+        model::{
+            ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, PointModel,
+            SouthwardInitContext,
+        },
+        supervised::SouthwardHandle,
+        transport::{stream::MeteredStream, SouthwardTransportMeter},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
+        CollectItem, DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter,
+        RuntimePoint,
+    },
+    supervision::{
+        converter::SouthwardModelConverter,
+        protocol::{Connector, RunOutcome, Session, SessionContext},
+        state::{FailureKind, FailurePhase},
+    },
+    transform::Transform,
+    ui_schema::{DriverSchemas, Field, Node, RuleValue, Rules, UiDataType},
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpStream,
+    sync::Semaphore,
+    time::{timeout, timeout_at},
+};
+use tokio_modbus::{
+    client::{tcp, Context},
+    prelude::{Client, Reader, Slave},
+    Request, Response,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    endpoint: SocketAddr,
+}
+impl DriverConfig for Settings {}
+
+#[derive(Debug)]
+struct Channel(ChannelModel, Settings);
+
+impl RuntimeChannel for Channel {
+    fn id(&self) -> i32 {
+        self.0.id
+    }
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+    fn driver_id(&self) -> i32 {
+        self.0.driver_id
+    }
+    fn collection_type(&self) -> CollectionType {
+        self.0.collection_type
+    }
+    fn report_type(&self) -> ReportType {
+        self.0.report_type
+    }
+    fn period(&self) -> Option<u32> {
+        self.0.period
+    }
+    fn status(&self) -> Status {
+        self.0.status
+    }
+    fn connection_policy(&self) -> &ConnectionPolicy {
+        &self.0.connection_policy
+    }
+    fn config(&self) -> &dyn DriverConfig {
+        &self.1
+    }
+}
+
+#[derive(Debug)]
+struct Device(DeviceModel, u8);
+
+impl RuntimeDevice for Device {
+    fn id(&self) -> i32 {
+        self.0.id
+    }
+    fn device_name(&self) -> &str {
+        &self.0.device_name
+    }
+    fn device_type(&self) -> &str {
+        &self.0.device_type
+    }
+    fn channel_id(&self) -> i32 {
+        self.0.channel_id
+    }
+    fn status(&self) -> Status {
+        self.0.status
+    }
+}
+
+#[derive(Debug)]
+struct Point(PointModel, u16);
+
+impl RuntimePoint for Point {
+    fn id(&self) -> i32 {
+        self.0.id
+    }
+    fn device_id(&self) -> i32 {
+        self.0.device_id
+    }
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+    fn key(&self) -> &str {
+        &self.0.key
+    }
+    fn r#type(&self) -> DataPointType {
+        self.0.r#type
+    }
+    fn data_type(&self) -> DataType {
+        self.0.data_type
+    }
+    fn access_mode(&self) -> AccessMode {
+        self.0.access_mode
+    }
+    fn unit(&self) -> Option<&str> {
+        self.0.unit.as_deref()
+    }
+    fn min_value(&self) -> Option<f64> {
+        self.0.min_value
+    }
+    fn max_value(&self) -> Option<f64> {
+        self.0.max_value
+    }
+    fn transform(&self) -> &Transform {
+        &self.0.transform
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Unit {
+    unit: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Register {
+    address: u16,
+}
+
+#[derive(Default)]
+struct Configuration;
+
+impl SouthwardModelConverter for Configuration {
+    fn convert_runtime_channel(
+        &self,
+        mut model: ChannelModel,
+    ) -> DriverResult<Arc<dyn RuntimeChannel>> {
+        let settings: Settings = serde_json::from_value(std::mem::take(&mut model.driver_config))
+            .map_err(|error| invalid(error.to_string()))?;
+        model.connection_policy.validate()?;
+        if settings.endpoint.port() == 0 {
+            return Err(invalid(
+                "Modbus TCP requires a nonzero port and connection timeout",
+            ));
+        }
+        Ok(Arc::new(Channel(model, settings)))
+    }
+
+    fn convert_runtime_device(
+        &self,
+        mut model: DeviceModel,
+    ) -> DriverResult<Arc<dyn RuntimeDevice>> {
+        let config = model
+            .driver_config
+            .take()
+            .ok_or_else(|| invalid("Modbus unit is required"))?;
+        let unit: Unit =
+            serde_json::from_value(config).map_err(|error| invalid(error.to_string()))?;
+        if unit.unit == 0 {
+            return Err(invalid("Modbus broadcasts are outside this fixture"));
+        }
+        Ok(Arc::new(Device(model, unit.unit)))
+    }
+
+    fn convert_runtime_point(&self, mut model: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
+        let register: Register = serde_json::from_value(std::mem::take(&mut model.driver_config))
+            .map_err(|error| invalid(error.to_string()))?;
+        if model.data_type != DataType::UInt16 || model.transform != Transform::default() {
+            return Err(invalid(
+                "The reference register uses an untransformed UInt16",
+            ));
+        }
+        Ok(Arc::new(Point(model, register.address)))
+    }
+
+    fn convert_runtime_action(&self, _: ActionModel) -> DriverResult<Arc<dyn RuntimeAction>> {
+        Err(invalid("This reference driver exposes point writes"))
+    }
+}
+
+fn invalid(message: impl Into<String>) -> DriverError {
+    DriverError::ConfigurationError(message.into())
+}
+
+struct RegisterReader {
+    channel: Arc<Channel>,
+    transport: Arc<dyn SouthwardTransportMeter>,
+    budget: ByteBudget,
+}
+
+struct RegisterSession(Arc<RegisterHandle>);
+
+struct RegisterHandle {
+    channel: Arc<Channel>,
+    transport: Arc<dyn SouthwardTransportMeter>,
+    budget: ByteBudget,
+    one_attempt: Semaphore,
+    stop: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl Connector for RegisterReader {
+    type InitContext = SouthwardInitContext;
+    type Handle = RegisterHandle;
+    type Session = RegisterSession;
+
+    async fn new(context: Self::InitContext) -> DriverResult<Self> {
+        let channel = context
+            .runtime_channel
+            .downcast_arc::<Channel>()
+            .map_err(|_| invalid("Unexpected Modbus channel"))?;
+        Ok(Self {
+            channel,
+            transport: context.transport_meter,
+            budget: context.allocation_budget,
+        })
+    }
+
+    async fn connect(&self, context: SessionContext) -> DriverResult<RegisterSession> {
+        let handle = Arc::new(RegisterHandle {
+            channel: Arc::clone(&self.channel),
+            transport: Arc::clone(&self.transport),
+            budget: self.budget.clone(),
+            one_attempt: Semaphore::new(1),
+            stop: context.cancel,
+        });
+        Ok(RegisterSession(handle))
+    }
+
+    fn classify_error(&self, _: FailurePhase, error: &DriverError) -> FailureKind {
+        match error {
+            DriverError::ConfigurationError(_) => FailureKind::Fatal,
+            _ => FailureKind::Retryable,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Session for RegisterSession {
+    type Handle = RegisterHandle;
+    type Error = DriverError;
+
+    fn handle(&self) -> &Arc<RegisterHandle> {
+        &self.0
+    }
+
+    async fn init(&mut self, _: &SessionContext) -> DriverResult<()> {
+        let connected = self.0.connection(1).await?;
+        drop(connected);
+        Ok(())
+    }
+
+    async fn run(&mut self, context: SessionContext) -> DriverResult<RunOutcome> {
+        context.cancel.cancelled().await;
+        Ok(RunOutcome::Disconnected)
+    }
+
+    async fn shutdown(&mut self) -> DriverResult<()> {
+        self.0.stop.cancel();
+        let _lease = self
+            .0
+            .one_attempt
+            .acquire()
+            .await
+            .map_err(|_| DriverError::ServiceUnavailable)?;
+        Ok(())
+    }
+}
+
+impl RegisterHandle {
+    async fn connection(&self, unit: u8) -> DriverResult<Context> {
+        let local = Duration::from_millis(self.channel.0.connection_policy.connect_timeout_ms);
+        let socket = timeout(local, TcpStream::connect(self.channel.1.endpoint))
+            .await
+            .map_err(|_| DriverError::Timeout(local))?
+            .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
+        Ok(tcp::attach_slave(
+            MeteredStream::new(socket, Arc::clone(&self.transport)),
+            Slave(unit),
+        ))
+    }
+
+    fn point<'a>(
+        &self,
+        device: &dyn RuntimeDevice,
+        point: &'a dyn RuntimePoint,
+    ) -> DriverResult<(u8, &'a Point)> {
+        let device = device
+            .downcast_ref::<Device>()
+            .ok_or_else(|| invalid("Unexpected Modbus unit"))?;
+        let point = point
+            .downcast_ref::<Point>()
+            .ok_or_else(|| invalid("Unexpected Modbus register"))?;
+        if device.channel_id() != self.channel.id() || device.id() != point.device_id() {
+            return Err(invalid("The register is outside the device route"));
+        }
+        Ok((device.1, point))
+    }
+}
+
+#[async_trait::async_trait]
+impl SouthwardHandle for RegisterHandle {
+    fn resolve_control_binding(
+        &self,
+        authority: PhysicalAuthorityId,
+        request: ControlBindingRequest<'_>,
+    ) -> DriverResult<ControlBinding> {
+        let ControlBindingRequest::Point {
+            device,
+            point,
+            value,
+        } = request
+        else {
+            return Err(invalid("This reference driver exposes point writes"));
+        };
+        let (unit, point) = self.point(device, point)?;
+        if !point.writable() || !matches!(value, NGValue::UInt16(_)) {
+            return Err(invalid(
+                "Expected a writable UInt16 Modbus holding register",
+            ));
+        }
+        let start = u64::from(point.1);
+        Ok(ControlBinding {
+            authority_id: authority,
+            footprints: vec![ControlFootprint::Range {
+                space: format!("modbus:unit:{unit}:holding-registers"),
+                start,
+                end_exclusive: start + 1,
+            }],
+            requires_termination: false,
+            requires_release: false,
+        })
+    }
+
+    async fn collect_data(
+        &self,
+        items: &[CollectItem],
+        context: CollectionContext,
+    ) -> DriverResult<CollectionOutcome> {
+        let _attempt = self
+            .one_attempt
+            .try_acquire()
+            .map_err(|_| DriverError::ServiceUnavailable)?;
+        let _native = self
+            .budget
+            .reserve(4096)
+            .ok_or(DriverError::DataAdmission)?;
+        let collect = async {
+            let mut output = CollectionOutput::new(
+                &context,
+                items
+                    .iter()
+                    .map(|(device, _)| (device.id(), device.device_name())),
+                0,
+            )?;
+            for (device, points) in items {
+                for point in points.iter().filter(|point| point.readable()) {
+                    let (unit, point) = self.point(device.as_ref(), point.as_ref())?;
+                    let mut stream = self.connection(unit).await?;
+                    let words = stream
+                        .read_holding_registers(point.1, 1)
+                        .await
+                        .map_err(|error| DriverError::ExecutionError(error.to_string()))?
+                        .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
+                    let [value] = words.as_slice() else {
+                        return Err(DriverError::ExecutionError(
+                            "Invalid register count from peer".into(),
+                        ));
+                    };
+                    let observed = Utc::now();
+                    output.project(point.id(), 0, |expected| {
+                        Ok(Some(PointSample::observed(
+                            point.id(),
+                            Arc::clone(&expected.point_key),
+                            NGValue::UInt16(*value),
+                            observed,
+                        )))
+                    })?;
+                }
+            }
+            output.finish(Utc::now())
+        };
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => Err(DriverError::ServiceUnavailable),
+            result = context.run(collect) => result,
+        }
+    }
+
+    async fn execute_action(
+        &self,
+        _: Arc<dyn RuntimeDevice>,
+        _: Arc<dyn RuntimeAction>,
+        _: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
+        _: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        Err(invalid("This reference driver exposes point writes"))
+    }
+
+    async fn write_point(
+        &self,
+        device: Arc<dyn RuntimeDevice>,
+        point: Arc<dyn RuntimePoint>,
+        value: &NGValue,
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let grant = context.target();
+        let binding = self.resolve_control_binding(
+            grant.binding.authority_id,
+            ControlBindingRequest::Point {
+                device: device.as_ref(),
+                point: point.as_ref(),
+                value,
+            },
+        )?;
+        if grant.channel_id != self.channel.id()
+            || grant.device_id != device.id()
+            || !grant.binding.covers(&binding)
+        {
+            return Err(DriverError::InvalidStateError(
+                "Grant does not cover this register".into(),
+            ));
+        }
+        let NGValue::UInt16(value) = value else {
+            return Err(invalid("Expected UInt16"));
+        };
+        let (unit, point) = self.point(device.as_ref(), point.as_ref())?;
+        let _attempt = self
+            .one_attempt
+            .try_acquire()
+            .map_err(|_| DriverError::ServiceUnavailable)?;
+        let _native = self
+            .budget
+            .reserve(4096)
+            .ok_or(DriverError::DataAdmission)?;
+        let mut stream = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return Err(DriverError::ServiceUnavailable),
+            _ = context.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
+            result = timeout_at(context.deadline().into(), self.connection(unit)) =>
+                result.map_err(|_| DriverError::Timeout(Duration::ZERO))??,
+        };
+        context
+            .before_send(ControlSendPhase::ParameterWrite)
+            .await?;
+        let reply = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => None,
+            _ = context.cancellation().cancelled() => None,
+            result = timeout_at(context.deadline().into(), stream.call(Request::WriteSingleRegister(point.1, *value))) =>
+                result.ok(),
+        };
+        let outcome = match reply {
+            Some(Ok(Ok(Response::WriteSingleRegister(address, written))))
+                if address == point.1 && written == *value =>
+            {
+                ControlOutcome::ServiceAccepted { response: None }
+            }
+            Some(Ok(Err(rejected))) => ControlOutcome::ProtocolRejected {
+                evidence: json!({ "exception": rejected.to_string() }),
+            },
+            _ => ControlOutcome::Indeterminate {
+                reason: "No exact Modbus write echo arrived".into(),
+                evidence: None,
+            },
+        };
+        Ok(outcome)
+    }
+}
+
+fn required_field(path: &str, label: &str, data_type: UiDataType) -> Node {
+    Node::Field(Box::new(Field {
+        path: path.into(),
+        label: ng_gateway_sdk::ui_text!(label),
+        data_type,
+        default_value: None,
+        order: None,
+        ui: None,
+        rules: Some(Rules {
+            required: Some(RuleValue::Value(true)),
+            ..Rules::default()
+        }),
+        when: None,
+    }))
+}
+
+fn metadata() -> DriverSchemas {
+    DriverSchemas {
+        channel: vec![required_field(
+            "endpoint",
+            "TCP address",
+            UiDataType::String,
+        )],
+        device: vec![required_field("unit", "Unit", UiDataType::Integer)],
+        point: vec![required_field(
+            "address",
+            "Holding register",
+            UiDataType::Integer,
+        )],
+        action: vec![],
+    }
+}
+
+ng_gateway_sdk::ng_driver_factory!(
+    name = "Independent Modbus Consumer",
+    description = "Reads and writes one holding register through the public SDK",
+    driver_type = "phase01-reference-modbus",
+    component = RegisterReader,
+    metadata_fn = metadata,
+    model_convert = Configuration
+);

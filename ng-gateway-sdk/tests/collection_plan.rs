@@ -1,9 +1,10 @@
-use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     collection::plan::{CollectionPlan, CollectionPointSpec},
     error::DriverError,
     southward::types::DataPointType,
 };
+
 use std::{error::Error, sync::Arc};
 
 /// Deliberately unsorted configuration must yield stable host coverage.

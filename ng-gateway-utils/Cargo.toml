@@ -6,8 +6,6 @@ version = { workspace = true }
 rust-version = { workspace = true }
 
 # Local
-[dependencies.ng-gateway-error]
-workspace = true
 
 # URL Encoding
 [dependencies.percent-encoding]

@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 use crc32fast::Hasher;
-use ng_gateway_runtime::{admission::output::Output, admission::ByteBudget, allocation::Buffer};
+use ng_gateway_runtime::{
+    admission::{output::Output, ByteBudget},
+    allocation::Buffer,
+};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -244,8 +247,7 @@ fn end<W: Write>(output: &mut W, count: u64, start: u64, size: u64) -> io::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::FixtureOutput;
-    use super::*;
+    use super::{super::tests::FixtureOutput, *};
     use std::{
         error::Error,
         fs,

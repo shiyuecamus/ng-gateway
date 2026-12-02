@@ -2,14 +2,14 @@
 
 use crate::codec::sample_to_data_value;
 use chrono::{DateTime, Utc};
-use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::{
+use ng_gateway_models::{
     sample::{
         time::{DataTimestamp, ProtocolTimestamp, SourceTimeStatus},
         Freshness, PointSample, SampleOrigin, SampleUpdateKind, SourceQuality, TimeQuality,
     },
-    southward::types::DataType,
+    value::data_type::DataType,
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_nodes::{
     address_space::AddressSpace, import::ImportedItem, AccessLevel, Base, ReferenceDirection,
     VariableBuilder,
@@ -198,22 +198,20 @@ pub(crate) fn apply_sample(
 mod tests {
     use super::{apply_sample, metadata_node, metadata_node_id, node_properties};
     use chrono::{Duration, Utc};
-    use ng_gateway_runtime::admission::ByteBudget;
-    use ng_gateway_sdk::sample::time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus};
-    use ng_gateway_sdk::{
-        sample::{PointSample, QualityValidity, RawQuality, SourceQuality, TimeQuality},
+    use ng_gateway_models::{
+        sample::{
+            time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
+            PointSample, QualityValidity, RawQuality, SourceQuality, TimeQuality,
+        },
         value::NGValue,
     };
-    use opcua_nodes::address_space::AddressSpace;
-    use opcua_nodes::NodeType;
-    use opcua_nodes::{NodeInsertTarget, VariableBuilder};
-    use opcua_types::numeric_range::NumericRange;
+    use ng_gateway_runtime::admission::ByteBudget;
+    use opcua_nodes::{address_space::AddressSpace, NodeInsertTarget, NodeType, VariableBuilder};
     use opcua_types::{
         admission::{DecodeScope, Decoded},
-        NodeClass,
-    };
-    use opcua_types::{
-        DataEncoding, DataTypeId, DataValue, NodeId, StatusCode, TimestampsToReturn, Variant,
+        numeric_range::NumericRange,
+        DataEncoding, DataTypeId, DataValue, NodeClass, NodeId, StatusCode, TimestampsToReturn,
+        Variant,
     };
     use std::{error::Error, sync::Arc};
 

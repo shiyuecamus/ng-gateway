@@ -1,9 +1,10 @@
 use crate::connection::state::ConnectionConfig;
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::ConnectionPolicy,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     transform::Transform,
@@ -69,7 +70,7 @@ pub struct Iec104ChannelConfig {
     #[serde(default = "Iec104ChannelConfig::default_true")]
     pub tcp_nodelay: bool,
     /// Max budget of pending ASDU bytes (hi backlog + inflight)
-    #[serde(default = "Iec104ChannelConfig::default_max_pending_asdu_bytes")]
+    #[serde(default = "Iec104ChannelConfig::default_pending_asdu_bytes")]
     pub max_pending_asdu_bytes: usize,
     /// Whether to drop low-priority when memory window full
     #[serde(default = "Iec104ChannelConfig::default_true")]
@@ -78,7 +79,7 @@ pub struct Iec104ChannelConfig {
     #[serde(default = "Iec104ChannelConfig::default_true")]
     pub merge_low_priority: bool,
     /// Low priority flushing max age (ms)
-    #[serde(default = "Iec104ChannelConfig::default_low_prio_flush_max_age_ms")]
+    #[serde(default = "Iec104ChannelConfig::default_flush_age_ms")]
     pub low_prio_flush_max_age_ms: u64,
     /// Whether to auto send Counter Interrogation on Active
     #[serde(default = "Iec104ChannelConfig::default_true")]
@@ -100,13 +101,13 @@ pub struct Iec104ChannelConfig {
     /// Many RTU/PLC implementations stop spontaneous reporting after prolonged
     /// idle periods.  Sending GI periodically ensures fresh telemetry data.
     /// Typical production values: 300–900 s (5–15 min). Default: 600 (10 min).
-    #[serde(default = "Iec104ChannelConfig::default_periodic_gi_interval_secs")]
+    #[serde(default = "Iec104ChannelConfig::default_periodic_gi_secs")]
     pub periodic_gi_interval_secs: u32,
     /// Periodic Counter Interrogation interval in seconds (0 = disabled).
     ///
     /// Used to refresh accumulated/integrated totals (M_IT_*) that do not
     /// generate spontaneous events.  Typical: 900–3600 s. Default: 1800 (30 min).
-    #[serde(default = "Iec104ChannelConfig::default_periodic_ci_interval_secs")]
+    #[serde(default = "Iec104ChannelConfig::default_periodic_ci_secs")]
     pub periodic_ci_interval_secs: u32,
     /// Data silence timeout in seconds (0 = disabled).
     ///
@@ -114,7 +115,7 @@ pub struct Iec104ChannelConfig {
     /// the session is considered stale and a reconnect is requested.
     /// This catches the "link alive but application-layer dead" condition.
     /// Recommended: 2–3× the periodic GI interval. Default: 1800 (≈3× default GI).
-    #[serde(default = "Iec104ChannelConfig::default_data_silence_timeout_secs")]
+    #[serde(default = "Iec104ChannelConfig::default_silence_timeout_secs")]
     pub data_silence_timeout_secs: u32,
 }
 
@@ -142,11 +143,8 @@ impl Iec104ChannelConfig {
     pub(crate) const MAX_INTERROGATION_PARALLELISM: u16 = 64;
 
     pub fn validate(&self) -> DriverResult<()> {
-        ng_gateway_sdk::southward::transport::tcp::Endpoint::try_from((
-            self.host.as_str(),
-            self.port,
-        ))
-        .map_err(DriverError::from)?;
+        ng_gateway_southward_transport::tcp::Endpoint::try_from((self.host.as_str(), self.port))
+            .map_err(DriverError::from)?;
         InterrogationQualifier::try_from(self.interrogation_qoi)
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
         let counter = CounterQualifier::try_from(self.counter_group)
@@ -230,11 +228,11 @@ impl Iec104ChannelConfig {
         1024
     }
 
-    fn default_max_pending_asdu_bytes() -> usize {
+    fn default_pending_asdu_bytes() -> usize {
         1024 * 1024
     }
 
-    fn default_low_prio_flush_max_age_ms() -> u64 {
+    fn default_flush_age_ms() -> u64 {
         2000
     }
 
@@ -251,17 +249,17 @@ impl Iec104ChannelConfig {
     }
 
     /// Default periodic GI: 600 s (10 min), within the common 300–900 s range.
-    fn default_periodic_gi_interval_secs() -> u32 {
+    fn default_periodic_gi_secs() -> u32 {
         600
     }
 
     /// Default periodic CI: 1800 s (30 min), between typical 900–3600 s.
-    fn default_periodic_ci_interval_secs() -> u32 {
+    fn default_periodic_ci_secs() -> u32 {
         1800
     }
 
     /// Default data silence before reconnect: 1800 s (≈3× default GI).
-    fn default_data_silence_timeout_secs() -> u32 {
+    fn default_silence_timeout_secs() -> u32 {
         1800
     }
 }
@@ -757,7 +755,8 @@ mod information_address {
 #[cfg(test)]
 mod information_address_tests {
     use super::Iec104Parameter;
-    use ng_gateway_sdk::{southward::types::DataType, transform::Transform};
+    use ng_gateway_models::value::data_type::DataType;
+    use ng_gateway_sdk::transform::Transform;
     use ng_proto_iec104::asdu::Address;
     use std::error::Error;
 

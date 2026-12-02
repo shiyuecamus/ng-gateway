@@ -1,8 +1,9 @@
-//! Real boot SQLite and isolated native bookkeeping; no Gateway/provider is started.
+//! Real installed repository and isolated request and SQLite row domains.
 use crate::ingress::owner::{Origin, Owner};
-use ng_gateway_models::web::input::RequestInput;
+use ng_gateway_domain::{ports::app_sub::AppSubReader, settings::Sqlite, web::input::RequestInput};
+use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
-    admission::{native::NativeJoinScope, ByteBudget, ByteLease},
+    admission::{ByteBudget, ByteLease},
     allocation::Shared,
     cancellation::Authority,
     execution::{RuntimeContext, RuntimeOwner},
@@ -12,15 +13,10 @@ use ng_gateway_sdk::{
     retry::RetryPolicy,
     sdk::{SDK_BOOT_CONTRACT, SDK_VERSION},
 };
-use sea_orm::{
-    sqlx::{
-        self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions,
-    },
-    DatabaseConnection, SqlxSqliteConnector,
-};
-use std::{io, time::Instant};
+use ng_gateway_test_support::sqlite::InstalledSqlite;
+use sea_orm::{sqlx, DatabaseConnection};
+use std::{io, sync::Arc, time::Instant};
+use tempfile::TempDir;
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 tokio::task_local! { static TEST_EXECUTION:RuntimeContext; }
 pub(super) struct OwnedSystem {
@@ -81,36 +77,59 @@ impl<'a> Seed<'a> {
 pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) rows: ByteBudget,
-    native: NativeJoinScope,
+    repository: SqliteRepository,
+    _directory: TempDir,
 }
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
         let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let native = TEST_EXECUTION
-            .with(|execution| NativeJoinScope::new(execution.handle(), &native_budget, 2))?;
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
-            .admitted_on(&native)
-            .row_data_budget(&rows)
-            .max_value_bytes(8 * 1024 * 1024)
-            .max_result_rows(2048)
-            .max_result_bytes(8 * 1024 * 1024)
-            .foreign_keys(true)
-            .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
+        let directory = TempDir::new()?;
+        let path = directory.path().join("subscriptions.db");
+        let config = Sqlite {
+            path: path
+                .to_str()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+                .into(),
+            max_connections: 1,
+            max_value_bytes: 8 * 1024 * 1024,
+            max_result_rows: 2048,
+            max_result_bytes: 8 * 1024 * 1024,
+            result_storage_bytes: rows.limit(),
+            ..Sqlite::default()
+        };
+        let (repository, db) =
+            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+        let pool = db.get_sqlite_connection_pool();
+        let initial = pool.acquire().await?;
+        // Measure the replacement physical connection in the test's original row domain.
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .row_data_budget(&rows);
+        pool.set_connect_options(options);
+        initial.close().await?;
+        let baseline = rows.used_bytes();
+        let row = sqlx::query("SELECT 1").fetch_one(pool).await?;
+        assert!(rows.used_bytes() > baseline);
+        drop(row);
+        assert_eq!(rows.used_bytes(), baseline);
         sqlx::query("INSERT INTO plugin(id,name,plugin_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata) VALUES(1001,'fixture','fixture',0,'1.0.0',?,?,2,1,1,'/fixture/plugin',?,'{}')").bind(SDK_BOOT_CONTRACT).bind(SDK_VERSION).bind("a".repeat(64)).execute(db.get_sqlite_connection_pool()).await?;
         let retry = serde_json::to_string(&RetryPolicy::default())?;
         let queue = serde_json::to_string(&QueuePolicy::default())?;
         for id in [1001_i32, 1002] {
             sqlx::query("INSERT INTO app(id,plugin_id,name,config,retry_policy,queue_policy,status,desired_revision,applied_revision,configuration_state) VALUES(?,1001,?,'{}',?,?,1,1,1,'disabled')").bind(id).bind(format!("fixture-app-{id}")).bind(&retry).bind(&queue).execute(db.get_sqlite_connection_pool()).await?;
         }
-        Ok(Self { db, rows, native })
+        Ok(Self {
+            db,
+            rows,
+            repository,
+            _directory: directory,
+        })
+    }
+    pub(super) fn reader(&self) -> Arc<dyn AppSubReader> {
+        self.repository.app_sub_reader()
     }
     pub(super) async fn seed(&self, row: Seed<'_>) -> TestResult {
         let inserted = sqlx::query(
@@ -155,11 +174,13 @@ impl Fixture {
         self.project(&[("device_ids", &format!("'{json}'"))]).await
     }
     pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
-        let database = db.close().await;
-        let joined = native.shutdown().await;
-        database?;
-        joined?;
+        let Self {
+            repository,
+            _directory,
+            rows,
+            ..
+        } = self;
+        repository.close().await?;
         assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
         Ok(())
     }

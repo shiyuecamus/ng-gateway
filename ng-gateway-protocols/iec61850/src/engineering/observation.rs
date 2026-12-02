@@ -5,17 +5,17 @@ use super::{
     LogicalDevice, LogicalNode, MmsScalar, Model, NodeKind, ObservedRead, ObservedReportState,
     ReportControl, ReportDataSet, ReportEvidence, ReportOptions, ReportTriggers, Server, ValueType,
 };
-use crate::mms::{
-    alternate::{AlternateAccess, Entry, Selection},
-    codec::{ObjectName, TypeSpecification, VariableDefinition},
-    data::{AccessResult, Data},
-    model::{Limits as ValueLimits, Shape},
-    named::{Definition as NamedDefinition, Resolver as TypeResolver},
-    report::rcb::{Kind, Layout},
-};
 use crate::{
     asn1::{BitStringValue, DecodeBudget, Limits as SchemaLimits, ObjectIdentifier},
     error::ProtocolError,
+    mms::{
+        alternate::{AlternateAccess, Entry, Selection},
+        codec::{ObjectName, TypeSpecification, VariableDefinition},
+        data::{AccessResult, Data},
+        model::{Limits as ValueLimits, Shape},
+        named::{Definition as NamedDefinition, Resolver as TypeResolver},
+        report::rcb::{Kind, Layout},
+    },
 };
 use std::{borrow::Cow, collections::BTreeSet, mem::size_of};
 
@@ -110,7 +110,7 @@ pub struct VariableDirectory {
 
 impl VariableDirectory {
     /// Original names, not a synthesized SCL/native layout.
-    pub fn names(&self) -> impl Iterator<Item = &str> {
+    pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.names.iter().map(Box::as_ref)
     }
 }

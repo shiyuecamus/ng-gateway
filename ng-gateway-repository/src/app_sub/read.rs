@@ -1,8 +1,15 @@
 //! Complete subscription projections retain native rows, query text, and argument receipts.
 
+use crate::persistence::app_sub::Ids;
 use futures_util::StreamExt;
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{domain::app_sub::AppSubPageParams, entities::app_sub::Ids as AppSubIds};
+use ng_gateway_domain::{
+    domain::app_sub::{AppSubInfo, AppSubPageQuery},
+    error::storage::StorageError,
+    ports::app_sub::{
+        AppSubIdsDecoder, AppSubJsonError, AppSubPageBounds, AppSubReadError as ReadError,
+        AppSubRows,
+    },
+};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
@@ -23,48 +30,28 @@ const SELECT: &str = "SELECT id,app_id,all_devices,device_ids,priority FROM app_
 /// The count query remains independent from the subsequent row selection.
 const COUNT: &str = "SELECT COUNT(*) FROM app_sub";
 
-/// Preserve native storage errors separately from capacity and invalid paging.
-#[derive(Debug, thiserror::Error)]
-pub enum ReadError {
-    /// Original query, acquisition or field error.
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    /// Actual receiving or native parameter backing exceeded the original domain.
-    #[error("subscription receiving capacity exhausted")]
-    Capacity,
-    /// Named repair for zero paging or a SQLite signed offset overflow.
-    #[error("page and pageSize must be positive and their offset must fit SQLite")]
-    InvalidPage,
-}
-
-impl From<DbErr> for ReadError {
-    fn from(error: DbErr) -> Self {
-        Self::Storage(error.into())
-    }
-}
-
 /// Keep SQLx query errors in the original storage category.
 fn database(error: sqlx::Error) -> ReadError {
-    DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
+    StorageError::database(DbErr::Query(RuntimeErr::SqlxError(error.into()))).into()
 }
 
 /// Preserve acquisition failures without changing the pool error category.
 fn acquire(error: sqlx::Error) -> ReadError {
-    match error {
+    let error = match error {
         sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
         sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
-    }
-    .into()
+    };
+    StorageError::database(error).into()
 }
 
 /// Reject unsupported row backends before borrowing selected SQLite data.
 fn native(row: &QueryResult) -> Result<&SqliteRow, ReadError> {
     row.try_as_sqlite_row().ok_or_else(|| {
-        DbErr::BackendNotSupported {
+        StorageError::database(DbErr::BackendNotSupported {
             db: "non-SQLite",
             ctx: "subscription receiving snapshot",
-        }
+        })
         .into()
     })
 }
@@ -74,117 +61,35 @@ fn deferred<T: TryGetable>(row: &QueryResult, column: &str) -> Result<Option<T>,
     match row.try_get_nullable("", column) {
         Ok(value) => Ok(Some(value)),
         Err(TryGetError::Null(_)) => Ok(None),
-        Err(TryGetError::DbErr(error)) => Err(error.into()),
+        Err(TryGetError::DbErr(error)) => Err(StorageError::database(error).into()),
     }
 }
 
 /// Resolve a required NULL only after all original decoding attempts complete.
 fn required<T>(value: Option<T>, column: &str) -> Result<T, ReadError> {
-    value.ok_or_else(|| DbErr::from(TryGetError::Null(format!("{column:?}"))).into())
+    value.ok_or_else(|| {
+        StorageError::database(DbErr::from(TryGetError::Null(format!("{column:?}")))).into()
+    })
 }
 
-/// The first three original native attempts, retaining required NULL until completion.
-pub struct AppSubPrefix {
-    /// Subscription identity; SQL NULL remains deferred.
-    pub id: Option<i32>,
-    /// Application identity; SQL NULL remains deferred.
-    pub app_id: Option<i32>,
-    /// Original all-devices flag; SQL NULL remains deferred.
-    pub all_devices: Option<bool>,
-}
-
-/// All five fields after typed JSON, priority and deferred required NULL complete.
-pub struct AppSubFields {
-    /// Subscription identity.
-    pub id: i32,
-    /// Application identity.
-    pub app_id: i32,
-    /// Original all-devices flag.
-    pub all_devices: bool,
-    /// SQL NULL is absent; present JSON uses the original typed Ids decoder.
-    pub device_ids: Option<AppSubIds>,
-    /// Original signed priority.
-    pub priority: i16,
-}
-
-impl AppSubPrefix {
-    /// Resolve required NULL in declaration order after JSON and priority decoding.
-    pub fn finish(
-        self,
-        device_ids: Option<AppSubIds>,
-        priority: Option<i16>,
-    ) -> Result<AppSubFields, ReadError> {
-        Ok(AppSubFields {
-            id: required(self.id, "id")?,
-            app_id: required(self.app_id, "app_id")?,
-            all_devices: required(self.all_devices, "all_devices")?,
-            device_ids,
-            priority: required(priority, "priority")?,
-        })
+/// Borrow fourth-field JSON using the exact original typed native SQL check.
+fn ids_json(row: &QueryResult) -> Result<Option<&[u8]>, ReadError> {
+    let row = native(row)?;
+    let raw = row.try_get_raw("device_ids").map_err(database)?;
+    if raw.is_null() {
+        return Ok(None);
     }
-}
-
-/// Borrow each selected native row without exposing SQLx to Web.
-pub struct AppSubRow<'a>(&'a QueryResult);
-
-impl AppSubRow<'_> {
-    /// Attempt the original first three fields, keeping required NULL deferred.
-    pub fn prefix(&self) -> Result<AppSubPrefix, ReadError> {
-        Ok(AppSubPrefix {
-            id: deferred(self.0, "id")?,
-            app_id: deferred(self.0, "app_id")?,
-            all_devices: deferred(self.0, "all_devices")?,
-        })
+    if !<Option<sqlx::types::Json<Ids>> as Type<Sqlite>>::compatible(&raw.type_info()) {
+        return Err(database(sqlx::Error::ColumnDecode {
+            index: format!("{:?}", "device_ids"),
+            source: sqlx::error::mismatched_types::<Sqlite, Option<sqlx::types::Json<Ids>>>(
+                &raw.type_info(),
+            ),
+        }));
     }
-
-    /// Borrow fourth-field JSON using the exact original typed native SQL check.
-    pub fn ids_json(&self) -> Result<Option<&[u8]>, ReadError> {
-        let row = native(self.0)?;
-        let raw = row.try_get_raw("device_ids").map_err(database)?;
-        if raw.is_null() {
-            return Ok(None);
-        }
-        if !<Option<sqlx::types::Json<AppSubIds>> as Type<Sqlite>>::compatible(&raw.type_info()) {
-            return Err(database(sqlx::Error::ColumnDecode {
-                index: format!("{:?}", "device_ids"),
-                source: sqlx::error::mismatched_types::<Sqlite, Option<sqlx::types::Json<AppSubIds>>>(
-                    &raw.type_info(),
-                ),
-            }));
-        }
-        row.try_get_unchecked("device_ids")
-            .map(Some)
-            .map_err(database)
-    }
-
-    /// Attempt the final native priority only after typed JSON has completed.
-    pub fn priority(&self) -> Result<Option<i16>, ReadError> {
-        deferred(self.0, "priority")
-    }
-
-    /// Preserve full-slice typed serde diagnostics under the original SQL column.
-    pub fn json_error(error: serde_json::Error) -> StorageError {
-        StorageError::DBError(DbErr::Query(RuntimeErr::SqlxError(
-            sqlx::Error::ColumnDecode {
-                index: format!("{:?}", "device_ids"),
-                source: Box::new(error),
-            }
-            .into(),
-        )))
-    }
-}
-
-/// Original wire metadata for valid subscription pages.
-#[derive(Clone, Copy)]
-pub struct PageBounds {
-    /// Count read before the separate row query.
-    pub total: u64,
-    /// Original floating-point ceiling page count.
-    pub pages: u32,
-    /// Positive one-based page.
-    pub page: u32,
-    /// Positive size; never used to preallocate receiving storage.
-    pub page_size: u32,
+    row.try_get_unchecked("device_ids")
+        .map(Some)
+        .map_err(database)
 }
 
 /// One owned SQL String is destroyed before its exact local backing receipt.
@@ -226,7 +131,7 @@ impl AppSubSql {
     /// Build the one optional exact filter without an intermediate SQL String.
     fn page(
         original: &ByteBudget,
-        params: &AppSubPageParams,
+        params: &AppSubPageQuery,
         count: bool,
     ) -> Result<Self, ReadError> {
         let prefix = if count { COUNT } else { SELECT };
@@ -254,38 +159,28 @@ impl AppSubSql {
 }
 
 /// Complete native rows and admitted reference storage for the two Info reads.
-pub struct AppSubSnapshot {
+pub(super) struct AppSubSnapshot {
     /// Complete native rows and their admitted reference backing.
     rows: Buffer<QueryResult>,
     /// Fixed page metadata, present only for the page query.
-    pagination: Option<PageBounds>,
+    pagination: Option<AppSubPageBounds>,
 }
 
 impl AppSubSnapshot {
     /// Count then read rows without a transaction, preserving all original filters.
-    pub async fn page(
-        db: DatabaseConnection,
-        params: AppSubPageParams,
+    pub(super) async fn page(
+        db: &DatabaseConnection,
+        params: AppSubPageQuery,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
-        let page = params
-            .page
-            .page
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let page_size = params
-            .page
-            .page_size
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let offset = i64::try_from(u64::from(page - 1) * u64::from(page_size))
-            .map_err(|_| ReadError::InvalidPage)?;
-        Self::sqlite(&db)?;
+        let window = params.window;
+        let page_size = window.page_size();
+        Self::sqlite(db)?;
         let original = receiving.budget();
         let total = {
             let sql = AppSubSql::page(original, &params, true)?;
             let arguments = Self::arguments(params.app_id, None, original)?;
-            let rows = Self::read_rows(&db, original, sql, arguments).await?;
+            let rows = Self::read_rows(db, original, sql, arguments).await?;
             if rows.len() != 1 {
                 return Err(database(sqlx::Error::Protocol(
                     "subscription count snapshot is not singular".into(),
@@ -296,33 +191,35 @@ impl AppSubSnapshot {
                     "subscription count snapshot lost its row".into(),
                 ))
             })?;
-            let count: i64 = row.try_get_by_index(0)?;
-            u64::try_from(count).map_err(|_| DbErr::Type("negative subscription count".into()))?
+            let count: i64 = row.try_get_by_index(0).map_err(StorageError::database)?;
+            u64::try_from(count).map_err(|_| {
+                StorageError::database(DbErr::Type("negative subscription count".into()))
+            })?
         };
         let sql = AppSubSql::page(original, &params, false)?;
         let arguments = Self::arguments(
             params.app_id,
-            Some((i64::from(page_size), offset)),
+            Some((i64::from(page_size), window.offset())),
             original,
         )?;
-        let rows = Self::read_rows(&db, original, sql, arguments).await?;
+        let rows = Self::read_rows(db, original, sql, arguments).await?;
         Ok(Self {
             rows,
-            pagination: Some(PageBounds {
+            pagination: Some(AppSubPageBounds {
                 total,
-                pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-                page,
+                pages: window.page_count(total)?,
+                page: window.page(),
                 page_size,
             }),
         })
     }
 
     /// Preserve the complete original list in id ASC order.
-    pub async fn list(
-        db: DatabaseConnection,
+    pub(super) async fn list(
+        db: &DatabaseConnection,
         receiving: &Shared<DataLease>,
     ) -> Result<Self, ReadError> {
-        Self::sqlite(&db)?;
+        Self::sqlite(db)?;
         let original = receiving.budget();
         let sql = AppSubSql::selected(original, " ORDER BY id ASC")?;
         let owner = Self::argument_owner(original)?;
@@ -330,21 +227,11 @@ impl AppSubSnapshot {
         arguments
             .retain_data(&owner)
             .map_err(|_| ReadError::Capacity)?;
-        let rows = Self::read_rows(&db, original, sql, arguments).await?;
+        let rows = Self::read_rows(db, original, sql, arguments).await?;
         Ok(Self {
             rows,
             pagination: None,
         })
-    }
-
-    /// Borrow rows until the selected snapshot's native receipts retire.
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = AppSubRow<'_>> {
-        self.rows.iter().map(AppSubRow)
-    }
-
-    /// Return page metadata only for paged selections.
-    pub fn pagination(&self) -> Option<PageBounds> {
-        self.pagination
     }
 
     /// Create a native argument receipt in the actual original receiving domain.
@@ -400,10 +287,10 @@ impl AppSubSnapshot {
         ) {
             Ok(())
         } else {
-            Err(DbErr::BackendNotSupported {
+            Err(StorageError::database(DbErr::BackendNotSupported {
                 db: "non-SQLite",
                 ctx: "subscription receiving snapshot",
-            }
+            })
             .into())
         }
     }
@@ -468,5 +355,44 @@ impl AppSubSnapshot {
             )));
         }
         Ok(rows)
+    }
+}
+
+impl AppSubRows for AppSubSnapshot {
+    fn pagination(&self) -> Option<AppSubPageBounds> {
+        self.pagination
+    }
+
+    fn fields_at(
+        &self,
+        index: usize,
+        decode_ids: &mut AppSubIdsDecoder<'_>,
+    ) -> Option<Result<AppSubInfo, ReadError>> {
+        let row = self.rows.get(index)?;
+        Some((|| {
+            // Attempt the native prefix immediately, but defer required NULLs.
+            let id = deferred(row, "id")?;
+            let app_id = deferred(row, "app_id")?;
+            let all_devices = deferred(row, "all_devices")?;
+            let device_ids = ids_json(row)?
+                .map(|bytes| {
+                    decode_ids(bytes).map_err(|error| match error {
+                        AppSubJsonError::Capacity => ReadError::Capacity,
+                        AppSubJsonError::Decode(error) => database(sqlx::Error::ColumnDecode {
+                            index: format!("{:?}", "device_ids"),
+                            source: Box::new(error),
+                        }),
+                    })
+                })
+                .transpose()?;
+            let priority = deferred(row, "priority")?;
+            Ok(AppSubInfo {
+                id: required(id, "id")?,
+                app_id: required(app_id, "app_id")?,
+                all_devices: required(all_devices, "all_devices")?,
+                device_ids,
+                priority: required(priority, "priority")?,
+            })
+        })())
     }
 }

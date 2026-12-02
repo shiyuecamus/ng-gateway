@@ -9,13 +9,14 @@ use super::{
     protocol_store::live::checkpoint_error,
     topics::Topics,
 };
-use ng_gateway_runtime::allocation::BackingOwner;
 use ng_gateway_sdk::{
+    allocation::BackingOwner,
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryError},
     error::{NorthwardError, NorthwardResult},
     mqtt::router::{MessageContext, MessageRouter},
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
+
 use rumqttc::{
     AsyncClient, ClientError, Event, EventLoop, Packet, Publish, PublishOptions, PublishResult,
     Request, SubscribeFilter,
@@ -445,13 +446,12 @@ mod tests {
         identity::{tests::MemoryStore, ClientIdentities},
     };
     use chrono::Utc;
+    use ng_gateway_models::{sample::PointSample, value::NGValue};
     use ng_gateway_sdk::{
         delivery::{DeliveryConfirmation, DeliveryError, DeliveryRequest},
         mqtt::router::MessageRouter,
         northward::{model::TelemetryData, supervised::NorthwardHandle, NorthwardData},
-        sample::PointSample,
         supervision::protocol::RunOutcome,
-        value::NGValue,
     };
     use rumqttc::{AsyncClient, MqttOptions};
     use std::{
@@ -550,7 +550,7 @@ mod tests {
                 let _ = finished_rx.await;
                 TestResult::Ok(())
             });
-            let router = Arc::new(MessageRouter::new());
+            let router = Arc::new(MessageRouter::default());
             let entered = Arc::new(Notify::new());
             let blocked = CancellationToken::new();
             let route_entered = Arc::clone(&entered);
@@ -587,7 +587,7 @@ mod tests {
             let submission_probe = outbound_tx.clone();
             let handle = Arc::new(ThingsBoardHandle::new(
                 Arc::clone(&config),
-                ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
+                ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
                 outbound_tx,
             )?);
             let cancel = CancellationToken::new();
@@ -612,7 +612,7 @@ mod tests {
                         1,
                         "device",
                         vec![first, second],
-                    ))),
+                    ))).into(),
                     deadline: Instant::now() + Duration::from_secs(4),
                     max_payload_bytes: 8192,
                 })
@@ -692,13 +692,13 @@ mod tests {
             );
             let handle = Arc::new(ThingsBoardHandle::new(
                 Arc::clone(&config),
-                ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
+                ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
                 outbound_tx,
             )?);
             let mut session = ThingsBoardSession {
                 handle: Arc::clone(&handle),
                 config,
-                router: Arc::new(MessageRouter::new()),
+                router: Arc::new(MessageRouter::default()),
                 client: Some(client),
                 event_loop: Some(events),
                 app_id: 1,
@@ -723,7 +723,8 @@ mod tests {
                             NGValue::Boolean(true),
                             Utc::now(),
                         )],
-                    ))),
+                    )))
+                    .into(),
                     deadline: Instant::now() + Duration::from_millis(300),
                     max_payload_bytes: 8192,
                 })
@@ -744,7 +745,8 @@ mod tests {
                                 NGValue::Boolean(true),
                                 Utc::now()
                             )]
-                        ))),
+                        )))
+                        .into(),
                         deadline: Instant::now() + Duration::from_secs(1),
                         max_payload_bytes: 8192,
                     })
@@ -818,13 +820,13 @@ mod tests {
                 );
                 let handle = Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&config),
-                    ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
+                    ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
                     outbound_tx,
                 )?);
                 let mut session = ThingsBoardSession {
                     handle: Arc::clone(&handle),
                     config,
-                    router: Arc::new(MessageRouter::new()),
+                    router: Arc::new(MessageRouter::default()),
                     client: Some(client),
                     event_loop: Some(events),
                     app_id: 1,
@@ -850,7 +852,8 @@ mod tests {
                                 NGValue::Boolean(true),
                                 Utc::now(),
                             )],
-                        ))),
+                        )))
+                        .into(),
                         deadline: Instant::now() + Duration::from_secs(3),
                         max_payload_bytes: 8192,
                     })
@@ -946,13 +949,13 @@ mod tests {
                 );
                 let handle = Arc::new(ThingsBoardHandle::new(
                     Arc::clone(&config),
-                    ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
+                    ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?,
                     outbound_tx.clone(),
                 )?);
                 let mut session = ThingsBoardSession {
                     handle: Arc::clone(&handle),
                     config,
-                    router: Arc::new(MessageRouter::new()),
+                    router: Arc::new(MessageRouter::default()),
                     client: Some(client),
                     event_loop: Some(events),
                     app_id: 1,
@@ -1059,8 +1062,7 @@ mod tests {
                         ..CommunicationConfig::default()
                     },
                 });
-                let original =
-                    ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+                let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
                 let baseline = original.used_bytes();
                 let (client, events) = AsyncClient::builder(MqttOptions::new(
                     "original-budget",
@@ -1079,7 +1081,7 @@ mod tests {
                 let mut session = ThingsBoardSession {
                     handle: Arc::clone(&handle),
                     config,
-                    router: Arc::new(MessageRouter::new()),
+                    router: Arc::new(MessageRouter::default()),
                     client: Some(client),
                     event_loop: Some(events),
                     app_id: 1,
@@ -1105,7 +1107,8 @@ mod tests {
                                 NGValue::Boolean(true),
                                 Utc::now(),
                             )],
-                        ))),
+                        )))
+                        .into(),
                         deadline: Instant::now()
                             + if !acknowledge && !drop_waiter {
                                 Duration::from_millis(300)
@@ -1221,7 +1224,7 @@ mod tests {
                     ..CommunicationConfig::default()
                 },
             });
-            let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identity = ClientIdentities::default()
                 .resolve(
@@ -1251,7 +1254,7 @@ mod tests {
             let mut session = ThingsBoardSession {
                 handle: Arc::clone(&handle),
                 config,
-                router: Arc::new(MessageRouter::new()),
+                router: Arc::new(MessageRouter::default()),
                 client: Some(client),
                 event_loop: Some(events),
                 app_id: 1,
@@ -1275,9 +1278,9 @@ mod tests {
                     Utc::now(),
                 )],
             )));
-            let request = |data| DeliveryRequest {
+            let request = |data: Arc<NorthwardData>| DeliveryRequest {
                 delivery_id: Uuid::new_v4(),
-                data,
+                data: data.into(),
                 deadline: Instant::now() + Duration::from_secs(4),
                 max_payload_bytes: 8192,
             };
@@ -1388,7 +1391,7 @@ mod tests {
                     ..CommunicationConfig::default()
                 },
             });
-            let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identity = ClientIdentities::default()
                 .resolve(
@@ -1407,7 +1410,7 @@ mod tests {
                     .prepare(config.transport_input(true)?)
                     .await?,
             )?;
-            let router = Arc::new(MessageRouter::new());
+            let router = Arc::new(MessageRouter::default());
             let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let handler_called = Arc::clone(&called);
             router
@@ -1473,8 +1476,8 @@ mod tests {
             },
             communication: CommunicationConfig::default(),
         });
-        let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
-        let other = ng_gateway_runtime::admission::ByteBudget::try_new(original.limit())?;
+        let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+        let other = ng_gateway_sdk::admission::ByteBudget::try_new(original.limit())?;
         let baseline = original.used_bytes();
         let identity = ClientIdentities::default()
             .resolve(
@@ -1513,7 +1516,7 @@ mod tests {
         let mut session = ThingsBoardSession {
             handle,
             config,
-            router: Arc::new(MessageRouter::new()),
+            router: Arc::new(MessageRouter::default()),
             client: Some(client),
             event_loop: Some(events),
             app_id: 1,
@@ -1594,7 +1597,7 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identity = ClientIdentities::default()
                 .resolve(
@@ -1614,7 +1617,7 @@ mod tests {
                     .await?,
             )?;
             let (context_tx, mut context_rx) = mpsc::channel(2);
-            let router = Arc::new(MessageRouter::new());
+            let router = Arc::new(MessageRouter::default());
             let blocked = CancellationToken::new();
             router
                 .register(
@@ -1772,8 +1775,7 @@ mod tests {
                         ..CommunicationConfig::default()
                     },
                 });
-                let original =
-                    ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+                let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
                 let baseline = original.used_bytes();
                 let identity = ClientIdentities::default()
                     .resolve(
@@ -1792,7 +1794,7 @@ mod tests {
                         .prepare(config.transport_input(true)?)
                         .await?,
                 )?;
-                let router = Arc::new(MessageRouter::new());
+                let router = Arc::new(MessageRouter::default());
                 let ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let ready_callback = Arc::clone(&ready);
                 router
@@ -1928,7 +1930,7 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             for _ in 0..2 {
                 let identity = ClientIdentities::default()
@@ -1959,7 +1961,7 @@ mod tests {
                 let mut session = ThingsBoardSession {
                     handle,
                     config: Arc::clone(&config),
-                    router: Arc::new(MessageRouter::new()),
+                    router: Arc::new(MessageRouter::default()),
                     client: Some(client),
                     event_loop: Some(events),
                     app_id: 1,
@@ -2016,7 +2018,7 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let store = MemoryStore::shared();
             for _ in 0..2 {
@@ -2048,7 +2050,7 @@ mod tests {
                 let mut session = ThingsBoardSession {
                     handle,
                     config: Arc::clone(&config),
-                    router: Arc::new(MessageRouter::new()),
+                    router: Arc::new(MessageRouter::default()),
                     client: Some(client),
                     event_loop: Some(events),
                     app_id: 1,
@@ -2144,13 +2146,12 @@ mod tests {
                     ..CommunicationConfig::default()
                 },
             });
-            let mut original =
-                ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let mut original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let mut identities = ClientIdentities::default();
             let store = MemoryStore::shared();
             let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let router = Arc::new(MessageRouter::new());
+            let router = Arc::new(MessageRouter::default());
             let count = Arc::clone(&called);
             router
                 .register(
@@ -2168,8 +2169,7 @@ mod tests {
             for attempt in 0..2 {
                 if recreate && attempt == 1 {
                     identities = ClientIdentities::default();
-                    original =
-                        ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+                    original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
                 }
                 let identity = identities
                     .resolve(
@@ -2316,8 +2316,7 @@ mod tests {
                         ..CommunicationConfig::default()
                     },
                 });
-                let original =
-                    ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+                let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
                 let baseline = original.used_bytes();
                 let identities = ClientIdentities::default();
                 let store = MemoryStore::shared();
@@ -2352,7 +2351,7 @@ mod tests {
                     let mut session = ThingsBoardSession {
                         handle: Arc::clone(&handle),
                         config: Arc::clone(&config),
-                        router: Arc::new(MessageRouter::new()),
+                        router: Arc::new(MessageRouter::default()),
                         client: Some(client),
                         event_loop: Some(events),
                         app_id: 1,
@@ -2379,7 +2378,8 @@ mod tests {
                                     NGValue::Boolean(attempt == 1),
                                     Utc::now(),
                                 )],
-                            ))),
+                            )))
+                            .into(),
                             deadline: Instant::now()
                                 + if attempt == 0 {
                                     Duration::from_millis(150)
@@ -2428,7 +2428,7 @@ mod tests {
     impl ThingsBoardSession {
         async fn managed_fixture(
             config: Arc<ThingsBoardPluginConfig>,
-            original: &ng_gateway_runtime::admission::ByteBudget,
+            original: &ng_gateway_sdk::admission::ByteBudget,
             identities: &ClientIdentities,
             store: &Arc<dyn ng_gateway_sdk::northward::extension::ExtensionStore>,
         ) -> TestResult<Self> {
@@ -2460,7 +2460,7 @@ mod tests {
             Ok(Self {
                 handle,
                 config,
-                router: Arc::new(MessageRouter::new()),
+                router: Arc::new(MessageRouter::default()),
                 client: Some(client),
                 event_loop: Some(events),
                 app_id: 1,
@@ -2545,10 +2545,10 @@ mod tests {
                 assert_eq!(stream.read(&mut [0;1]).await?,0);TestResult::Ok(())
             });
             let config=Arc::new(ThingsBoardPluginConfig {connection:ConnectionConfig::None {host:"127.0.0.1".into(),port:address.port(),client_id:Some("outgoing-recovery".into())},communication:CommunicationConfig {qos,clean_session:false,publish_inflight_capacity:1,reply_queue_capacity:1,outbound_queue_capacity:1,..CommunicationConfig::default()}});
-            let original=ng_gateway_runtime::admission::ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();
+            let original=ng_gateway_sdk::admission::ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();
             let identities=ClientIdentities::default();let store=MemoryStore::shared();
             let telemetry=|value|Arc::new(NorthwardData::Telemetry(TelemetryData::new(1,"meter",vec![PointSample::observed(1,Arc::from("value"),NGValue::Boolean(value),Utc::now())])));
-            let request=|data|DeliveryRequest {delivery_id:Uuid::new_v4(),data,deadline:Instant::now()+Duration::from_secs(5),max_payload_bytes:8192};
+            let request=|data: Arc<NorthwardData>|DeliveryRequest {delivery_id:Uuid::new_v4(),data:data.into(),deadline:Instant::now()+Duration::from_secs(5),max_payload_bytes:8192};
             let mut first=ThingsBoardSession::managed_fixture(Arc::clone(&config),&original,&identities,&store).await?;
             first.initialize(&CancellationToken::new()).await?;let handle=Arc::clone(&first.handle);
             let first_runner=tokio::spawn(async move {first.run_delivery_loop(CancellationToken::new()).await});
@@ -2592,7 +2592,7 @@ mod tests {
                 assert_eq!(stream.read(&mut [0;1]).await?,0);TestResult::Ok(())
             });
             let config=Arc::new(ThingsBoardPluginConfig {connection:ConnectionConfig::None {host:"127.0.0.1".into(),port:address.port(),client_id:Some("subscription-recovery".into())},communication:CommunicationConfig::default()});
-            let original=ng_gateway_runtime::admission::ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();let identities=ClientIdentities::default();let store=MemoryStore::shared();
+            let original=ng_gateway_sdk::admission::ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();let identities=ClientIdentities::default();let store=MemoryStore::shared();
             let mut first=ThingsBoardSession::managed_fixture(Arc::clone(&config),&original,&identities,&store).await?;
             assert!(first.initialize(&CancellationToken::new()).await.is_err());ng_gateway_sdk::supervision::protocol::Session::shutdown(&mut first).await?;
             assert_eq!(original.used_bytes(),baseline);
@@ -2632,7 +2632,7 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identities = ClientIdentities::default();
             let store = MemoryStore::shared();
@@ -2661,7 +2661,8 @@ mod tests {
                             NGValue::Boolean(true),
                             Utc::now(),
                         )],
-                    ))),
+                    )))
+                    .into(),
                     deadline: Instant::now() + Duration::from_millis(100),
                     max_payload_bytes: 8192,
                 })
@@ -2750,7 +2751,7 @@ mod tests {
                 },
                 communication: CommunicationConfig::default(),
             });
-            let original = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
+            let original = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024 * 1024)?;
             let baseline = original.used_bytes();
             let identities = ClientIdentities::default();
             let store = MemoryStore::shared();
@@ -2797,13 +2798,13 @@ mod tests {
                 TestResult::Ok(())
             });
             let config=Arc::new(ThingsBoardPluginConfig {connection:ConnectionConfig::None {host:"127.0.0.1".into(),port:address.port(),client_id:Some("qos0-expiry".into())},communication:CommunicationConfig {qos:0,..CommunicationConfig::default()}});
-            let original=ng_gateway_runtime::admission::ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();let identities=ClientIdentities::default();let backend=Arc::new(MemoryStore::default());
+            let original=ng_gateway_sdk::admission::ByteBudget::try_new(64*1024*1024)?;let baseline=original.used_bytes();let identities=ClientIdentities::default();let backend=Arc::new(MemoryStore::default());
             let store=Arc::clone(&backend) as Arc<dyn ng_gateway_sdk::northward::extension::ExtensionStore>;
             let mut session=ThingsBoardSession::managed_fixture(config,&original,&identities,&store).await?;
             session.initialize(&CancellationToken::new()).await?;let handle=Arc::clone(&session.handle);
             backend.stall_next_write(150);
             let runner=tokio::spawn(async move {session.run_delivery_loop(CancellationToken::new()).await});
-            let ticket=handle.submit_delivery(DeliveryRequest {delivery_id:Uuid::new_v4(),data:Arc::new(NorthwardData::Telemetry(TelemetryData::new(1,"meter",vec![PointSample::observed(1,Arc::from("late"),NGValue::Boolean(true),Utc::now())]))),deadline:Instant::now()+Duration::from_millis(50),max_payload_bytes:8192}).await?;
+            let ticket=handle.submit_delivery(DeliveryRequest {delivery_id:Uuid::new_v4(),data:Arc::new(NorthwardData::Telemetry(TelemetryData::new(1,"meter",vec![PointSample::observed(1,Arc::from("late"),NGValue::Boolean(true),Utc::now())]))).into(),deadline:Instant::now()+Duration::from_millis(50),max_payload_bytes:8192}).await?;
             assert_eq!(ticket.wait().await,Err(DeliveryError::TimedOut));let outcome=runner.await?;
             assert!(matches!(outcome,Err(ng_gateway_sdk::error::NorthwardError::MqttError {..})|Ok(RunOutcome::ReconnectRequested(_))));
             assert_eq!(backend.stall_next_ms.load(std::sync::atomic::Ordering::Acquire),0,"the planned checkpoint completion stall must occur");

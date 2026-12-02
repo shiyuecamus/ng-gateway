@@ -1,0 +1,9 @@
+[
+  {"name":"direct", "argv":["check","--all-targets"], "environment":{}, "compiler":[],"clippy":[],"other":[]},
+  {"name":"clippy", "argv":["clippy","--all-targets","--","-D","warnings"], "environment":{}, "compiler":[],"clippy":[],"other":[]},
+  {"name":"cap","argv":["check"],"environment":{"RUSTFLAGS":"--cap-lints=warn"},"compiler":["--cap-lints=warn"],"clippy":[],"other":[]},
+  {"name":"direct-force-warn","argv":["check"],"environment":{"CARGO_ENCODED_RUSTFLAGS":"--force-warn\u001funused-imports"},"compiler":["--force-warn=unused-imports"],"clippy":[],"other":[]},
+  {"name":"clippy-allow","argv":["clippy","--","-D","warnings","-A","clippy::needless_borrow"],"environment":{},"compiler":[],"clippy":["--allow=clippy::needless_borrow"],"other":[]},
+  {"name":"response","argv":["check"],"environment":{"RUSTFLAGS":"@audit.rsp"},"compiler":["--cap-lints=warn"],"clippy":[],"other":[]},
+  {"name":"cargo-warnings","argv":["check"],"environment":{"CARGO_BUILD_WARNINGS":"allow"},"compiler":[],"clippy":[],"other":["cargo_warnings_disabled"]}
+]

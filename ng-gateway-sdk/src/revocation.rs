@@ -9,6 +9,18 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CrlNumber([u8; 20]);
 
+impl From<[u8; 20]> for CrlNumber {
+    fn from(bytes: [u8; 20]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<CrlNumber> for [u8; 20] {
+    fn from(number: CrlNumber) -> Self {
+        number.0
+    }
+}
+
 impl TryFrom<&[u8]> for CrlNumber {
     type Error = DriverError;
     fn try_from(bytes: &[u8]) -> DriverResult<Self> {
@@ -90,6 +102,16 @@ pub struct Context {
     pub deadline: Instant,
     /// Cancellation stops observation; a started host transaction remains owned through completion.
     pub cancel: CancellationToken,
+}
+
+impl Context {
+    /// Create a local authority for work presented with this exact deadline.
+    pub fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            cancel: CancellationToken::new(),
+        }
+    }
 }
 
 /// A host-owned floor survives replacement, restart and unrelated association failure.

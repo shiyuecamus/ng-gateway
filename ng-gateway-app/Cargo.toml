@@ -1,0 +1,31 @@
+[package]
+name = "ng-gateway-app"
+version = { workspace = true }
+edition = { workspace = true }
+publish = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+
+[dependencies]
+colored = { workspace = true }
+ng-gateway-common = { workspace = true }
+ng-gateway-core = { workspace = true }
+ng-gateway-domain = { workspace = true }
+ng-gateway-repository = { workspace = true }
+ng-gateway-runtime = { workspace = true }
+ng-gateway-storage = { workspace = true }
+ng-gateway-web = { workspace = true }
+sys-locale = { workspace = true }
+terminal_size = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }
+
+[features]
+ui-embedded = ["ng-gateway-web/ui-embedded"]
+phase01-observation = [
+  "ng-gateway-core/phase01-observation",
+  "ng-gateway-web/phase01-observation",
+]

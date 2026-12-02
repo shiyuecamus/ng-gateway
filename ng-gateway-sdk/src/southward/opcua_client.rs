@@ -1,9 +1,7 @@
 //! Read-only public identity exported by the OPC UA client driver.
 
-use crate::{
-    bin_inspect::BinaryOsType,
-    capability::{Definition, ResourcePermission},
-};
+use crate::capability::{Definition, ResourcePermission};
+use ng_gateway_models::artifact_platform::BinaryOsType;
 use serde::{Deserialize, Serialize};
 
 pub const CAPABILITY_PUBLIC_CERTIFICATE_BOOT: &str =

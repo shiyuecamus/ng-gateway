@@ -6,10 +6,10 @@ use super::configuration;
 use crate::association::{budget, Link};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
-use ng_gateway_sdk::southward::transport::{
-    noop::NoopSouthwardTransportMeter, stream::MeteredStream,
+use ng_gateway_sdk::southward::{
+    transport::{noop::NoopSouthwardTransportMeter, stream::MeteredStream},
+    types::CollectionType,
 };
-use ng_gateway_sdk::southward::types::CollectionType;
 use ng_proto_iec61850::mms::{
     codec::{self as mms, ObjectName, Pdu, Request, Response, VariableAccess, WriteResult},
     control::{

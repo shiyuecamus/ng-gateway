@@ -1,14 +1,12 @@
 //! Admitted operation scopes and original external cancellation authority.
 
-use crate::admission::ByteBudget;
+use crate::{admission::ByteBudget, allocation::Shared};
 use maitake_sync::{spin::Spinlock, WaitQueue};
-use thiserror::Error;
-
-use crate::allocation::Shared;
 use std::{
     fmt,
     sync::atomic::{AtomicBool, Ordering},
 };
+use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 /// Cancellation admission failure before another shared owner can be allocated.
@@ -463,10 +461,12 @@ impl Drop for RequestState {
 #[cfg(test)]
 mod retirement_order_tests {
     use super::*;
-    use std::sync::Arc;
     use std::{
         cell::RefCell,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
     };
 
     #[derive(Clone, Copy, PartialEq, Eq)]

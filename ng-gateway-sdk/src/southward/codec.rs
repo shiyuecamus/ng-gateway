@@ -1,34 +1,13 @@
 use crate::{
     error::{DriverError, DriverResult},
-    southward::types::DataType,
     transform::Transform,
-    value::{NGValue, NGValueCastError},
 };
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use ng_gateway_models::{
+    control::write::WriteValueError,
+    value::{data_type::DataType, NGValue, NGValueCastError},
+};
 use std::sync::Arc;
-use thiserror::Error;
-
-/// A write value rejected before the wire payload is constructed.
-#[derive(Debug, Error)]
-pub enum WriteValueError {
-    /// The supplied value has the wrong declared logical type.
-    #[error("Write value requires {expected:?}, received {actual:?}")]
-    TypeMismatch {
-        /// Configured logical type.
-        expected: DataType,
-        /// Supplied value type.
-        actual: DataType,
-    },
-    /// The configured transform or type pair cannot encode this class of values.
-    #[error("{0}")]
-    InvalidMapping(&'static str),
-    /// The input cannot be represented by a single valid wire value.
-    #[error("{0}")]
-    OutOfRange(&'static str),
-    /// Numeric coercion could not represent an already type-checked logical value.
-    #[error(transparent)]
-    NumericCast(#[from] NGValueCastError),
-}
 
 /// Protocol-agnostic value coercion utilities.
 /// Centralizes scaling, rounding, clamping, and common string/boolean parsing.
@@ -42,7 +21,6 @@ impl ValueCodec {
     /// such conversion becomes lossy and would silently corrupt "never write wrong values".
     const F64_EXACT_INT_MAX_U64: u64 = 9_007_199_254_740_992; // 2^53
 
-    #[inline]
     pub fn logical_to_wire_value(
         value: &NGValue,
         logical_dt: DataType,
@@ -174,7 +152,6 @@ impl ValueCodec {
     /// When a non-identity numeric transform is configured, this conversion requires an `f64`
     /// intermediate. For 64-bit integers beyond \(2^{53}\), `f64` cannot represent all integers
     /// exactly. To avoid silent corruption, we reject such cases.
-    #[inline]
     pub fn wire_to_logical_value(
         value: &NGValue,
         wire_dt: DataType,
@@ -279,7 +256,6 @@ impl ValueCodec {
         })
     }
 
-    #[inline]
     fn cast_number(value: &NGValue, target: DataType) -> Result<NGValue, NGValueCastError> {
         match target {
             DataType::Int8 => Ok(NGValue::Int8(i8::try_from(value)?)),
@@ -297,7 +273,6 @@ impl ValueCodec {
         }
     }
 
-    #[inline]
     fn numeric_value_to_f64_strict(value: &NGValue) -> Result<f64, WriteValueError> {
         match value {
             NGValue::UInt64(value) if *value > Self::F64_EXACT_INT_MAX_U64 => Err(
@@ -310,7 +285,6 @@ impl ValueCodec {
         }
     }
 
-    #[inline]
     fn inverse_transform_f64_strict(y: f64, t: &Transform) -> Result<f64, WriteValueError> {
         if matches!(t.transform_scale, Some(s) if s == 0.0) {
             return Err(WriteValueError::InvalidMapping(
@@ -327,7 +301,6 @@ impl ValueCodec {
         }
     }
 
-    #[inline]
     fn box_f64_to_wire_strict(x: f64, wire_dt: DataType) -> Result<NGValue, WriteValueError> {
         let out = match wire_dt {
             DataType::Int128
@@ -391,12 +364,10 @@ impl ValueCodec {
         ))
     }
 
-    #[inline]
     pub fn apply_transform_f64(x: f64, t: &Transform) -> f64 {
         t.apply_f64(x)
     }
 
-    #[inline]
     fn should_apply_numeric_transform(expected: DataType, t: &Transform) -> bool {
         expected.is_numeric() && !t.is_identity_numeric()
     }
@@ -405,7 +376,6 @@ impl ValueCodec {
     ///
     /// This helper centralizes the "should we apply transform?" gate to avoid repeating
     /// the same branching in multiple coercion paths.
-    #[inline]
     fn apply_transform_f64_if_needed(x: f64, expected: DataType, t: &Transform) -> f64 {
         if Self::should_apply_numeric_transform(expected, t) {
             Self::apply_transform_f64(x, t)
@@ -417,7 +387,6 @@ impl ValueCodec {
     /// Coerce a numeric value (already transformed if needed) into the expected `DataType`.
     ///
     /// Important: This function must **not** apply `Transform` again.
-    #[inline]
     fn coerce_f64_to_value_after_transform(value: f64, expected: DataType) -> Option<NGValue> {
         match expected {
             DataType::Int128 => None,
@@ -517,9 +486,9 @@ impl ValueCodec {
             DataType::Float32 => Some(NGValue::Float32(value as f32)),
             DataType::Float64 => Some(NGValue::Float64(value)),
             DataType::String => Some(NGValue::String(Arc::<str>::from(value.to_string()))),
-            DataType::Binary => Some(NGValue::Binary(crate::value::binary::BinaryValue::from(
-                &value.to_be_bytes(),
-            ))),
+            DataType::Binary => Some(NGValue::Binary(
+                ng_gateway_models::value::binary::BinaryValue::from(&value.to_be_bytes()),
+            )),
             DataType::Timestamp => {
                 // Timestamp is represented as Unix epoch milliseconds in `i64`.
                 // Avoid float-to-int wrap on extreme values.
@@ -540,7 +509,6 @@ impl ValueCodec {
     /// # Notes
     /// - This is the **recommended** hot-path conversion API for drivers.
     /// - Timestamp/Binary require protocol-specific parsing and are not supported here.
-    #[inline]
     pub fn coerce_bool_to_value(value: bool, expected: DataType, t: &Transform) -> Option<NGValue> {
         match expected {
             DataType::Boolean => Some(NGValue::Boolean(value)),
@@ -549,9 +517,13 @@ impl ValueCodec {
             } else {
                 "false"
             }))),
-            DataType::Binary => Some(NGValue::Binary(crate::value::binary::BinaryValue::from(
-                if value { &[1u8; 1] } else { &[0u8; 1] },
-            ))),
+            DataType::Binary => Some(NGValue::Binary(
+                ng_gateway_models::value::binary::BinaryValue::from(if value {
+                    &[1u8; 1]
+                } else {
+                    &[0u8; 1]
+                }),
+            )),
             DataType::Timestamp => None,
             // All other types are numeric-like here; delegate to the unified numeric path.
             _ => Self::coerce_f64_to_value(if value { 1.0 } else { 0.0 }, expected, t),
@@ -562,7 +534,6 @@ impl ValueCodec {
     ///
     /// # Performance
     /// This avoids `serde_json::Value` allocations and should be used in hot paths.
-    #[inline]
     pub fn coerce_f64_to_value(value: f64, expected: DataType, t: &Transform) -> Option<NGValue> {
         let value = Self::apply_transform_f64_if_needed(value, expected, t);
         Self::coerce_f64_to_value_after_transform(value, expected)
@@ -575,7 +546,6 @@ impl ValueCodec {
     ///   roundtrip and therefore preserves full integer precision.
     /// - When `scale` is `Some(_)`, we apply scaling in `f64` and then delegate to
     ///   `coerce_f64_to_value` for consistent rounding behavior.
-    #[inline]
     pub fn coerce_u64_to_value(value: u64, expected: DataType, t: &Transform) -> Option<NGValue> {
         if Self::should_apply_numeric_transform(expected, t) {
             let v = Self::apply_transform_f64(value as f64, t);
@@ -595,9 +565,9 @@ impl ValueCodec {
             DataType::Float32 => Some(NGValue::Float32(value as f32)),
             DataType::Float64 => Some(NGValue::Float64(value as f64)),
             DataType::String => Some(NGValue::String(Arc::<str>::from(value.to_string()))),
-            DataType::Binary => Some(NGValue::Binary(crate::value::binary::BinaryValue::from(
-                &value.to_be_bytes(),
-            ))),
+            DataType::Binary => Some(NGValue::Binary(
+                ng_gateway_models::value::binary::BinaryValue::from(&value.to_be_bytes()),
+            )),
             DataType::Timestamp => {
                 // Avoid u64 -> i64 wrap.
                 if value > i64::MAX as u64 {
@@ -612,7 +582,6 @@ impl ValueCodec {
     /// Coerce a signed integer source into an expected `DataType` with optional transform.
     ///
     /// See `coerce_u64_to_value` for performance semantics.
-    #[inline]
     pub fn coerce_i64_to_value(value: i64, expected: DataType, t: &Transform) -> Option<NGValue> {
         if Self::should_apply_numeric_transform(expected, t) {
             let v = Self::apply_transform_f64(value as f64, t);
@@ -632,39 +601,30 @@ impl ValueCodec {
             DataType::Float32 => Some(NGValue::Float32(value as f32)),
             DataType::Float64 => Some(NGValue::Float64(value as f64)),
             DataType::String => Some(NGValue::String(Arc::<str>::from(value.to_string()))),
-            DataType::Binary => Some(NGValue::Binary(crate::value::binary::BinaryValue::from(
-                &value.to_be_bytes(),
-            ))),
+            DataType::Binary => Some(NGValue::Binary(
+                ng_gateway_models::value::binary::BinaryValue::from(&value.to_be_bytes()),
+            )),
             DataType::Timestamp => Some(NGValue::Timestamp(value)),
         }
     }
 
     /// Time helpers: centralize rendering to string or epoch-ms conversions for drivers.
-    #[inline]
     pub fn time_of_day_to_ms(t: NaiveTime) -> u64 {
         (t.num_seconds_from_midnight() as u64) * 1000 + (t.nanosecond() / 1_000_000) as u64
     }
 
-    #[inline]
-    pub fn duration_to_ms(d: Duration) -> i64 {
-        d.num_milliseconds()
-    }
-
-    #[inline]
     pub fn date_to_epoch_ms(d: NaiveDate) -> Option<i64> {
         let ndt = d.and_time(NaiveTime::from_hms_opt(0, 0, 0)?);
         let dt = DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
         Some(dt.timestamp_millis())
     }
 
-    #[inline]
     pub fn datetime_to_epoch_ms(ndt: NaiveDateTime) -> i64 {
         let dt = DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
         dt.timestamp_millis()
     }
 
     /// Convert a byte slice into a lower-case hex string with "0x" prefix.
-    #[inline]
     pub fn bytes_to_hex_string(bytes: &[u8]) -> String {
         const LUT: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(2 + bytes.len() * 2);
@@ -677,7 +637,6 @@ impl ValueCodec {
     }
 
     /// Decode a hex string into bytes. Accepts optional "0x"/"0X" prefix and odd length (pads low nibble with 0).
-    #[inline]
     pub fn hex_string_to_bytes(s: &str) -> Option<Vec<u8>> {
         let st = s.trim();
         let hex = if st.starts_with("0x") || st.starts_with("0X") {
@@ -707,7 +666,6 @@ impl ValueCodec {
     /// Parse a JSON value as epoch milliseconds (UTC).
     /// - String: RFC3339 parsed in any offset, converted to UTC ms
     /// - Number: treated as epoch milliseconds
-    #[inline]
     pub fn json_to_timestamp_ms(v: &serde_json::Value) -> Option<i64> {
         if let Some(s) = v.as_str() {
             if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
@@ -740,7 +698,9 @@ mod tests {
 
     #[test]
     fn rejected_uplink_diagnostic_does_not_expand_the_untrusted_payload() {
-        let value = NGValue::Binary(crate::value::binary::BinaryValue::from(&[0xab; 8192]));
+        let value = NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(
+            &[0xab; 8192],
+        ));
         let error = ValueCodec::wire_to_logical_value(
             &value,
             DataType::Binary,

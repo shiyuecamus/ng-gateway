@@ -59,6 +59,8 @@ use opcua_types::{
     ApplicationDescription, ApplicationType, LocalizedText, UAString,
 };
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
     net::{Ipv4Addr, Ipv6Addr},
@@ -605,7 +607,6 @@ fn generate_and_persist(
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&pkey_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
             NorthwardError::ConfigurationError {
                 message: format!("cannot restrict OPC UA private key: {error}"),
@@ -785,7 +786,6 @@ fn protect_private_directory(path: &Path) -> NorthwardResult<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
             NorthwardError::ConfigurationError {
                 message: format!("cannot restrict PKI directory {}: {error}", path.display()),
@@ -1040,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn cert_intent_hash_is_order_insensitive() {
+    fn certificate_hash_ignores_order() {
         let advertised = vec![
             endpoint("opc.tcp://gateway.local:4840/"),
             endpoint("opc.tcp://192.168.1.10:4840/"),
@@ -1058,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn cert_intent_hash_changes_on_uri_change() {
+    fn uri_changes_certificate_hash() {
         let endpoints = vec![endpoint("opc.tcp://gateway.local:4840/")];
         let a = CertIntent::new("urn:ng:opcua-server", &endpoints);
         let b = CertIntent::new("urn:ng:opcua-server:v2", &endpoints);
@@ -1066,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn cert_intent_hash_changes_on_advertised_host_change() {
+    fn host_changes_certificate_hash() {
         let a = CertIntent::new(
             "urn:ng:opcua-server",
             &[endpoint("opc.tcp://gateway.local:4840/")],
@@ -1079,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn cert_intent_san_addresses_includes_loopback() {
+    fn certificate_san_includes_loopback() {
         let endpoints = vec![endpoint("opc.tcp://192.168.1.10:4840/")];
         let intent = CertIntent::new("urn:ng:opcua-server", &endpoints);
         let addrs = intent.san_addresses();
@@ -1090,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn cert_intent_san_addresses_dedupes_case_insensitive() {
+    fn deduplicate_san_hostnames() {
         let endpoints = vec![
             endpoint("opc.tcp://Gateway.Local:4840/"),
             endpoint("opc.tcp://gateway.LOCAL:4841/"),
@@ -1107,7 +1107,7 @@ mod tests {
     }
 
     #[test]
-    fn split_hosts_and_ips_categorises_correctly() {
+    fn split_san_addresses() {
         let (h, i) = split_hosts_and_ips(&[
             "gateway.local".to_string(),
             "192.168.1.10".to_string(),
@@ -1123,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_returns_generate_first_when_empty() {
+    fn generate_first_identity() {
         let dir = temp_dir("first");
         let intent = CertIntent::new(
             "urn:ng:opcua-server",
@@ -1134,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_keep_existing_after_generate() {
+    fn keep_existing_identity() {
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(
@@ -1375,8 +1375,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn generated_private_key_and_store_are_owner_only() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
         let budget = {
             let root = ByteBudget::control_bytes().expect("test root layout");
             ByteBudget::try_new(

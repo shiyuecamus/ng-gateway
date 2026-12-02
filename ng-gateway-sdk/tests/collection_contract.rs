@@ -1,16 +1,16 @@
-use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::collection::plan::{CollectionPlan, CollectionPointSpec};
+use ng_gateway_models::{sample::PointSample, value::NGValue};
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     collection::{
-        output::CollectionOutput, CollectionContext, CollectionIdentity, CollectionPoint,
-        PointCollectionStatus,
+        output::CollectionOutput,
+        plan::{CollectionPlan, CollectionPointSpec},
+        CollectionContext, CollectionIdentity, CollectionPoint, PointCollectionStatus,
     },
     error::DriverError,
     ingress::IngressGeneration,
-    sample::PointSample,
     southward::types::DataPointType,
-    value::NGValue,
 };
+
 use std::{
     error::Error,
     sync::{
@@ -41,9 +41,9 @@ fn context(deadline: Instant) -> Result<CollectionContext, DriverError> {
             .iter()
             .map(CollectionPointSpec::from),
             {
-                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                let root = ng_gateway_sdk::admission::ByteBudget::control_bytes()
                     .expect("test root layout");
-                ng_gateway_runtime::admission::ByteBudget::try_new(
+                ng_gateway_sdk::admission::ByteBudget::try_new(
                     root.checked_add(16 * 1024 * 1024)
                         .expect("test quota total"),
                 )

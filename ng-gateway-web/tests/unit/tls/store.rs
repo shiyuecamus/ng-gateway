@@ -1,5 +1,7 @@
-use super::store::{Purpose, RecordId, Stamp, Step, Store};
-use super::*;
+use super::{
+    store::{Purpose, RecordId, Stamp, Step, Store},
+    *,
+};
 use std::{
     fs,
     os::unix::fs::{symlink, PermissionsExt},

@@ -1,13 +1,21 @@
 //! DriverInfo read snapshots retain actual SQLite rows and original parameter owners.
 
-use crate::native_text::{self, TextError};
+use crate::{
+    native_text::{self, TextError},
+    persistence::{
+        driver::Model,
+        integer_enum::{
+            OsArch as StoredOsArch, OsType as StoredOsType, SourceType as StoredSource,
+        },
+    },
+};
 use futures_util::StreamExt;
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::{
-    domain::driver::DriverPageParams,
-    entities::driver::Model,
+use ng_gateway_domain::{
+    domain::driver::{DriverInfo, DriverPageQuery},
     enums::common::{OsArch, OsType, SourceType},
+    error::storage::StorageError,
     json_copy::{self, CopyError},
+    ports::driver_read::{DriverPageBounds, DriverReadError, DriverRowView, DriverRows},
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
@@ -23,56 +31,39 @@ use sea_orm::{
     ConnAcquireErr, DatabaseConnection, DatabaseConnectionType, DbErr, QueryResult, RuntimeErr,
     TryGetError, TryGetable,
 };
+use std::ops::ControlFlow;
 
 pub(super) const COLUMNS: &str = "id,name,description,driver_type,source,version,boot_contract,sdk_version,os_type,os_arch,size,path,checksum,metadata,created_at,updated_at";
 
-/// Storage failures preserve native categories; admission and invalid paging stay distinct.
-#[derive(Debug, thiserror::Error)]
-pub enum ReadError {
-    /// Preserve the original database or storage failure.
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    /// The original receiving domain refused actual storage or diagnostic text.
-    #[error("driver receiving capacity exhausted")]
-    Capacity,
-    /// Reject absent/zero paging or an offset outside SQLite signed integer range.
-    #[error("page and pageSize must be positive and their offset must fit SQLite")]
-    InvalidPage,
-}
-impl From<TextError> for ReadError {
+impl From<TextError> for DriverReadError {
     fn from(error: TextError) -> Self {
         match error {
-            TextError::Storage(error) => Self::Storage(error),
+            TextError::Database(error) => Self::Storage(StorageError::database(error)),
             TextError::Capacity => Self::Capacity,
         }
     }
 }
-impl From<DbErr> for ReadError {
-    fn from(error: DbErr) -> Self {
-        Self::Storage(error.into())
-    }
+fn database(error: sqlx::Error) -> DriverReadError {
+    StorageError::database(DbErr::Query(RuntimeErr::SqlxError(error.into()))).into()
 }
-fn database(error: sqlx::Error) -> ReadError {
-    DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
-}
-fn acquire(error: sqlx::Error) -> ReadError {
-    match error {
+fn acquire(error: sqlx::Error) -> DriverReadError {
+    let source = match error {
         sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
         sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
-    }
-    .into()
+    };
+    StorageError::database(source).into()
 }
-fn native(row: &QueryResult) -> Result<&SqliteRow, ReadError> {
+fn native(row: &QueryResult) -> Result<&SqliteRow, DriverReadError> {
     row.try_as_sqlite_row().ok_or_else(|| {
-        DbErr::BackendNotSupported {
+        StorageError::database(DbErr::BackendNotSupported {
             db: "non-SQLite",
             ctx: "driver receiving snapshot",
-        }
+        })
         .into()
     })
 }
-fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, ReadError> {
+fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, DriverReadError> {
     let row = native(row)?;
     let raw = row.try_get_raw(column).map_err(database)?;
     if !raw.is_null() && !<Option<String> as Type<Sqlite>>::compatible(&raw.type_info()) {
@@ -83,16 +74,16 @@ fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, ReadE
     }
     row.try_get_unchecked(column).map_err(database)
 }
-fn deferred<T: TryGetable>(row: &QueryResult, column: &str) -> Result<Option<T>, ReadError> {
+fn deferred<T: TryGetable>(row: &QueryResult, column: &str) -> Result<Option<T>, DriverReadError> {
     match row.try_get_nullable("", column) {
         Ok(value) => Ok(Some(value)),
         Err(TryGetError::Null(_)) => Ok(None),
-        Err(TryGetError::DbErr(error)) => Err(error.into()),
+        Err(TryGetError::DbErr(error)) => Err(StorageError::database(error).into()),
     }
 }
 
 /// Required SQL NULL is deferred until every original field has attempted decoding.
-pub struct DriverPrefix<'a> {
+struct DriverPrefix<'a> {
     /// Required persisted identity; SQL NULL remains deferred.
     pub id: Option<i32>,
     /// Required borrowed driver name; SQL NULL remains deferred.
@@ -123,7 +114,7 @@ pub struct DriverPrefix<'a> {
 
 /// Fully resolved DriverInfo fields after all original native decoding attempts.
 /// Borrowed text remains valid while the snapshot owns its selected SQLite row.
-pub struct DriverFields<'a> {
+struct DriverFields<'a> {
     /// Original resolved id field.
     pub id: i32,
     /// Original resolved name field.
@@ -161,13 +152,15 @@ pub struct DriverFields<'a> {
 impl<'a> DriverPrefix<'a> {
     /// Resolve required NULL in declaration order only after metadata and dates decode.
     /// Repository owns the original SQL column diagnostics; Web only copies payloads.
-    pub fn finish(
+    fn finish(
         self,
         metadata: Option<serde_json::Value>,
         dates: (Option<DateTimeUtc>, Option<DateTimeUtc>),
-    ) -> Result<DriverFields<'a>, ReadError> {
-        fn required<T>(value: Option<T>, column: &str) -> Result<T, ReadError> {
-            value.ok_or_else(|| DbErr::from(TryGetError::Null(format!("{column:?}"))).into())
+    ) -> Result<DriverFields<'a>, DriverReadError> {
+        fn required<T>(value: Option<T>, column: &str) -> Result<T, DriverReadError> {
+            value.ok_or_else(|| {
+                StorageError::database(DbErr::from(TryGetError::Null(format!("{column:?}")))).into()
+            })
         }
         Ok(DriverFields {
             id: required(self.id, "id")?,
@@ -191,7 +184,7 @@ impl<'a> DriverPrefix<'a> {
 }
 
 /// A borrowed original selected row; SQLx and QueryResult remain inside Repository.
-pub struct DriverRow<'a> {
+pub(super) struct DriverRow<'a> {
     row: &'a QueryResult,
     receiving: &'a Shared<DataLease>,
 }
@@ -201,7 +194,7 @@ impl<'a> DriverRow<'a> {
         Self { row, receiving }
     }
     /// Receive every original model field before identity validation or any scalar projection.
-    pub fn receive(&self) -> Result<BackingOwner<Model, ByteLease>, ReadError> {
+    pub(super) fn receive(&self) -> Result<BackingOwner<Model, ByteLease>, DriverReadError> {
         let mut output = ByteLease::new(self.receiving.budget().clone());
         let prefix = self.prefix()?;
         let metadata = self
@@ -209,8 +202,10 @@ impl<'a> DriverRow<'a> {
             .map(|bytes| {
                 json_copy::parse_slice_into(self.receiving, bytes, &mut output).map_err(|error| {
                     match error {
-                        CopyError::Capacity => ReadError::Capacity,
-                        CopyError::Json(error) => ReadError::Storage(Self::metadata_error(error)),
+                        CopyError::Capacity => DriverReadError::Capacity,
+                        CopyError::Json(error) => {
+                            DriverReadError::Storage(Self::metadata_error(error))
+                        }
                     }
                 })
             })
@@ -225,12 +220,12 @@ impl<'a> DriverRow<'a> {
                 .map(|text| native_text::copy(text, &mut output))
                 .transpose()?,
             driver_type: native_text::copy(fields.driver_type, &mut output)?,
-            source: fields.source,
+            source: fields.source.into(),
             version: native_text::copy(fields.version, &mut output)?,
             boot_contract: native_text::copy(fields.boot_contract, &mut output)?,
             sdk_version: native_text::copy(fields.sdk_version, &mut output)?,
-            os_type: fields.os_type,
-            os_arch: fields.os_arch,
+            os_type: fields.os_type.into(),
+            os_arch: fields.os_arch.into(),
             size: fields.size,
             path: native_text::copy(fields.path, &mut output)?,
             checksum: native_text::copy(fields.checksum, &mut output)?,
@@ -242,25 +237,25 @@ impl<'a> DriverRow<'a> {
     }
 
     /// Match the macro's prefix order, returning DbErr immediately but deferring NULL.
-    pub fn prefix(&self) -> Result<DriverPrefix<'_>, ReadError> {
+    fn prefix(&self) -> Result<DriverPrefix<'_>, DriverReadError> {
         Ok(DriverPrefix {
             id: deferred(self.row, "id")?,
             name: text(self.row, "name")?,
             description: text(self.row, "description")?,
             driver_type: text(self.row, "driver_type")?,
-            source: deferred(self.row, "source")?,
+            source: deferred::<StoredSource>(self.row, "source")?.map(Into::into),
             version: text(self.row, "version")?,
             boot_contract: text(self.row, "boot_contract")?,
             sdk_version: text(self.row, "sdk_version")?,
-            os_type: deferred(self.row, "os_type")?,
-            os_arch: deferred(self.row, "os_arch")?,
+            os_type: deferred::<StoredOsType>(self.row, "os_type")?.map(Into::into),
+            os_arch: deferred::<StoredOsArch>(self.row, "os_arch")?.map(Into::into),
             size: deferred(self.row, "size")?,
             path: text(self.row, "path")?,
             checksum: text(self.row, "checksum")?,
         })
     }
     /// Preserve native JSON SQL type checks without interpreting TEXT as a BLOB type.
-    pub fn metadata_json(&self) -> Result<Option<&[u8]>, ReadError> {
+    fn metadata_json(&self) -> Result<Option<&[u8]>, DriverReadError> {
         let row = native(self.row)?;
         let raw = row.try_get_raw("metadata").map_err(database)?;
         if raw.is_null() {
@@ -279,8 +274,8 @@ impl<'a> DriverRow<'a> {
             .map_err(database)
     }
     /// Attribute the unchanged native Value parser error to its original SQL column.
-    pub fn metadata_error(error: serde_json::Error) -> StorageError {
-        StorageError::DBError(DbErr::Query(RuntimeErr::SqlxError(
+    fn metadata_error(error: serde_json::Error) -> StorageError {
+        StorageError::database(DbErr::Query(RuntimeErr::SqlxError(
             sqlx::Error::ColumnDecode {
                 index: format!("{:?}", "metadata"),
                 source: Box::new(error),
@@ -289,12 +284,12 @@ impl<'a> DriverRow<'a> {
         )))
     }
     /// Decode dates only after metadata. Native input-bearing errors retain their text credit.
-    pub fn dates(&self) -> Result<(Option<DateTimeUtc>, Option<DateTimeUtc>), ReadError> {
+    fn dates(&self) -> Result<(Option<DateTimeUtc>, Option<DateTimeUtc>), DriverReadError> {
         let created = self.date("created_at")?;
         let updated = self.date("updated_at")?;
         Ok((created, updated))
     }
-    fn date(&self, column: &str) -> Result<Option<DateTimeUtc>, ReadError> {
+    fn date(&self, column: &str) -> Result<Option<DateTimeUtc>, DriverReadError> {
         let row = native(self.row)?;
         let raw = row.try_get_raw(column).map_err(database)?;
         if raw.is_null() || !<Option<DateTimeUtc> as Type<Sqlite>>::compatible(&raw.type_info()) {
@@ -303,8 +298,7 @@ impl<'a> DriverRow<'a> {
             return self
                 .row
                 .try_get_nullable::<Option<DateTimeUtc>>("", column)
-                .map_err(DbErr::from)
-                .map_err(ReadError::from);
+                .map_err(|error| StorageError::database(DbErr::from(error)).into());
         }
         let numeric = matches!(raw.type_info().name(), "INTEGER" | "INT4" | "REAL");
         let text_bytes = match raw.type_info().name() {
@@ -320,19 +314,19 @@ impl<'a> DriverRow<'a> {
         };
         let length = text_bytes
             .checked_add("invalid datetime: ".len())
-            .ok_or(ReadError::Capacity)?;
+            .ok_or(DriverReadError::Capacity)?;
         // Row admission charges INTEGER/REAL as eight bytes plus terminators;
         // it does not cover SQLite's later 32-byte numeric stringify cache.
         // Keep that cache and the format String replacement peak live together.
         let peak = length
             .checked_mul(3)
             .and_then(|bytes| bytes.checked_add(if numeric { 32 } else { 0 }))
-            .ok_or(ReadError::Capacity)?;
+            .ok_or(DriverReadError::Capacity)?;
         let mut credit = self
             .receiving
             .budget()
             .reserve(peak)
-            .ok_or(ReadError::Capacity)?;
+            .ok_or(DriverReadError::Capacity)?;
         let result = self.row.try_get_nullable::<Option<DateTimeUtc>>("", column);
         match result {
             Ok(value) => Ok(value),
@@ -340,52 +334,29 @@ impl<'a> DriverRow<'a> {
                 // StorageError -> WebError is a value move, not a to_string copy.
                 self.receiving
                     .merge(&mut credit)
-                    .map_err(|_| ReadError::Capacity)?;
-                Err(DbErr::from(error).into())
+                    .map_err(|_| DriverReadError::Capacity)?;
+                Err(StorageError::database(DbErr::from(error)).into())
             }
         }
     }
 }
 
-/// Page wire metadata without allocating a page-size-sized receiving buffer.
-#[derive(Clone, Copy)]
-pub struct PageBounds {
-    /// Original count observed before the nontransactional row query.
-    pub total: u64,
-    /// Original floating-point ceiling page count for valid paging.
-    pub pages: u32,
-    /// Requested positive one-based page.
-    pub page: u32,
-    /// Requested positive page size; it does not preallocate row capacity.
-    pub page_size: u32,
-}
-
 /// Snapshot arrays own row references; each native row retains its actual SQLite data lease.
-pub struct DriverSnapshot {
+pub(super) struct DriverSnapshot {
     rows: Buffer<QueryResult>,
     receiving: Shared<DataLease>,
-    pagination: Option<PageBounds>,
+    pagination: Option<DriverPageBounds>,
 }
 impl DriverSnapshot {
     /// Count then select the requested page, retaining the original nontransactional order.
-    pub async fn page(
-        db: DatabaseConnection,
-        params: DriverPageParams,
+    pub(super) async fn page(
+        db: &DatabaseConnection,
+        params: DriverPageQuery,
         receiving: &Shared<DataLease>,
-    ) -> Result<Self, ReadError> {
-        let page = params
-            .page
-            .page
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let page_size = params
-            .page
-            .page_size
-            .filter(|value| *value != 0)
-            .ok_or(ReadError::InvalidPage)?;
-        let offset = i64::try_from(u64::from(page - 1) * u64::from(page_size))
-            .map_err(|_| ReadError::InvalidPage)?;
-        Self::sqlite(&db)?;
+    ) -> Result<Self, DriverReadError> {
+        let window = params.window;
+        let page_size = window.page_size();
+        Self::sqlite(db)?;
         let filter = Self::filter_sql(&params);
         let total: i64 = {
             let mut connection = db
@@ -403,40 +374,40 @@ impl DriverSnapshot {
             .try_get(0)
             .map_err(database)?
         };
-        let total =
-            u64::try_from(total).map_err(|_| DbErr::Type("negative driver count".into()))?;
+        let total = u64::try_from(total)
+            .map_err(|_| StorageError::database(DbErr::Type("negative driver count".into())))?;
         let mut arguments = Self::arguments(&params, receiving.budget())?;
         arguments
             .add(i64::from(page_size))
             .map_err(sqlx::Error::Encode)
             .map_err(database)?;
         arguments
-            .add(offset)
+            .add(window.offset())
             .map_err(sqlx::Error::Encode)
             .map_err(database)?;
         let sql = format!("SELECT {COLUMNS} FROM driver{filter} ORDER BY id ASC LIMIT ? OFFSET ?");
         let mut rows = Buffer::default();
-        Self::read_rows(&db, receiving.budget(), sql, arguments, &mut rows).await?;
+        Self::read_rows(db, receiving.budget(), sql, arguments, &mut rows).await?;
         Ok(Self {
             rows,
             receiving: receiving.clone(),
-            pagination: Some(PageBounds {
+            pagination: Some(DriverPageBounds {
                 total,
-                pages: ((total as f64) / (page_size as f64)).ceil() as u32,
-                page,
+                pages: window.page_count(total)?,
+                page: window.page(),
                 page_size,
             }),
         })
     }
     /// Capture all selected info rows in id-ascending order.
-    pub async fn list(
-        db: DatabaseConnection,
+    pub(super) async fn list(
+        db: &DatabaseConnection,
         receiving: &Shared<DataLease>,
-    ) -> Result<Self, ReadError> {
-        Self::sqlite(&db)?;
+    ) -> Result<Self, DriverReadError> {
+        Self::sqlite(db)?;
         let mut rows = Buffer::default();
         Self::read_rows(
-            &db,
+            db,
             receiving.budget(),
             format!("SELECT {COLUMNS} FROM driver ORDER BY id ASC"),
             SqliteArguments::default(),
@@ -450,30 +421,30 @@ impl DriverSnapshot {
         })
     }
     /// Capture one info row without conflating absence with later decode failures.
-    pub async fn detail(
-        db: DatabaseConnection,
+    pub(super) async fn detail(
+        db: &DatabaseConnection,
         id: i32,
         receiving: &Shared<DataLease>,
-    ) -> Result<Option<Self>, ReadError> {
-        Self::sqlite(&db)?;
+    ) -> Result<Option<Self>, DriverReadError> {
+        Self::sqlite(db)?;
         let owner = Shared::try_new(receiving.budget(), || {
             DataLease::from(ByteLease::new(receiving.budget().clone()))
         })
-        .map_err(|_| ReadError::Capacity)?;
+        .map_err(|_| DriverReadError::Capacity)?;
         let mut arguments = SqliteArguments::default();
         arguments
             .retain_data(&owner)
-            .map_err(|_| ReadError::Capacity)?;
+            .map_err(|_| DriverReadError::Capacity)?;
         owner
             .grow(std::mem::size_of::<i32>())
-            .map_err(|_| ReadError::Capacity)?;
+            .map_err(|_| DriverReadError::Capacity)?;
         arguments
             .add(id)
             .map_err(sqlx::Error::Encode)
             .map_err(database)?;
         let mut rows = Buffer::default();
         Self::read_rows(
-            &db,
+            db,
             receiving.budget(),
             format!("SELECT {COLUMNS} FROM driver WHERE id = ? LIMIT 1"),
             arguments,
@@ -487,31 +458,27 @@ impl DriverSnapshot {
         }))
     }
     /// Borrow each selected row while its native data and receiving receipt remain live.
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = DriverRow<'_>> {
+    pub(super) fn rows(&self) -> impl ExactSizeIterator<Item = DriverRow<'_>> {
         self.rows.iter().map(move |row| DriverRow {
             row,
             receiving: &self.receiving,
         })
     }
-    /// Return page metadata only for the paginated constructor.
-    pub fn pagination(&self) -> Option<PageBounds> {
-        self.pagination
-    }
-    fn sqlite(db: &DatabaseConnection) -> Result<(), ReadError> {
+    fn sqlite(db: &DatabaseConnection) -> Result<(), DriverReadError> {
         if matches!(
             &db.inner,
             DatabaseConnectionType::SqlxSqlitePoolConnection(_)
         ) {
             Ok(())
         } else {
-            Err(DbErr::BackendNotSupported {
+            Err(StorageError::database(DbErr::BackendNotSupported {
                 db: "non-SQLite",
                 ctx: "driver receiving snapshot",
-            }
+            })
             .into())
         }
     }
-    fn filter_sql(params: &DriverPageParams) -> String {
+    fn filter_sql(params: &DriverPageQuery) -> String {
         let mut sql = String::new();
         for (present, clause) in [
             (params.name.is_some(), "name LIKE ?"),
@@ -530,17 +497,17 @@ impl DriverSnapshot {
         sql
     }
     fn arguments(
-        params: &DriverPageParams,
+        params: &DriverPageQuery,
         original: &ByteBudget,
-    ) -> Result<SqliteArguments, ReadError> {
+    ) -> Result<SqliteArguments, DriverReadError> {
         let owner = Shared::try_new(original, || {
             DataLease::from(ByteLease::new(original.clone()))
         })
-        .map_err(|_| ReadError::Capacity)?;
+        .map_err(|_| DriverReadError::Capacity)?;
         let mut arguments = SqliteArguments::default();
         arguments
             .retain_data(&owner)
-            .map_err(|_| ReadError::Capacity)?;
+            .map_err(|_| DriverReadError::Capacity)?;
         arguments.reserve(9, 0);
         for (text, like) in [
             (params.name.as_ref(), true),
@@ -552,14 +519,14 @@ impl DriverSnapshot {
                 let bytes = text
                     .len()
                     .checked_add(if like { 2 } else { 0 })
-                    .ok_or(ReadError::Capacity)?;
-                owner.grow(bytes).map_err(|_| ReadError::Capacity)?;
+                    .ok_or(DriverReadError::Capacity)?;
+                owner.grow(bytes).map_err(|_| DriverReadError::Capacity)?;
                 let mut value = String::new();
                 value
                     .try_reserve_exact(bytes)
-                    .map_err(|_| ReadError::Capacity)?;
+                    .map_err(|_| DriverReadError::Capacity)?;
                 if value.capacity() != bytes {
-                    return Err(ReadError::Capacity);
+                    return Err(DriverReadError::Capacity);
                 }
                 if like {
                     value.push('%');
@@ -574,13 +541,9 @@ impl DriverSnapshot {
                     .map_err(database)?;
             }
         }
-        for number in [
-            params.os_type.map(|value| value as i16),
-            params.os_arch.map(|value| value as i16),
-            params.source.map(|value| value as i16),
-        ]
-        .into_iter()
-        .flatten()
+        for number in [params.os_type, params.os_arch, params.source]
+            .into_iter()
+            .flatten()
         {
             arguments
                 .add(number)
@@ -593,17 +556,18 @@ impl DriverSnapshot {
         rows: &mut Buffer<QueryResult>,
         original: &ByteBudget,
         row: QueryResult,
-    ) -> Result<(), ReadError> {
+    ) -> Result<(), DriverReadError> {
         if rows.len() == rows.capacity() {
             let next = rows
                 .capacity()
                 .checked_mul(2)
-                .ok_or(ReadError::Capacity)?
+                .ok_or(DriverReadError::Capacity)?
                 .max(4);
             rows.try_grow_capacity(original, next)
-                .map_err(|_| ReadError::Capacity)?;
+                .map_err(|_| DriverReadError::Capacity)?;
         }
-        rows.try_push_with(|| row).map_err(|_| ReadError::Capacity)
+        rows.try_push_with(|| row)
+            .map_err(|_| DriverReadError::Capacity)
     }
     async fn read_rows(
         db: &DatabaseConnection,
@@ -611,7 +575,7 @@ impl DriverSnapshot {
         sql: String,
         arguments: SqliteArguments,
         rows: &mut Buffer<QueryResult>,
-    ) -> Result<(), ReadError> {
+    ) -> Result<(), DriverReadError> {
         let mut connection = db
             .get_sqlite_connection_pool()
             .acquire()
@@ -648,5 +612,32 @@ impl DriverSnapshot {
             )));
         }
         Ok(())
+    }
+}
+
+impl DriverRows for DriverSnapshot {
+    fn pagination(&self) -> Option<DriverPageBounds> {
+        self.pagination
+    }
+
+    fn visit(&self, inspect: &mut dyn FnMut(&dyn DriverRowView) -> ControlFlow<()>) {
+        for row in self.rows() {
+            if inspect(&row).is_break() {
+                break;
+            }
+        }
+    }
+}
+
+impl DriverRowView for DriverRow<'_> {
+    fn record(&self) -> Result<DriverInfo, DriverReadError> {
+        self.receive()?
+            .map(DriverInfo::from)
+            .transfer(self.receiving)
+            .map_err(|_| DriverReadError::Capacity)
+    }
+
+    fn installation_source(&self) -> Result<SourceType, DriverReadError> {
+        Ok(self.receive()?.source.into())
     }
 }

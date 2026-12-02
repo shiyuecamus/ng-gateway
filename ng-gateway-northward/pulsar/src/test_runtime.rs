@@ -4,13 +4,11 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::{
         extension::ExtensionStore,
-        model::PointMeta,
-        runtime_api::{NorthwardRuntimeApi, ScopeChange},
+        model::PointSnapshot,
+        runtime_api::{NorthwardRuntimeApi, PointChanges, PointList, ScopeChanges},
     },
-    southward::RuntimeDelta,
 };
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::broadcast;
+use std::collections::HashMap;
 
 /// Supply no host metadata or persistence to isolated handle and supervisor tests.
 pub(crate) struct NoMetadataRuntime;
@@ -48,19 +46,24 @@ impl ExtensionStore for NoMetadataRuntime {
 
 #[async_trait::async_trait]
 impl NorthwardRuntimeApi for NoMetadataRuntime {
-    fn get_point_meta(&self, _: i32) -> Option<Arc<PointMeta>> {
-        None
+    fn get_point_meta(&self, _: i32) -> NorthwardResult<Option<PointSnapshot>> {
+        Ok(None)
     }
-    fn get_point_meta_by_path(&self, _: &str, _: &str, _: &str) -> Option<Arc<PointMeta>> {
-        None
+    fn get_point_meta_by_path(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> NorthwardResult<Option<PointSnapshot>> {
+        Ok(None)
     }
-    fn subscribe_runtime_delta(&self) -> broadcast::Receiver<RuntimeDelta> {
-        broadcast::channel(1).1
+    fn subscribe_point_changes(&self) -> NorthwardResult<PointChanges> {
+        Err(NorthwardError::NotConnected)
     }
-    fn list_point_meta(&self) -> Vec<Arc<PointMeta>> {
-        Vec::new()
+    fn list_point_meta(&self) -> NorthwardResult<PointList> {
+        Ok(PointList::Local(Vec::new()))
     }
-    fn subscribe_scope_changes(&self) -> broadcast::Receiver<ScopeChange> {
-        broadcast::channel(1).1
+    fn subscribe_scope_changes(&self) -> NorthwardResult<ScopeChanges> {
+        Err(NorthwardError::NotConnected)
     }
 }

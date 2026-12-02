@@ -1,0 +1,5 @@
+{
+  "findings": [
+    { "rule_id": "RS004", "severity": "hard", "line": 1, "column": 28, "module": [], "token": "BOUND", "related": { "line": 1, "column": 19, "token": "BOUND" } }
+  ]
+}

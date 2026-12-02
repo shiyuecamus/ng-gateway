@@ -2,13 +2,12 @@ use super::{
     internal::{
         empty_runtime_actions, empty_runtime_points, make_point_path_key, with_point_path_key,
     },
-    ChannelInstance, DeviceDriverSnapshot, DeviceInstance,
+    ChannelInstance, DeviceInstance,
 };
 use dashmap::{mapref::entry::Entry as DashEntry, DashMap};
-use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     northward::model::PointMeta,
-    southward::{Driver, DriverFactory, RuntimeAction, RuntimeDelta, RuntimeDevice, RuntimePoint},
+    southward::{RuntimeAction, RuntimeDelta, RuntimeDevice, RuntimePoint},
 };
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -90,12 +89,6 @@ pub struct RuntimeIndex {
 
 impl Default for RuntimeIndex {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RuntimeIndex {
-    pub fn new() -> Self {
         let (runtime_delta_tx, _) = broadcast::channel(1024);
         Self {
             channels: Arc::new(DashMap::new()),
@@ -109,13 +102,14 @@ impl RuntimeIndex {
             runtime_delta_tx,
         }
     }
+}
 
+impl RuntimeIndex {
     /// Clear all in-memory runtime tables (best-effort).
     ///
     /// # Notes
     /// - This is a **control-plane** operation intended for shutdown paths.
     /// - This does **not** reset `runtime_delta_tx` to keep subscribers stable.
-    #[inline]
     pub fn clear(&self) {
         self.device_points.clear();
         self.point_entries_by_id.clear();
@@ -131,7 +125,6 @@ impl RuntimeIndex {
     ///
     /// # Notes
     /// This is a control-plane helper. It rebuilds a `Vec` from an `Arc<[i32]>`.
-    #[inline]
     pub fn channel_device_ids(&self, channel_id: i32) -> Vec<i32> {
         self.channel_devices
             .get(&channel_id)
@@ -143,7 +136,6 @@ impl RuntimeIndex {
     ///
     /// # Concurrency
     /// This method updates the entry under a `DashMap` entry guard to avoid lost updates.
-    #[inline]
     pub fn add_device_to_channel(&self, channel_id: i32, device_id: i32) {
         match self.channel_devices.entry(channel_id) {
             DashEntry::Occupied(mut occ) => {
@@ -163,7 +155,6 @@ impl RuntimeIndex {
     ///
     /// # Notes
     /// This keeps empty slices instead of removing the key to avoid races deleting concurrent inserts.
-    #[inline]
     pub fn remove_device_from_channel(&self, channel_id: i32, device_id: i32) {
         match self.channel_devices.entry(channel_id) {
             DashEntry::Occupied(mut occ) => {
@@ -179,7 +170,6 @@ impl RuntimeIndex {
     }
 
     /// Snapshot the runtime point slice for a device, if present.
-    #[inline]
     pub fn device_points_slice(&self, device_id: i32) -> Option<RuntimePointSlice> {
         self.device_points
             .get(&device_id)
@@ -187,7 +177,6 @@ impl RuntimeIndex {
     }
 
     /// Replace a device's points with a new slice (atomic write).
-    #[inline]
     pub fn set_device_points(&self, device_id: i32, points: Vec<Arc<dyn RuntimePoint>>) {
         self.device_points
             .insert(device_id, DevicePointSnapshot::new(points));
@@ -212,7 +201,6 @@ impl RuntimeIndex {
     ///
     /// # Safety
     /// The closure MUST NOT touch other `DashMap`s to avoid lock ordering risks.
-    #[inline]
     pub fn mutate_device_points<R>(
         &self,
         device_id: i32,
@@ -235,7 +223,6 @@ impl RuntimeIndex {
     }
 
     /// Snapshot the runtime action slice for a device, if present.
-    #[inline]
     pub fn device_actions_slice(&self, device_id: i32) -> Option<RuntimeActionSlice> {
         self.device_actions
             .get(&device_id)
@@ -243,7 +230,6 @@ impl RuntimeIndex {
     }
 
     /// Replace a device's actions with a new slice (atomic write).
-    #[inline]
     pub fn set_device_actions(&self, device_id: i32, actions: Vec<Arc<dyn RuntimeAction>>) {
         match self.device_actions.entry(device_id) {
             DashEntry::Occupied(mut occ) => {
@@ -259,7 +245,6 @@ impl RuntimeIndex {
     ///
     /// # Safety
     /// The closure MUST NOT touch other `DashMap`s to avoid lock ordering risks.
-    #[inline]
     pub fn mutate_device_actions<R>(
         &self,
         device_id: i32,
@@ -282,27 +267,23 @@ impl RuntimeIndex {
     }
 
     /// Get points for a specific device (returns a cached empty slice when missing).
-    #[inline]
     pub fn get_device_points(&self, device_id: i32) -> RuntimePointSlice {
         self.device_points_slice(device_id)
             .unwrap_or_else(empty_runtime_points)
     }
 
     /// Get actions for a specific device (returns a cached empty slice when missing).
-    #[inline]
     pub fn get_device_actions(&self, device_id: i32) -> RuntimeActionSlice {
         self.device_actions_slice(device_id)
             .unwrap_or_else(empty_runtime_actions)
     }
 
     /// Get readable points for a device (best-effort snapshot).
-    #[inline]
     pub fn get_readable_data_points(&self, device_id: i32) -> Vec<Arc<dyn RuntimePoint>> {
         self.readable_device_points(device_id).to_vec()
     }
 
     /// Get writable points for a device (best-effort snapshot).
-    #[inline]
     pub fn get_writable_data_points(&self, device_id: i32) -> Vec<Arc<dyn RuntimePoint>> {
         self.get_device_points(device_id)
             .iter()
@@ -339,19 +320,19 @@ impl RuntimeIndex {
         let meta = PointMeta {
             point_id: point.id(),
             channel_id,
-            channel_name: Arc::<str>::from(channel_name),
+            channel_name: channel_name.into(),
             device_id: device.id(),
-            device_name: Arc::<str>::from(device.device_name()),
-            point_name: Arc::<str>::from(point.name()),
-            point_key: Arc::<str>::from(point.key()),
+            device_name: device.device_name().into(),
+            point_name: point.name().into(),
+            point_key: point.key().into(),
             data_type: point.data_type(),
             point_type: point.r#type(),
             access_mode: point.access_mode(),
-            unit: point.unit().map(Arc::<str>::from),
+            unit: point.unit().map(Into::into),
             min_value: point.min_value(),
             max_value: point.max_value(),
             transform: *point.transform(),
-            description,
+            description: description.map(Into::into),
         };
         let meta = Arc::new(meta);
         let entry = Arc::new(PointEntry {
@@ -369,8 +350,7 @@ impl RuntimeIndex {
     }
 
     /// Remove one point entry by `point_id` and clear its reverse mapping.
-    #[inline]
-    pub fn remove_point_entry_by_id(&self, point_id: i32) {
+    pub fn remove_point_by_id(&self, point_id: i32) {
         // Remove the entry first and derive the reverse key from the removed value.
         // This avoids an extra DashMap lookup on hot paths like bulk delete/clear.
         if let Some((_k, entry)) = self.point_entries_by_id.remove(&point_id) {
@@ -384,50 +364,6 @@ impl RuntimeIndex {
         }
     }
 
-    /// Snapshot the driver for a channel.
-    #[inline]
-    pub fn snapshot_channel_driver(
-        &self,
-        channel_id: i32,
-    ) -> Option<ng_gateway_runtime::allocation::Shared<dyn Driver>> {
-        self.channels.get(&channel_id).map(|c| c.driver.clone())
-    }
-
-    /// Snapshot device runtime, its driver and channel id by device id.
-    #[inline]
-    pub fn snapshot_device_and_driver(&self, device_id: i32) -> Option<DeviceDriverSnapshot> {
-        let dev = self.devices.get(&device_id)?;
-        let channel_id = dev.config.channel_id();
-        let device = Arc::clone(&dev.config);
-        drop(dev);
-        let driver = self.snapshot_channel_driver(channel_id)?;
-        Some((device, driver, channel_id))
-    }
-
-    /// Snapshot driver factory for a channel.
-    #[inline]
-    pub fn snapshot_driver_factory_for_channel(
-        &self,
-        channel_id: i32,
-    ) -> Option<Shared<dyn DriverFactory>> {
-        self.channels
-            .get(&channel_id)
-            .map(|c| c.driver_factory.clone())
-    }
-
-    /// Snapshot driver factory for a device, returning also its channel id.
-    #[inline]
-    pub fn snapshot_driver_factory_for_device(
-        &self,
-        device_id: i32,
-    ) -> Option<(Shared<dyn DriverFactory>, i32)> {
-        let dev = self.devices.get(&device_id)?;
-        let channel_id = dev.config.channel_id();
-        drop(dev);
-        let factory = self.snapshot_driver_factory_for_channel(channel_id)?;
-        Some((factory, channel_id))
-    }
-
     /// Lookup `point_id` by `(channel_name, device_name, point_key)` without allocating.
     ///
     /// # Performance
@@ -436,8 +372,7 @@ impl RuntimeIndex {
     ///
     /// # Safety
     /// - The lookup key is only valid during the call; this function never `.await`.
-    #[inline]
-    pub fn find_point_id_by_path_parts(
+    pub fn lookup_point_path_id(
         &self,
         channel_name: &str,
         device_name: &str,

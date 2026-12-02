@@ -1,49 +1,70 @@
 //! Full boot schema with direct read-only audit metadata fixtures; no control API runs.
-use super::{TestResult, TEST_EXECUTION};
-use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
-use sea_orm::{
-    sqlx::{
-        self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions,
-    },
-    DatabaseConnection, SqlxSqliteConnector,
-};
+use super::TestResult;
+use ng_gateway_domain::{ports::control_history::ControlHistoryReader, settings::Sqlite};
+use ng_gateway_repository::installation::SqliteRepository;
+use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_test_support::sqlite::InstalledSqlite;
+use sea_orm::{sqlx, DatabaseConnection};
+use std::sync::Arc;
+use tempfile::TempDir;
 use uuid::Uuid;
 
-/// A private native SQLite worker preserves the real boot constraints and triggers.
+/// A private installed pool preserves the real boot constraints and triggers.
 pub(super) struct Fixture {
-    pub(super) db: DatabaseConnection,
-    pub(super) rows: ByteBudget,
-    native: NativeJoinScope,
+    db: DatabaseConnection,
+    pub(super) history: Arc<dyn ControlHistoryReader>,
+    rows: ByteBudget,
+    repository: SqliteRepository,
+    _directory: TempDir,
 }
 impl Fixture {
     pub(super) async fn new() -> TestResult<Self> {
         let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let native = TEST_EXECUTION
-            .with(|execution| NativeJoinScope::new(execution.handle(), &native_budget, 2))?;
         let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
-            .admitted_on(&native)
-            .row_data_budget(&rows)
-            .max_value_bytes(8 * 1024 * 1024)
-            .max_result_rows(2048)
-            .max_result_bytes(8 * 1024 * 1024)
-            .foreign_keys(true)
-            .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
+        let directory = TempDir::new()?;
+        let file = directory.path().join("control-history.db");
+        let config = Sqlite {
+            path: file
+                .to_str()
+                .ok_or("temporary SQLite path must be UTF-8")?
+                .into(),
+            max_connections: 1,
+            max_value_bytes: 8 * 1024 * 1024,
+            max_result_rows: 2048,
+            max_result_bytes: 8 * 1024 * 1024,
+            result_storage_bytes: rows.limit(),
+            ..Sqlite::default()
+        };
+        let (repository, db) =
+            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+        let history = repository.control_history_reader();
+        let pool = db.get_sqlite_connection_pool();
+        let initial = pool.acquire().await?;
+        // Retain the installed pool and observe the next member's actual row receipt.
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .row_data_budget(&rows);
+        pool.set_connect_options(options);
+        initial.close().await?;
+        let baseline = rows.used_bytes();
+        let row = sqlx::query("SELECT 1").fetch_one(pool).await?;
+        assert!(rows.used_bytes() > baseline);
+        drop(row);
+        assert_eq!(rows.used_bytes(), baseline);
         sqlx::query("INSERT INTO control_authority(authority_id,label,state,revision,created_at,updated_at) VALUES(?,'read fixture','unverified',1,?,?)")
             .bind(Uuid::from_u128(1).to_string())
             .bind("2026-10-30T00:00:00+00:00")
             .bind("2026-10-30T00:00:00+00:00")
             .execute(db.get_sqlite_connection_pool()).await?;
-        Ok(Self { db, rows, native })
+        Ok(Self {
+            db,
+            history,
+            rows,
+            repository,
+            _directory: directory,
+        })
     }
 
     /// Seed inert retained metadata only. Real discovery/accounting insert triggers run.
@@ -95,11 +116,13 @@ impl Fixture {
     }
 
     pub(super) async fn close(self) -> TestResult {
-        let Self { db, rows, native } = self;
-        let database = db.close().await;
-        let joined = native.shutdown().await;
-        database?;
-        joined?;
+        let Self {
+            _directory,
+            rows,
+            repository,
+            ..
+        } = self;
+        repository.close().await?;
         assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
         Ok(())
     }

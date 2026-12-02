@@ -1,7 +1,10 @@
 //! Original-generation working credit across a live source's repeated observations.
 
-use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::ingress::{IngressError, IngressGeneration, IngressWork};
+use ng_gateway_sdk::{
+    admission::ByteBudget,
+    ingress::{IngressError, IngressGeneration, IngressWork},
+};
+
 use std::error::Error;
 
 #[test]

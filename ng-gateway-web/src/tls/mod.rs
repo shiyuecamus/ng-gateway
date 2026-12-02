@@ -8,7 +8,7 @@ mod store;
 compile_error!("Web TLS identity storage requires the declared macOS or Linux backend");
 
 use arc_swap::ArcSwap;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::web_tls::{WebTlsQuotaMode, WebTlsQuotaSource},
     lifecycle::StartupContext,
     settings::{ManagedTls, TlsWorkLimits, WebTls},
@@ -604,7 +604,7 @@ impl Control {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/tls/owner.rs"]
+#[path = "../../tests/unit/tls/owner/mod.rs"]
 mod owner_tests;
 #[cfg(test)]
 #[path = "../../tests/unit/tls/store.rs"]

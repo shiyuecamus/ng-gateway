@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::value_codec::McCodec;
-use ng_gateway_sdk::{southward::types::DataType, value::NGValue};
+use ng_gateway_models::value::{data_type::DataType, NGValue};
 use ng_proto_mc::{
     device::{Address, Addressing},
     frame::Format,
@@ -47,10 +47,7 @@ fn reference_config(format: Format, addressing: Addressing) -> Arc<ConnectionCon
 }
 
 /// The peer handles only the original ordinary 4E batch word read of D100.
-async fn receive_independent_four_e_word(
-    peer: &mut TcpStream,
-    expected_serial: u16,
-) -> io::Result<()> {
+async fn receive_four_e_word(peer: &mut TcpStream, expected_serial: u16) -> io::Result<()> {
     let mut request = [0u8; 25];
     peer.read_exact(&mut request).await?;
     let [serial_low, serial_high] = expected_serial.to_le_bytes();
@@ -90,11 +87,7 @@ async fn receive_independent_four_e_word(
 }
 
 /// Return one normal word for the independently qualified original request.
-async fn reply_independent_four_e_word(
-    peer: &mut TcpStream,
-    serial: u16,
-    value: u16,
-) -> io::Result<()> {
+async fn reply_four_e_word(peer: &mut TcpStream, serial: u16, value: u16) -> io::Result<()> {
     let [serial_low, serial_high] = serial.to_le_bytes();
     let [value_low, value_high] = value.to_le_bytes();
     peer.write_all(&[
@@ -120,8 +113,8 @@ async fn reply_independent_four_e_word(
 }
 
 async fn independent_four_e_word(peer: &mut TcpStream, serial: u16, value: u16) -> io::Result<()> {
-    receive_independent_four_e_word(peer, serial).await?;
-    reply_independent_four_e_word(peer, serial, value).await
+    receive_four_e_word(peer, serial).await?;
+    reply_four_e_word(peer, serial, value).await
 }
 
 /// Exhaust the original 4E wire space, close its TCP owner, then issue one fresh observation.
@@ -219,12 +212,12 @@ async fn nondefault_four_e_byte_admission_expires_before_wire_then_recovers() ->
         let peer = tokio::spawn(async move {
             let (mut connection, _) = listener.accept().await?;
             connection.set_nodelay(true)?;
-            receive_independent_four_e_word(&mut connection, 0).await?;
+            receive_four_e_word(&mut connection, 0).await?;
             first_observed
                 .send(())
                 .map_err(|_| io::Error::other("original request observer left"))?;
             release.await.map_err(io::Error::other)?;
-            reply_independent_four_e_word(&mut connection, 0, 0x1111).await?;
+            reply_four_e_word(&mut connection, 0, 0x1111).await?;
             independent_four_e_word(&mut connection, 1, 0x2222).await?;
             independent_four_e_word(&mut connection, 2, 0x3333).await?;
             if connection.read(&mut [0u8; 1]).await? != 0 {

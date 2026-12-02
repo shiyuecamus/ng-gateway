@@ -8,8 +8,10 @@
 //! - Do NOT include device_id / point_id / error_message in labels.
 
 use dashmap::{mapref::entry::Entry, DashMap};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::core::metrics::ControlMetricsSnapshot;
+use ng_gateway_domain::{
+    core::metrics::ControlMetricsSnapshot,
+    error::{NGError, NGResult},
+};
 use prometheus::{
     core::Collector, opts, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
     Registry,
@@ -17,7 +19,6 @@ use prometheus::{
 use std::sync::Arc;
 use tracing::warn;
 
-#[inline]
 fn register_collector_into(registry: &Registry, collector: Box<dyn Collector>, name: &'static str) {
     if let Err(e) = registry.register(collector) {
         // Duplicate registration should not crash the gateway.
@@ -34,7 +35,6 @@ pub enum ControlResult {
 }
 
 impl ControlResult {
-    #[inline]
     pub const fn as_label(self) -> &'static str {
         match self {
             ControlResult::Success => "success",
@@ -65,7 +65,6 @@ pub struct ControlChannelMetricHandles {
 
 impl ControlChannelMetricHandles {
     /// Increment write requests total by result.
-    #[inline]
     pub fn inc_write_request(&self, result: ControlResult) {
         match result {
             ControlResult::Success => self.write_requests_success_total.inc(),
@@ -75,13 +74,11 @@ impl ControlChannelMetricHandles {
     }
 
     /// Observe queue wait time (seconds) for per-channel write serialization.
-    #[inline]
-    pub fn observe_write_queue_wait_seconds(&self, seconds: f64) {
+    pub fn observe_write_queue_wait(&self, seconds: f64) {
         self.write_queue_wait_seconds.observe(seconds);
     }
 
     /// Observe write execution time (seconds) by result.
-    #[inline]
     pub fn observe_write_execute_seconds(&self, result: ControlResult, seconds: f64) {
         match result {
             ControlResult::Success => self.write_execute_success_seconds.observe(seconds),
@@ -91,7 +88,6 @@ impl ControlChannelMetricHandles {
     }
 
     /// Increment execute-action requests total by result.
-    #[inline]
     pub fn inc_execute_request(&self, result: ControlResult) {
         match result {
             ControlResult::Success => self.execute_requests_success_total.inc(),
@@ -101,7 +97,6 @@ impl ControlChannelMetricHandles {
     }
 
     /// Observe execute-action driver time (seconds) by result.
-    #[inline]
     pub fn observe_execute_seconds(&self, result: ControlResult, seconds: f64) {
         match result {
             ControlResult::Success => self.execute_success_seconds.observe(seconds),
@@ -110,7 +105,6 @@ impl ControlChannelMetricHandles {
         }
     }
 
-    #[inline]
     fn avg_ms(sum: f64, count: u64) -> f64 {
         if count == 0 {
             0.0
@@ -494,7 +488,6 @@ impl ControlMetricsHub {
     }
 
     /// Snapshot a control-plane metrics DTO, if it is registered.
-    #[inline]
     pub(crate) fn snapshot_channel(
         &self,
         channel_id: i32,

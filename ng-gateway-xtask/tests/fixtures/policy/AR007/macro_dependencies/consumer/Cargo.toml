@@ -1,0 +1,8 @@
+[package]
+name = "fixture-consumer"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+renamed = { package = "fixture-factory", path = "../factory" }
+support = { package = "fixture-support", path = "../support" }

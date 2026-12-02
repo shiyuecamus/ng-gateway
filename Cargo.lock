@@ -760,7 +760,7 @@ dependencies = [
  "quick-xml",
  "quote",
  "roxmltree",
- "rustix 1.1.5",
+ "rustix 1.1.6",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -1363,7 +1363,7 @@ dependencies = [
  "io-lifetimes 3.0.1",
  "ipnet",
  "maybe-owned",
- "rustix 1.1.5",
+ "rustix 1.1.6",
  "rustix-linux-procfs",
  "windows-sys 0.61.2",
  "winx",
@@ -1378,7 +1378,7 @@ dependencies = [
  "cap-primitives",
  "io-extras",
  "io-lifetimes 3.0.1",
- "rustix 1.1.5",
+ "rustix 1.1.6",
 ]
 
 [[package]]
@@ -2408,7 +2408,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94e7099f6313ecacbe1256e8ff9d617b75d1bcb16a6fddef94866d225a01a14a"
 dependencies = [
  "io-lifetimes 2.0.4",
- "rustix 1.1.5",
+ "rustix 1.1.6",
  "windows-sys 0.59.0",
 ]
 
@@ -3777,7 +3777,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "ng-gateway-runtime",
+ "ng-gateway-models",
  "ng-gateway-sdk",
  "ng-proto-cjt188",
  "serde",
@@ -3800,7 +3800,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "ng-gateway-runtime",
+ "ng-gateway-models",
  "ng-gateway-sdk",
  "ng-gateway-test-support",
  "ng-proto-dlt645",
@@ -3828,7 +3828,7 @@ dependencies = [
  "dnp3",
  "exacl",
  "hex",
- "ng-gateway-runtime",
+ "ng-gateway-models",
  "ng-gateway-sdk",
  "ng-gateway-test-support",
  "nix 0.31.3",
@@ -3856,7 +3856,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures",
- "ng-gateway-runtime",
+ "ng-gateway-models",
  "ng-gateway-sdk",
  "ng-gateway-test-support",
  "rust-ethernet-ip",
@@ -3885,8 +3885,10 @@ dependencies = [
  "dashmap",
  "futures",
  "futures-util",
- "ng-gateway-runtime",
+ "ng-gateway-error",
+ "ng-gateway-models",
  "ng-gateway-sdk",
+ "ng-gateway-southward-transport",
  "ng-proto-iec104",
  "serde",
  "serde_json",
@@ -3911,8 +3913,9 @@ dependencies = [
  "futures-util",
  "hex",
  "ng-engineering-iec61850",
+ "ng-gateway-error",
+ "ng-gateway-models",
  "ng-gateway-pki",
- "ng-gateway-runtime",
  "ng-gateway-sdk",
  "ng-proto-iec61850",
  "nix 0.31.3",
@@ -3944,7 +3947,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
- "ng-gateway-runtime",
+ "ng-gateway-models",
  "ng-gateway-sdk",
  "ng-proto-mc",
  "serde",
@@ -3962,8 +3965,9 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures",
- "ng-gateway-runtime",
+ "ng-gateway-models",
  "ng-gateway-sdk",
+ "ng-gateway-southward-transport",
  "ng-gateway-test-support",
  "serde",
  "serde_json",
@@ -3996,6 +4000,8 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
+ "ng-gateway-models",
+ "ng-gateway-plugin-runtime",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "pem-rfc7468 1.0.0",
@@ -4021,7 +4027,7 @@ dependencies = [
  "chrono",
  "futures",
  "futures-util",
- "ng-gateway-runtime",
+ "ng-gateway-models",
  "ng-gateway-sdk",
  "ng-proto-s7",
  "serde",
@@ -4040,6 +4046,27 @@ version = "0.0.0-boot"
 dependencies = [
  "ng-gateway-sdk",
  "ng-proto-iec61850",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ng-gateway-app"
+version = "0.0.0-boot"
+dependencies = [
+ "colored",
+ "ng-gateway-common",
+ "ng-gateway-core",
+ "ng-gateway-domain",
+ "ng-gateway-repository",
+ "ng-gateway-runtime",
+ "ng-gateway-storage",
+ "ng-gateway-web",
+ "sys-locale",
+ "terminal_size",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -4050,7 +4077,8 @@ dependencies = [
  "clap",
  "ng-driver-modbus",
  "ng-driver-opcua",
- "ng-gateway-runtime",
+ "ng-gateway-models",
+ "ng-gateway-northward-codec",
  "ng-gateway-sdk",
  "reqwest",
  "rust_xlsxwriter",
@@ -4072,13 +4100,12 @@ dependencies = [
  "async-opcua-types",
  "clap",
  "futures-util",
- "ng-gateway-common",
+ "ng-gateway-app",
  "ng-gateway-core",
- "ng-gateway-error",
- "ng-gateway-models",
+ "ng-gateway-domain",
+ "ng-gateway-repository",
  "ng-gateway-runtime",
- "ng-gateway-storage",
- "ng-gateway-web",
+ "ng-gateway-sdk",
  "reqwest",
  "serde_json",
  "tempfile",
@@ -4092,15 +4119,13 @@ dependencies = [
 name = "ng-gateway-common"
 version = "0.0.0-boot"
 dependencies = [
- "actix-web",
  "arc-swap",
  "async-trait",
  "chrono",
- "colored",
  "dashmap",
+ "http 0.2.12",
  "libc",
- "ng-gateway-error",
- "ng-gateway-models",
+ "ng-gateway-domain",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "ng-gateway-utils",
@@ -4108,10 +4133,8 @@ dependencies = [
  "prometheus",
  "serde",
  "serde_json",
- "sys-locale",
  "sysinfo",
  "tempfile",
- "terminal_size",
  "tokio",
  "tokio-util",
  "toml_edit 0.25.17+spec-1.1.0",
@@ -4133,6 +4156,23 @@ dependencies = [
  "thiserror 2.0.21",
  "zstd 0.14.3",
  "zstd-sys",
+]
+
+[[package]]
+name = "ng-gateway-contracts"
+version = "0.0.0-boot"
+dependencies = [
+ "chrono",
+ "ng-gateway-models",
+ "schemars 1.1.0",
+ "serde",
+ "serde-aux",
+ "serde_json",
+ "serde_repr",
+ "serde_with",
+ "thiserror 2.0.21",
+ "uuid",
+ "validator",
 ]
 
 [[package]]
@@ -4158,12 +4198,14 @@ dependencies = [
  "ng-driver-iec61850",
  "ng-engineering-iec61850",
  "ng-gateway-common",
+ "ng-gateway-domain",
  "ng-gateway-error",
  "ng-gateway-models",
+ "ng-gateway-native",
+ "ng-gateway-plugin-wire",
  "ng-gateway-repository",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
- "ng-gateway-storage",
  "ng-gateway-test-support",
  "ng-gateway-utils",
  "ng-proto-iec61850",
@@ -4174,7 +4216,7 @@ dependencies = [
  "parking_lot",
  "quick-xml",
  "rand 0.10.3",
- "rustix 1.1.5",
+ "rustix 1.1.6",
  "sea-orm",
  "serde",
  "serde_json",
@@ -4187,25 +4229,50 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
- "windows",
  "zbus",
 ]
 
 [[package]]
-name = "ng-gateway-error"
+name = "ng-gateway-domain"
 version = "0.0.0-boot"
 dependencies = [
- "actix-multipart",
- "actix-web",
  "anyhow",
+ "arc-swap",
+ "async-trait",
+ "bytes",
+ "chrono",
  "config",
+ "fallible_collections",
+ "hex",
+ "http 0.2.12",
+ "ng-gateway-error",
+ "ng-gateway-models",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
- "sea-orm",
+ "ng-gateway-ui-manifest",
+ "ng-gateway-utils",
+ "rustls-pki-types",
+ "serde",
+ "serde-aux",
+ "serde_json",
+ "serde_repr",
+ "serde_with",
+ "sysinfo",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "validator",
+]
+
+[[package]]
+name = "ng-gateway-error"
+version = "0.2.0"
+dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -4221,37 +4288,64 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-models"
-version = "0.0.0-boot"
+version = "0.2.0"
 dependencies = [
- "actix-web",
- "arc-swap",
- "async-trait",
+ "base64 0.23.1",
  "bytes",
  "chrono",
- "config",
- "downcast-rs",
- "fallible_collections",
+ "hex",
  "ng-gateway-error",
- "ng-gateway-macros",
- "ng-gateway-runtime",
- "ng-gateway-sdk",
- "ng-gateway-ui-manifest",
- "ng-gateway-utils",
- "rustls-pki-types",
- "sea-orm",
- "sea-query",
  "serde",
- "serde-aux",
  "serde_json",
  "serde_repr",
- "serde_with",
- "sysinfo",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "ng-gateway-native"
+version = "0.0.0-boot"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "goblin",
+ "hex",
+ "libc",
+ "libloading 0.9.0",
+ "maitake-sync",
+ "ng-gateway-domain",
+ "ng-gateway-models",
+ "ng-gateway-plugin-runtime",
+ "ng-gateway-plugin-wire",
+ "ng-gateway-runtime",
+ "ng-gateway-sdk",
+ "ng-gateway-test-support",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "tracing",
  "uuid",
- "validator",
+]
+
+[[package]]
+name = "ng-gateway-northward-codec"
+version = "0.0.0-boot"
+dependencies = [
+ "chrono",
+ "jmespath",
+ "ng-gateway-error",
+ "ng-gateway-models",
+ "ng-gateway-plugin-wire",
+ "ng-gateway-sdk",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -4282,25 +4376,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "ng-gateway-plugin-runtime"
+version = "0.0.0-boot"
+dependencies = [
+ "maitake-sync",
+ "ng-gateway-runtime",
+ "ng-gateway-sdk",
+ "tracing",
+]
+
+[[package]]
+name = "ng-gateway-plugin-wire"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ng-gateway-repository"
 version = "0.0.0-boot"
 dependencies = [
+ "async-trait",
  "chrono",
  "futures-util",
  "hex",
- "ng-gateway-common",
- "ng-gateway-error",
+ "ng-gateway-domain",
+ "ng-gateway-macros",
  "ng-gateway-models",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "ng-gateway-storage",
+ "ng-gateway-test-support",
+ "rand 0.10.3",
  "sea-orm",
  "serde",
  "serde_json",
+ "serde_repr",
  "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -4321,7 +4438,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-sdk"
-version = "0.0.0-boot"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4331,19 +4448,20 @@ dependencies = [
  "chrono",
  "dashmap",
  "downcast-rs",
- "goblin",
+ "fallible_collections",
  "hex",
- "jmespath",
  "libc",
- "libloading 0.9.0",
  "maitake-sync",
- "ng-gateway-runtime",
+ "ng-gateway-error",
+ "ng-gateway-models",
+ "ng-gateway-plugin-wire",
  "ng-gateway-test-support",
  "once_cell",
  "quick-xml",
  "rand 0.10.3",
  "regex",
  "rust_xlsxwriter",
+ "safer_owning_ref",
  "serde",
  "serde_json",
  "serde_repr",
@@ -4356,8 +4474,19 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "triomphe",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "ng-gateway-southward-transport"
+version = "0.0.0-boot"
+dependencies = [
+ "ng-gateway-sdk",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -4366,19 +4495,13 @@ version = "0.0.0-boot"
 dependencies = [
  "async-trait",
  "chrono",
- "hex",
  "moka",
- "ng-gateway-error",
- "ng-gateway-models",
+ "ng-gateway-domain",
  "ng-gateway-runtime",
- "ng-gateway-sdk",
- "rand 0.10.3",
  "sea-orm",
- "sha2 0.11.1",
  "tempfile",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -4386,9 +4509,16 @@ name = "ng-gateway-test-support"
 version = "0.0.0-boot"
 dependencies = [
  "async-trait",
+ "ng-gateway-domain",
+ "ng-gateway-models",
+ "ng-gateway-repository",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
+ "ng-gateway-storage",
+ "sea-orm",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio-util",
  "uuid",
 ]
@@ -4427,7 +4557,6 @@ dependencies = [
  "crc32fast",
  "futures-intrusive",
  "hex",
- "ng-gateway-error",
  "ng-gateway-runtime",
  "parking_lot",
  "percent-encoding",
@@ -4462,20 +4591,24 @@ dependencies = [
  "futures-util",
  "hashbrown 0.17.1",
  "hex",
+ "hmac 0.13.0",
  "libc",
  "maitake-sync",
  "memchr",
  "mime_guess",
  "ng-gateway-common",
  "ng-gateway-compression",
- "ng-gateway-core",
+ "ng-gateway-contracts",
+ "ng-gateway-domain",
  "ng-gateway-error",
  "ng-gateway-models",
+ "ng-gateway-native",
  "ng-gateway-pki",
  "ng-gateway-repository",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "ng-gateway-storage",
+ "ng-gateway-test-support",
  "ng-gateway-ui-artifact",
  "ng-gateway-ui-manifest",
  "ng-gateway-utils",
@@ -4517,14 +4650,17 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "clap",
+ "heck 0.5.0",
  "hex",
  "libc",
  "ng-gateway-ui-artifact",
+ "proc-macro2",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "syn 3.0.9",
  "tempfile",
+ "toml_edit 0.25.17+spec-1.1.0",
 ]
 
 [[package]]
@@ -4533,6 +4669,8 @@ version = "0.0.0-boot"
 dependencies = [
  "async-trait",
  "futures-util",
+ "ng-gateway-northward-codec",
+ "ng-gateway-plugin-runtime",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "rdkafka",
@@ -4558,6 +4696,9 @@ dependencies = [
  "chrono",
  "dashmap",
  "hex",
+ "ng-gateway-error",
+ "ng-gateway-models",
+ "ng-gateway-plugin-runtime",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "parking_lot",
@@ -4582,7 +4723,10 @@ dependencies = [
  "chrono",
  "futures-util",
  "libc",
+ "ng-gateway-models",
+ "ng-gateway-northward-codec",
  "ng-gateway-pki",
+ "ng-gateway-plugin-runtime",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "prost",
@@ -4608,7 +4752,9 @@ dependencies = [
  "chrono",
  "futures",
  "libc",
+ "ng-gateway-models",
  "ng-gateway-pki",
+ "ng-gateway-plugin-runtime",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "openssl-probe",
@@ -6153,9 +6299,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno 0.3.14",
@@ -6171,7 +6317,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2fc84bf7e9aa16c4f2c758f27412dc9841341e16aa682d9c7ac308fe3ee12056"
 dependencies = [
  "once_cell",
- "rustix 1.1.5",
+ "rustix 1.1.6",
 ]
 
 [[package]]
@@ -6337,8 +6483,21 @@ checksum = "9558e172d4e8533736ba97870c4b2cd63f84b382a3d6eb063da41b91cce17289"
 dependencies = [
  "dyn-clone",
  "ref-cast",
+ "schemars_derive",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "schemars_derive"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "301858a4023d78debd2353c7426dc486001bddc91ae31a76fb1f55132f7e2633"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_derive_internals",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -6469,7 +6628,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "546040c653a705e60ec65ecd3191a809603734bebbc225775916dea9ae409b31"
 dependencies = [
  "chrono",
- "itoa",
  "ordered-float 4.6.0",
  "sea-query-derive",
  "serde_json",
@@ -6624,6 +6782,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "serde_derive_internals"
+version = "0.29.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18d26a20a969b9e3fdf2fc2d9f21eda6c40e2de84c9408bb5d3b05d499aae711"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -7358,7 +7527,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.2",
  "once_cell",
- "rustix 1.1.5",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 
@@ -7368,7 +7537,7 @@ version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
- "rustix 1.1.5",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 
@@ -9002,7 +9171,7 @@ dependencies = [
  "hex",
  "libc",
  "ordered-stream",
- "rustix 1.1.5",
+ "rustix 1.1.6",
  "serde",
  "serde_repr",
  "socket2",

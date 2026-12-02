@@ -6,16 +6,14 @@ version = { workspace = true }
 rust-version = { workspace = true }
 
 # Local
-[dependencies.ng-gateway-error]
+[dependencies.ng-gateway-models]
 workspace = true
 [dependencies.ng-gateway-storage]
 workspace = true
-[dependencies.ng-gateway-models]
-workspace = true
-[dependencies.ng-gateway-common]
+[dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.0.0-boot"
+version = "=0.2.0"
 
 [dependencies.ng-gateway-runtime]
 workspace = true
@@ -45,10 +43,13 @@ workspace = true
 [dependencies.serde]
 workspace = true
 
+[dependencies.serde_repr]
+workspace = true
+
 [dependencies.sha2]
 workspace = true
 
-[dev-dependencies.tokio]
+[dependencies.tokio]
 workspace = true
 
 
@@ -57,3 +58,19 @@ workspace = true
 
 [dev-dependencies.tempfile]
 workspace = true
+
+[dependencies.async-trait]
+workspace = true
+
+[dependencies.ng-gateway-macros]
+workspace = true
+
+[dependencies.tracing]
+workspace = true
+
+[dependencies.rand]
+workspace = true
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../tests/support"
+features = ["sqlite"]

@@ -13,8 +13,10 @@ use ng_gateway_sdk::{
     ingress::IngressGeneration,
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
-use ng_proto_iec104::asdu::Asdu;
-use ng_proto_iec104::interrogation::{Conclusion, Kind, Target as NativeTarget};
+use ng_proto_iec104::{
+    asdu::Asdu,
+    interrogation::{Conclusion, Kind, Target as NativeTarget},
+};
 use std::{
     collections::{HashSet, VecDeque},
     pin::Pin,

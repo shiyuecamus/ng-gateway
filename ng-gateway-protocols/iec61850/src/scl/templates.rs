@@ -8,11 +8,13 @@ use super::{
     error::{check, Error, SclNode},
     Limits, Profile,
 };
-use crate::engineering::{
-    BasicType, ChangeTriggers, DataNode, DeclaredValue, EnumValue, FunctionalConstraint, NodeKind,
-    ValueKind, ValueType,
+use crate::{
+    engineering::{
+        BasicType, ChangeTriggers, DataNode, DeclaredValue, EnumValue, FunctionalConstraint,
+        NodeKind, ValueKind, ValueType,
+    },
+    xml::{Document, Node},
 };
-use crate::xml::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
     str::FromStr,

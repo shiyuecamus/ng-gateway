@@ -1,11 +1,11 @@
 //! Admission for the original control coordinator's validation and execution work.
 
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         control_admission::ControlAdmissionQuotaSnapshot, QuotaAmount, QuotaPolicyWitness,
         QuotaUsage,
     },
+    error::{NGError, NGResult},
     settings::ControlAdmissionQuotaLimits,
 };
 use parking_lot::Mutex;

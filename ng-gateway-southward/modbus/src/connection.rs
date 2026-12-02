@@ -1,12 +1,13 @@
 //! One bounded, attempt-scoped TCP connection or RTU bus over the external native ADU stack.
 
 use arc_swap::ArcSwapOption;
-use ng_gateway_runtime::cancellation::Cancellation;
 use ng_gateway_sdk::{
+    cancellation::Cancellation,
     error::{DriverError, DriverResult},
     southward::transport::stream::MeteredStream,
     supervision::protocol::ReconnectHandle,
 };
+
 use std::{
     fmt, io,
     pin::Pin,

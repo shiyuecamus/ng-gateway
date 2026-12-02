@@ -19,11 +19,9 @@
 //! Capability identifiers use the `:boot` contract. The host and plugin
 //! must share one exact build identity; there is no older payload decoder.
 
-use crate::{
-    bin_inspect::BinaryOsType,
-    capability::{Definition, ResourcePermission},
-};
+use crate::capability::{Definition, ResourcePermission};
 use chrono::{DateTime, Utc};
+use ng_gateway_models::artifact_platform::BinaryOsType;
 use serde::{Deserialize, Serialize};
 
 /// Boot capability identifier for the OPC UA Server runtime inspector.
@@ -291,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_serialises_chinese_node_id_verbatim() {
+    fn chinese_node_id_verbatim() {
         let snap = OpcuaServerRuntimeSnapshot {
             namespace_index: 2,
             namespace_uri: "urn:test".into(),

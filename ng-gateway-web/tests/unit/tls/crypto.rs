@@ -1,5 +1,5 @@
 use super::*;
-use ng_gateway_models::settings::WebTls;
+use ng_gateway_domain::settings::WebTls;
 use ng_gateway_runtime::cancellation::Cancellation;
 use std::{error::Error as StdError, time::Instant};
 use tokio_util::sync::CancellationToken;

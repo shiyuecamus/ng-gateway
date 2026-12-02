@@ -1,8 +1,9 @@
-use ng_gateway_sdk::error::{DriverError, DriverResult};
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
+    error::{DriverError, DriverResult},
     southward::{
         model::ConnectionPolicy,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     transform::Transform,

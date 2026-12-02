@@ -5,8 +5,7 @@ use super::{
     quota_meter::{EngineeringQuotaMeter, ValidatorRefusal},
 };
 use bytes::Bytes;
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::settings::EngineeringSettings;
+use ng_gateway_domain::{error::engineering::EngineeringError, settings::EngineeringSettings};
 use ng_proto_iec61850::{nsd::schema::Format, scl::Profile};
 #[cfg(unix)]
 use nix::{

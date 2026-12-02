@@ -1,10 +1,9 @@
 //! Real writer serialization and immutable cancellation intent; no network is simulated here.
 use super::*;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, ControlRegistrationSession, DispatchAuthorization},
     domain::{auth::Claims, control_request::CancelControlRequest},
 };
-use ng_gateway_repository::auth_session::AuthSessionRepository;
 
 async fn operator(
     db: &DatabaseConnection,
@@ -41,7 +40,7 @@ async fn operator(
         DispatchAuthorization {
             user_id: 42,
             credential_generation: 1,
-            policy_revision: AuthSessionRepository::policy_revision(db).await?,
+            policy_revision: observed_policy_revision(db).await?,
         },
     ))
 }
@@ -74,26 +73,23 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
     let fixture = database().await?;
     let receiving = fixture.receiving.clone();
     let db = fixture.connection();
+    let store = fixture.installed.control_operations();
     let (principal, witness) = operator(&db).await?;
     let original = operation(
-        Repository::register(
-            &db,
-            &human_request(&principal, "queued")?,
-            &limits(),
-            &receiving,
-        )
-        .await?,
+        store
+            .register(&human_request(&principal, "queued")?, &limits(), &receiving)
+            .await?,
     );
     let request = cancellation(&original, "cancel-queued");
-    let cancelled = Repository::request_cancellation(
-        &db,
-        original.operation_id,
-        &request,
-        &principal,
-        witness.policy_revision,
-        &receiving,
-    )
-    .await?;
+    let cancelled = store
+        .request_cancellation(
+            original.operation_id,
+            &request,
+            &principal,
+            witness.policy_revision,
+            &receiving,
+        )
+        .await?;
     assert_eq!(cancelled.state, State::Cancelled);
     assert_eq!(cancelled.phase_mask, 0);
     let intent = cancelled
@@ -102,19 +98,19 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
         .ok_or("cancel request missing")?;
     assert_eq!(intent.principal, "user:42");
     assert_eq!(
-        Repository::request_cancellation(
-            &db,
-            original.operation_id,
-            &request,
-            &principal,
-            witness.policy_revision,
-            &receiving
-        )
-        .await?
-        .event_count,
+        store
+            .request_cancellation(
+                original.operation_id,
+                &request,
+                &principal,
+                witness.policy_revision,
+                &receiving
+            )
+            .await?
+            .event_count,
         cancelled.event_count
     );
-    let events = Repository::get_events(&db, original.operation_id).await?;
+    let events = observed_events(&db, original.operation_id).await?;
     assert_eq!(
         events
             .iter()
@@ -135,29 +131,29 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
         .await?,
         0
     );
-    assert!(Repository::record_dispatch(
-        &db,
-        original.operation_id,
-        State::Cancelled,
-        None,
-        Phase::Operate,
-        Some(witness),
-        &receiving
-    )
-    .await
-    .is_err());
+    assert!(store
+        .record_dispatch(
+            original.operation_id,
+            State::Cancelled,
+            None,
+            Phase::Operate,
+            Some(witness),
+            &receiving
+        )
+        .await
+        .is_err());
     let mut changed = request.clone();
     changed.reason = "different reason".into();
     assert!(matches!(
-        Repository::request_cancellation(
-            &db,
-            original.operation_id,
-            &changed,
-            &principal,
-            witness.policy_revision,
-            &receiving
-        )
-        .await,
+        store
+            .request_cancellation(
+                original.operation_id,
+                &changed,
+                &principal,
+                witness.policy_revision,
+                &receiving
+            )
+            .await,
         Err(ControlError::IdempotencyConflict)
     ));
     assert!(
@@ -166,25 +162,25 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
             .is_err()
     );
     let other = operation(
-        Repository::register(
-            &db,
-            &human_request(&principal, "another-target")?,
-            &limits(),
-            &receiving,
-        )
-        .await?,
+        store
+            .register(
+                &human_request(&principal, "another-target")?,
+                &limits(),
+                &receiving,
+            )
+            .await?,
     );
     let other_cancel = cancellation(&other, "cancel-queued");
     assert!(matches!(
-        Repository::request_cancellation(
-            &db,
-            other.operation_id,
-            &other_cancel,
-            &principal,
-            witness.policy_revision,
-            &receiving
-        )
-        .await,
+        store
+            .request_cancellation(
+                other.operation_id,
+                &other_cancel,
+                &principal,
+                witness.policy_revision,
+                &receiving
+            )
+            .await,
         Err(ControlError::IdempotencyConflict)
     ));
     Ok(())
@@ -197,61 +193,62 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
         let fixture = database().await?;
         let receiving = fixture.receiving.clone();
         let db = fixture.connection();
+        let store = fixture.installed.control_operations();
         let (principal, witness) = operator(&db).await?;
         let original = operation(
-            Repository::register(
-                &db,
-                &human_request(&principal, "selected")?,
-                &limits(),
+            store
+                .register(
+                    &human_request(&principal, "selected")?,
+                    &limits(),
+                    &receiving,
+                )
+                .await?,
+        );
+        store
+            .record_dispatch(
+                original.operation_id,
+                State::Registered,
+                None,
+                select,
+                Some(witness),
                 &receiving,
             )
-            .await?,
-        );
-        Repository::record_dispatch(
-            &db,
-            original.operation_id,
-            State::Registered,
-            None,
-            select,
-            Some(witness),
-            &receiving,
-        )
-        .await?;
-        let requested = Repository::request_cancellation(
-            &db,
-            original.operation_id,
-            &cancellation(&original, "cancel-selected"),
-            &principal,
-            witness.policy_revision,
-            &receiving,
-        )
-        .await?;
+            .await?;
+        let requested = store
+            .request_cancellation(
+                original.operation_id,
+                &cancellation(&original, "cancel-selected"),
+                &principal,
+                witness.policy_revision,
+                &receiving,
+            )
+            .await?;
         assert_eq!(requested.state, State::Dispatching);
         assert_eq!(requested.phase, Some(select));
-        Repository::record_transition(
-            &db,
-            original.operation_id,
-            State::Dispatching,
-            Some(select),
-            ControlTransition {
-                state: State::Selected,
-                reason: "correlated selection".into(),
-                evidence: Some(json!({"selection":true})),
-            },
-            &receiving,
-        )
-        .await?;
-        assert!(matches!(
-            Repository::record_dispatch(
-                &db,
+        store
+            .record_transition(
                 original.operation_id,
-                State::Selected,
+                State::Dispatching,
                 Some(select),
-                Phase::Operate,
-                Some(witness),
-                &receiving
+                ControlTransition {
+                    state: State::Selected,
+                    reason: "correlated selection".into(),
+                    evidence: Some(json!({"selection":true})),
+                },
+                &receiving,
             )
-            .await,
+            .await?;
+        assert!(matches!(
+            store
+                .record_dispatch(
+                    original.operation_id,
+                    State::Selected,
+                    Some(select),
+                    Phase::Operate,
+                    Some(witness),
+                    &receiving
+                )
+                .await,
             Err(ControlError::CancellationUnavailable(_))
         ));
         assert_eq!(
@@ -263,16 +260,16 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
             .await?,
             1
         );
-        Repository::record_dispatch(
-            &db,
-            original.operation_id,
-            State::Selected,
-            Some(select),
-            Phase::Cancel,
-            Some(witness),
-            &receiving,
-        )
-        .await?;
+        store
+            .record_dispatch(
+                original.operation_id,
+                State::Selected,
+                Some(select),
+                Phase::Cancel,
+                Some(witness),
+                &receiving,
+            )
+            .await?;
         assert_eq!(
             number(
                 &db,
@@ -282,19 +279,19 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
             .await?,
             1
         );
-        let confirmed = Repository::record_transition(
-            &db,
-            original.operation_id,
-            State::Dispatching,
-            Some(Phase::Cancel),
-            ControlTransition {
-                state: State::Cancelled,
-                reason: "correlated cancel".into(),
-                evidence: Some(json!({"service":"CancelAccepted"})),
-            },
-            &receiving,
-        )
-        .await?;
+        let confirmed = store
+            .record_transition(
+                original.operation_id,
+                State::Dispatching,
+                Some(Phase::Cancel),
+                ControlTransition {
+                    state: State::Cancelled,
+                    reason: "correlated cancel".into(),
+                    evidence: Some(json!({"service":"CancelAccepted"})),
+                },
+                &receiving,
+            )
+            .await?;
         assert!(confirmed.cancellation.is_some());
         assert_eq!(confirmed.phase_mask & Phase::Operate.bit(), 0);
         assert_eq!(
@@ -317,52 +314,48 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
         let fixture = database().await?;
         let receiving = fixture.receiving.clone();
         let db = fixture.connection();
-        let other = connection(&fixture.directory().path().join("control.db")).await?;
+        let store = fixture.installed.control_operations();
+        let other = second_installation(&fixture.directory().path().join("control.db")).await?;
+        let other_store = other.control_operations();
         let (principal, witness) = operator(&db).await?;
         let original = operation(
-            Repository::register(
-                &db,
-                &human_request(&principal, "race")?,
-                &limits(),
+            store
+                .register(&human_request(&principal, "race")?, &limits(), &receiving)
+                .await?,
+        );
+        store
+            .record_dispatch(
+                original.operation_id,
+                State::Registered,
+                None,
+                Phase::Select,
+                Some(witness),
                 &receiving,
             )
-            .await?,
-        );
-        Repository::record_dispatch(
-            &db,
-            original.operation_id,
-            State::Registered,
-            None,
-            Phase::Select,
-            Some(witness),
-            &receiving,
-        )
-        .await?;
-        Repository::record_transition(
-            &db,
-            original.operation_id,
-            State::Dispatching,
-            Some(Phase::Select),
-            ControlTransition {
-                state: State::Selected,
-                reason: "correlated selection".into(),
-                evidence: Some(json!({"selection":true})),
-            },
-            &receiving,
-        )
-        .await?;
+            .await?;
+        store
+            .record_transition(
+                original.operation_id,
+                State::Dispatching,
+                Some(Phase::Select),
+                ControlTransition {
+                    state: State::Selected,
+                    reason: "correlated selection".into(),
+                    evidence: Some(json!({"selection":true})),
+                },
+                &receiving,
+            )
+            .await?;
         let cancel = cancellation(&original, "race-cancel");
         let (request, operate) = tokio::join!(
-            Repository::request_cancellation(
-                &db,
+            store.request_cancellation(
                 original.operation_id,
                 &cancel,
                 &principal,
                 witness.policy_revision,
                 &receiving
             ),
-            Repository::record_dispatch(
-                &other,
+            other_store.record_dispatch(
                 original.operation_id,
                 State::Selected,
                 Some(Phase::Select),
@@ -376,7 +369,7 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
             operate.is_ok(),
             "iteration {iteration}: request={request:?}, operate={operate:?}"
         );
-        let current = Repository::get(&db, original.operation_id)
+        let current = observed_operation(&db, original.operation_id)
             .await?
             .ok_or("current missing")?;
         assert_ne!(
@@ -395,15 +388,12 @@ async fn revoked_session_stale_policy_and_late_request_append_no_cancel_intent(
         let fixture = database().await?;
         let receiving = fixture.receiving.clone();
         let db = fixture.connection();
+        let store = fixture.installed.control_operations();
         let (principal, witness) = operator(&db).await?;
         let original = operation(
-            Repository::register(
-                &db,
-                &human_request(&principal, "reject")?,
-                &limits(),
-                &receiving,
-            )
-            .await?,
+            store
+                .register(&human_request(&principal, "reject")?, &limits(), &receiving)
+                .await?,
         );
         match reason {
             "logout" => execute(&db, "UPDATE auth_session SET revoked_at=unixepoch()").await?,
@@ -415,29 +405,29 @@ async fn revoked_session_stale_policy_and_late_request_append_no_cancel_intent(
                 .await?
             }
             _ => {
-                Repository::record_dispatch(
-                    &db,
-                    original.operation_id,
-                    State::Registered,
-                    None,
-                    Phase::Operate,
-                    Some(witness),
-                    &receiving,
-                )
-                .await?;
+                store
+                    .record_dispatch(
+                        original.operation_id,
+                        State::Registered,
+                        None,
+                        Phase::Operate,
+                        Some(witness),
+                        &receiving,
+                    )
+                    .await?;
             }
         }
-        let result = Repository::request_cancellation(
-            &db,
-            original.operation_id,
-            &cancellation(&original, "reject-cancel"),
-            &principal,
-            witness.policy_revision,
-            &receiving,
-        )
-        .await;
+        let result = store
+            .request_cancellation(
+                original.operation_id,
+                &cancellation(&original, "reject-cancel"),
+                &principal,
+                witness.policy_revision,
+                &receiving,
+            )
+            .await;
         assert!(result.is_err(), "{reason}");
-        let current = Repository::get(&db, original.operation_id)
+        let current = observed_operation(&db, original.operation_id)
             .await?
             .ok_or("current missing")?;
         assert!(current.cancellation.is_none());

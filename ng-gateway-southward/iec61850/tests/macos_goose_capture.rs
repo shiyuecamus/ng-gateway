@@ -1,8 +1,28 @@
 #![cfg(target_os = "macos")]
 
-use ng_driver_iec61850::goose::capture::{Opener, Policy, Stop};
-use ng_gateway_sdk::southward::transport::{
-    ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter,
+use ng_driver_iec61850::goose::{
+    capture::{Opener, Policy, Stop},
+    group, receiver,
+    runtime::Runtime,
+};
+use ng_gateway_models::sample::Freshness;
+use ng_gateway_sdk::{
+    admission::ByteBudget,
+    ingress::{IngressGeneration, SampleIngress},
+    southward::{
+        transport::{ethernet::EthernetCaptureRegistry, noop::NoopSouthwardTransportMeter},
+        RuntimeDevice, RuntimePoint,
+    },
+};
+use ng_proto_iec61850::{
+    asn1::{retention::Limits as RetentionLimits, DecodeBudget, Limits as DecodeLimits},
+    goose::{
+        binding::Declaration,
+        source::{Policy as SourcePolicy, Status},
+        supervision::Policy as TimingPolicy,
+        wire::{Envelope, EthernetHeader, Header, Limits as WireLimits, Vlan},
+    },
+    mms::{data::Data, model::Shape},
 };
 use std::{env, sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -16,23 +36,6 @@ mod receiver_fixture;
 #[ignore = "requires existing BPF permissions and the isolated reference VM bridge"]
 async fn macos_native_runtime_preserves_point_quality_and_independent_source_expiration(
 ) -> anyhow::Result<()> {
-    use ng_driver_iec61850::goose::{group, receiver, runtime::Runtime};
-    use ng_gateway_runtime::admission::ByteBudget;
-    use ng_gateway_sdk::{
-        ingress::{IngressGeneration, SampleIngress},
-        sample::Freshness,
-        southward::{RuntimeDevice, RuntimePoint},
-    };
-    use ng_proto_iec61850::{
-        asn1::{retention::Limits as RetentionLimits, Limits as DecodeLimits},
-        goose::{
-            binding::Declaration,
-            source::{Policy as SourcePolicy, Status},
-            supervision::Policy as TimingPolicy,
-            wire::{EthernetHeader, Header, Limits as WireLimits, Vlan},
-        },
-        mms::model::Shape,
-    };
     let registry = EthernetCaptureRegistry::new(1, 16 * 1024 * 1024)?;
     let opener = Opener::default();
     let policy = Policy {
@@ -287,7 +290,7 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
         );
         assert_eq!(
             sample.protocol_time.map(|time| time.kind),
-            Some(ng_gateway_sdk::sample::time::ProtocolTimeKind::DatasetStateChanged)
+            Some(ng_gateway_models::sample::time::ProtocolTimeKind::DatasetStateChanged)
         );
     }
     assert!(
@@ -313,11 +316,6 @@ async fn macos_native_runtime_preserves_point_quality_and_independent_source_exp
 #[ignore = "requires existing BPF permissions and the isolated reference VM bridge"]
 async fn independent_linux_peer_preserves_complete_ethernet_vlan_and_member_values_in_bpf(
 ) -> anyhow::Result<()> {
-    use ng_proto_iec61850::{
-        asn1::{DecodeBudget, Limits as DecodeLimits},
-        goose::wire::{Envelope, Limits as WireLimits, Vlan},
-        mms::data::Data,
-    };
     let registry = EthernetCaptureRegistry::new(1, 8 * 1024 * 1024)?;
     let opener = Opener::default();
     let policy = Policy {

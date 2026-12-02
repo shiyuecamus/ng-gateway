@@ -6,6 +6,7 @@ pub(crate) mod extension;
 mod latest_delivery;
 pub mod loader;
 pub mod manager;
+mod native;
 pub(crate) mod observer;
 pub mod router;
 mod runtime_api;

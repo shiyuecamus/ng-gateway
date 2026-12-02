@@ -1,23 +1,68 @@
 //! Real asset/catalog/output ownership with synthetic captured wire descriptors.
 //! This suite proves host preflight behavior, not independent IED conformance.
 
-use super::super::goose::{Input, Planner};
-use super::{EngineeringService, Job, PageReservation, Source, SourceCommit};
+use super::{
+    super::{
+        goose::{Input, NamespaceOriginal, Planner},
+        namespace,
+        view::PageBudget,
+    },
+    EngineeringService, Job, PageReservation, Source, SourceCommit,
+};
 use bytes::Bytes;
 use chrono::Utc;
-use ng_gateway_error::{engineering::EngineeringError, NGError};
-use ng_gateway_models::{
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ng_driver_iec61850::{
+    dispatch::IecConnector,
+    goose::configuration::{self, GooseConfig},
+};
+use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
     domain::{
-        engineering::{AssetInfo, AssetSelection, AssetSource, Engineering, XmlEncoding},
+        engineering::{AssetInfo, AssetSelection, AssetSource, XmlEncoding},
         engineering_goose::SourceRequest,
+        engineering_goose_publication::{self as intent, MappingRequest, Step, Tag, TrafficDomain},
+        engineering_publication::{
+            EngineeringPublicationRecord, PublicationAcquisition, PublicationChannel,
+            PublicationRequest, PublicationTarget,
+        },
+        ied_contract::{CapturedContract, CapturedDeclarations},
     },
+    error::{engineering::EngineeringError, NGError},
+    ports::engineering::Engineering,
     settings::EngineeringSettings,
 };
-use ng_gateway_sdk::engineering::AssetDigest;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_native::{
+    budget::HostBudgetProvider, engineering_model::EngineeringModelInputProvider,
+};
+use ng_gateway_sdk::{
+    engineering::{
+        declarations::{
+            DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
+        },
+        model_input::{ModelBounds, ModelInput},
+        namespaces::{MappingPrimitive, NamespaceBasis, NamespaceService},
+        AssetDigest, CapturedDeclarationProvenance, CompileContext, Compiled, DeclarationSource,
+        NsdRole, Original, Originals, Provenance, ReadContext,
+    },
+    error::DriverError,
+    ffi::{budget::HostBudget, engineering_model::NativeEngineeringModelInputs},
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ng_gateway_sdk::{
+    southward::{
+        model::{ChannelModel, ConnectionPolicy, DeviceModel, PointModel},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
+    },
+    supervision::{converter::SouthwardModelConverter, protocol::Connector},
+};
+use ng_gateway_test_support::sqlite_rows::ConfigurationRow;
 use ng_proto_iec61850::error::ProtocolError;
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{json, Value};
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{cell::Cell, error::Error, num::NonZeroU64, sync::Arc, time::Duration};
 use tokio::{runtime::Handle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -123,10 +168,6 @@ fn request(declaration: AssetDigest, observation: AssetDigest) -> SourceRequest 
 #[tokio::test]
 async fn goose_publication_compiler_preserves_positions_and_complete_source_evidence(
 ) -> Result<(), Box<dyn Error>> {
-    use ng_gateway_models::domain::engineering_goose_publication::{
-        self as intent, MappingRequest, Step, Tag, TrafficDomain,
-    };
-    use ng_gateway_sdk::engineering::{declarations::IedContract, Compiled, DeclarationSource};
     let directory = tempfile::tempdir()?;
     let auth = crate::auth::tests::Fixture::new().await?;
     let settings = EngineeringSettings {
@@ -136,7 +177,8 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -193,7 +235,7 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
         source_index: 0,
         name: key.into(),
         key: key.into(),
-        r#type: ng_gateway_models::enums::common::DataPointType::Telemetry,
+        r#type: ng_gateway_domain::enums::common::DataPointType::Telemetry,
         unit: None,
         value: field(member, vec![]),
         quality: Some(field(0, vec![])),
@@ -322,7 +364,8 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -361,7 +404,7 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     for member in &page.page.members {
         assert_eq!(
             member.type_relationship.status,
-            ng_gateway_models::domain::engineering::ComparisonStatus::Agreement
+            ng_gateway_domain::domain::engineering::ComparisonStatus::Agreement
         );
         assert!(member.type_relationship.checked > 0);
         assert_eq!(member.type_relationship.unknown, 0);
@@ -432,7 +475,8 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     drop(service);
     let restored = EngineeringService::new(
         settings,
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -518,13 +562,6 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
 #[test]
 fn captured_source_applicability_keeps_recorded_domain_conflicts_and_rejects_substituted_claims(
 ) -> Result<(), Box<dyn Error>> {
-    use ng_gateway_models::domain::{
-        engineering_publication::EngineeringPublicationRecord,
-        ied_contract::{CapturedContract, CapturedDeclarations},
-    };
-    use ng_gateway_sdk::engineering::declarations::IedContract;
-    use ng_gateway_sdk::engineering::CapturedDeclarationProvenance;
-
     let settings = EngineeringSettings::default();
     let declaration =
         ng_proto_iec61850::scl::Document::parse(SCL, ng_proto_iec61850::scl::Limits::default())?
@@ -674,7 +711,7 @@ fn goose_preflight_fences_source_roles_selection_budgets_and_late_interruption(
     };
     let input = || Input {
         captured_declarations:
-            ng_gateway_models::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+            ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
         namespaces: Vec::new(),
         declaration: &declaration,
         declaration_info: declared_info.clone(),
@@ -765,7 +802,8 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -956,10 +994,6 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
 #[test]
 fn namespace_selection_rejects_cross_role_original_aliases_before_loading(
 ) -> Result<(), Box<dyn Error>> {
-    use ng_gateway_sdk::engineering::namespaces::{
-        MappingPrimitive, NamespaceBasis, NamespaceService,
-    };
-
     let digest = |value| AssetDigest::from([value; 32]);
     let valid = || {
         let mut value = request(digest(1), digest(2));
@@ -1021,9 +1055,6 @@ fn namespace_selection_rejects_cross_role_original_aliases_before_loading(
 #[tokio::test]
 async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inferred_defaults(
 ) -> Result<(), Box<dyn Error>> {
-    use ng_gateway_sdk::engineering::namespaces::{MappingPrimitive, NamespaceService};
-
-    use ng_gateway_sdk::engineering::NsdRole;
     const DATA: &[u8] = br#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="Core" version="2007" revision="B" release="6" namespaceType="private"><Copyright><Notice>Synthetic preflight role integration</Notice><License uri="https://example.invalid/license" kind="Private"/></Copyright><BasicTypes><BasicType name="AbstractAddress"/></BasicTypes><PresenceConditions><PresenceCondition name="M"/></PresenceConditions></NS>"#;
     const SERVICE: &[u8] = br#"<ServiceNS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="Mapping" version="2003" revision="A" release="4"><ServiceTypeRealizations><ServiceTypeRealization titleID="AddressTitle" name="Address" realize="AbstractAddress"><SubDataAttribute name="Addr" type="Octet6"/></ServiceTypeRealization></ServiceTypeRealizations></ServiceNS>"#;
     const APPLICATION: &[u8] = br#"<ApplicableServiceNS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" version="2" date="2025-04-28T12:00:00Z"><ServiceNsUsage id="Mapping" version="2003"><AppliesTo id="Core" version="2007" revision="B" release="6"/></ServiceNsUsage></ApplicableServiceNS>"#;
@@ -1037,7 +1068,8 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -1131,7 +1163,8 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
     drop(service);
     let restored = EngineeringService::new(
         settings,
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -1150,10 +1183,6 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
 #[test]
 fn namespace_object_diagnostics_keep_inherited_values_unknowns_and_original_offsets(
 ) -> Result<(), Box<dyn Error>> {
-    use super::super::{goose::NamespaceOriginal, namespace, view::PageBudget};
-    use ng_gateway_sdk::engineering::namespaces::NamespaceBasis;
-
-    use ng_gateway_sdk::engineering::NsdRole;
     let original = br#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="Core" version="2007" revision="B" namespaceType="private"><BasicTypes><BasicType name="BOOLEAN"/><BasicType name="VisString255"/></BasicTypes><FunctionalConstraints><FunctionalConstraint abbreviation="ST"/><FunctionalConstraint abbreviation="EX"/></FunctionalConstraints><PresenceConditions><PresenceCondition name="M"/></PresenceConditions><CDCs><CDC name="SPS"><DataAttribute name="stVal" type="BOOLEAN" fc="ST"/></CDC><CDC name="LPL"><DataAttribute name="ldNs" type="VisString255" fc="EX"/></CDC></CDCs><LNClasses><LNClass name="LLN0"><DataObject name="NamPlt" type="LPL"/></LNClass><LNClass name="GGIO"><DataObject name="NamPlt" type="LPL"/><DataObject name="Ind" type="SPS"/></LNClass></LNClasses></NS>"#;
     let (source, original) = Source::parse_nsd(
         Bytes::copy_from_slice(original),
@@ -1206,7 +1235,7 @@ fn namespace_object_diagnostics_keep_inherited_values_unknowns_and_original_offs
         let result = namespace::Planner::new(&settings).compile(
             namespace::Input {
                 captured_declarations:
-                    &ng_gateway_models::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                    &ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
                 observation: &observation.servers()[0],
                 declaration: &model.servers()[0],
                 domain: "IEDLD",
@@ -1268,7 +1297,7 @@ fn namespace_object_diagnostics_keep_inherited_values_unknowns_and_original_offs
                     matches!(
                                 namespace::Planner::new(&settings).compile(
                                     namespace::Input {
-                    captured_declarations: &ng_gateway_models::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                    captured_declarations: &ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
                         observation: &observation.servers()[0],
                                         declaration: &wrong.servers()[0],
                                         domain: "IEDLD",
@@ -1295,10 +1324,6 @@ fn namespace_object_diagnostics_keep_inherited_values_unknowns_and_original_offs
 #[test]
 fn namespace_scope_diagnostics_keep_array_axes_override_identity_and_shadowed_defaults(
 ) -> Result<(), Box<dyn Error>> {
-    use super::super::{goose::NamespaceOriginal, namespace, view::PageBudget};
-    use ng_gateway_sdk::engineering::namespaces::NamespaceBasis;
-
-    use ng_gateway_sdk::engineering::NsdRole;
     let bytes = br#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="Core" version="2007" revision="B" namespaceType="private"><BasicTypes><BasicType name="BOOLEAN"/><BasicType name="INT32"/><BasicType name="VisString255"/></BasicTypes><FunctionalConstraints><FunctionalConstraint abbreviation="ST"/><FunctionalConstraint abbreviation="CF"/><FunctionalConstraint abbreviation="EX"/></FunctionalConstraints><PresenceConditions><PresenceCondition name="M"/><PresenceCondition name="O"/></PresenceConditions><CDCs><CDC name="SPS"><DataAttribute name="stVal" type="BOOLEAN" fc="ST"/><DataAttribute name="width" type="INT32" fc="CF"/><SubDataObject name="sub" type="DPS" isArray="true" sizeAttribute="width"/></CDC><CDC name="DPS"><DataAttribute name="dataNs" type="VisString255" fc="EX" presCond="O"/><DataAttribute name="cdcNs" type="VisString255" fc="EX" presCond="O"/></CDC><CDC name="LPL"><DataAttribute name="ldNs" type="VisString255" fc="EX"/></CDC></CDCs><LNClasses><LNClass name="LLN0"><DataObject name="NamPlt" type="LPL"/></LNClass><LNClass name="GGIO"><DataObject name="Ind" type="SPS"/></LNClass></LNClasses></NS>"#;
     let (source, original) = Source::parse_nsd(
         Bytes::copy_from_slice(bytes),
@@ -1344,7 +1369,7 @@ fn namespace_scope_diagnostics_keep_array_axes_override_identity_and_shadowed_de
     let result = namespace::Planner::new(&settings).compile(
         namespace::Input {
             captured_declarations:
-                &ng_gateway_models::domain::ied_contract::CapturedDeclarations::Unrecorded {},
+                &ng_gateway_domain::domain::ied_contract::CapturedDeclarations::Unrecorded {},
             observation: &observation.servers()[0],
             declaration: &model.servers()[0],
             domain: "IEDLD",
@@ -1401,16 +1426,6 @@ fn namespace_scope_diagnostics_keep_array_axes_override_identity_and_shadowed_de
 #[tokio::test]
 async fn native_source_retains_complete_captured_declarations_and_reverifies_originals(
 ) -> Result<(), Box<dyn Error>> {
-    use ng_gateway_models::domain::{
-        engineering_publication::EngineeringPublicationRecord,
-        ied_contract::{CapturedContract, CapturedDeclarations},
-    };
-    use ng_gateway_sdk::engineering::{
-        declarations::{
-            DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
-        },
-        CapturedDeclarationProvenance, DeclarationSource, Originals, ReadContext,
-    };
     let directory = tempfile::tempdir()?;
     let auth = crate::auth::tests::Fixture::new().await?;
     let principal = auth.ready().await?;
@@ -1421,7 +1436,8 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -1529,6 +1545,29 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
             },
         )
         .await?;
+    let parsing_limits = ng_proto_iec61850::scl::Limits::default();
+    let unrecorded = Source::parse_mms(base.original.clone(), base.metadata(), parsing_limits)?;
+    let (unrecorded, graph) = service
+        .compile(
+            &mut host_job,
+            unrecorded,
+            service.reserve_model(settings.max_model_bytes)?,
+        )
+        .await?;
+    drop(graph);
+    let unrecorded = service
+        .persist(
+            &mut host_job,
+            unrecorded,
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(5),
+            SourceCommit {
+                binding: None,
+                principal: &principal,
+                policy_revision: service.authorize_import(&principal).await?.policy_revision,
+            },
+        )
+        .await?;
     drop(host_job);
     let context = || ReadContext {
         deadline: std::time::Instant::now() + Duration::from_secs(5),
@@ -1537,7 +1576,123 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
         max_model_bytes: settings.max_model_bytes,
     };
     let before = service.source_outputs.available_permits();
-    let native = Originals::model(service.as_ref(), observation.digest, context()).await?;
+    let original_before = service.outputs.available_permits();
+    let provider = EngineeringModelInputProvider::new(
+        &auth.original_runtime,
+        Handle::current(),
+        NonZeroU64::MIN,
+        Arc::clone(&service) as Arc<dyn Originals>,
+    )?;
+    let budget = HostBudgetProvider::new(&auth.original_runtime)?;
+    // SAFETY: The installed budget owner remains published throughout the native retain.
+    let receiving = ng_gateway_sdk::admission::ByteBudget::from_host(unsafe {
+        HostBudget::from_abi(budget.callbacks())
+    }?)?;
+    // SAFETY: The real engineering host retains these callbacks until the test releases them.
+    let native_inputs =
+        unsafe { NativeEngineeringModelInputs::from_abi(provider.callbacks(), &receiving) }
+            .map_err(|code| format!("native MMS verifier refused status {code}"))?;
+    let published = native_inputs.read(observation.digest, context()).await?;
+    assert_eq!(published.source.digest, observation.digest);
+    assert_eq!(
+        published.source.bytes.as_ref(),
+        serde_json::to_vec(&archive)?
+    );
+    assert!(matches!(
+        published.source.provenance(),
+        Provenance::Mms {
+            channel_id: 9,
+            configuration_revision: 3,
+            configuration_epoch: 4,
+            association_epoch: 7,
+            ..
+        }
+    ));
+    assert!(
+        matches!(published.bounds, ModelBounds::Mms { max_bytes } if max_bytes == settings.max_model_bytes)
+    );
+    let cpu = CompileContext::new(
+        context().deadline,
+        settings.max_model_bytes,
+        settings.max_source_work,
+        &|| false,
+    );
+    let replay = ng_engineering_iec61850::mms_input::compile(&published, &cpu)?;
+    let server = replay.servers().first().ok_or("no observed server")?;
+    assert!(server.ied_name.is_none() && server.access_points.is_empty());
+    let observed = server
+        .device("PlantDomain")
+        .and_then(|device| device.node("GGIO1"))
+        .and_then(|node| node.object("Ind"))
+        .ok_or("replay lost MMS observed identity")?;
+    assert_eq!(observed.children.len(), 3);
+    let calls = Cell::new(0);
+    let interrupt = || {
+        calls.set(calls.get() + 1);
+        calls.get() >= 3
+    };
+    let interrupted = CompileContext::new(cpu.deadline, cpu.max_bytes, cpu.max_work, &interrupt);
+    assert!(matches!(
+        ng_engineering_iec61850::mms_input::compile(&published, &interrupted),
+        Err(DriverError::ServiceUnavailable)
+    ));
+    let mut foreign_archive = archive.clone();
+    foreign_archive["records"][1]["response"]["session_epoch"] = json!("8");
+    let foreign = ModelInput {
+        source: Original::new(
+            observation.digest,
+            published.source.provenance().clone(),
+            Bytes::from(serde_json::to_vec(&foreign_archive)?),
+        ),
+        bounds: published.bounds,
+        declarations: DeclarationSource::Unrecorded,
+    };
+    assert!(matches!(
+        ng_engineering_iec61850::mms_input::compile(&foreign, &cpu),
+        Err(DriverError::ValidationError(reason)) if reason == "observed source mixes associations"
+    ));
+    let mut smaller = context();
+    smaller.max_model_bytes -= 1;
+    assert!(matches!(
+        native_inputs.read(observation.digest, smaller).await,
+        Err(DriverError::ResourceExhausted { .. })
+    ));
+    let DeclarationSource::Published {
+        snapshot_digest: observed_digest,
+        contract: observed_contract,
+    } = &published.declarations
+    else {
+        return Err("native model input lost the captured contract".into());
+    };
+    assert_eq!(*observed_digest, snapshot_digest);
+    assert_eq!(observed_contract.model(), &contract);
+    let held_original = published.source.bytes.clone();
+    let held_contract = Arc::clone(observed_contract);
+    drop(published);
+    drop(held_original);
+    assert_eq!(
+        service.outputs.available_permits(),
+        original_before - observation.size_bytes as usize,
+    );
+    assert!(service.source_outputs.available_permits() < before);
+    drop(held_contract);
+    assert_eq!(service.outputs.available_permits(), original_before);
+    assert_eq!(service.source_outputs.available_permits(), before);
+    let without_claims = native_inputs.read(unrecorded.digest, context()).await?;
+    assert_eq!(without_claims.source.bytes, base.original);
+    assert!(matches!(
+        without_claims.declarations,
+        DeclarationSource::Unrecorded
+    ));
+    without_claims
+        .declarations
+        .validate(without_claims.source.provenance())?;
+    ng_engineering_iec61850::mms_input::compile(&without_claims, &cpu)?;
+    drop(without_claims);
+    assert_eq!(service.outputs.available_permits(), original_before);
+    assert_eq!(service.source_outputs.available_permits(), before);
+
+    let native = service.inspect_model(observation.digest, context()).await?;
     native.declarations.validate(&native.provenance)?;
     let DeclarationSource::Published {
         snapshot_digest: actual,
@@ -1553,7 +1708,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     drop(native);
     assert!(service.source_outputs.available_permits() < before);
     // Cached models still reverify exact capture and every supporting document original.
-    let again = Originals::model(service.as_ref(), observation.digest, context()).await?;
+    let again = service.inspect_model(observation.digest, context()).await?;
     drop(again);
     let compiled = ng_driver_iec61850::goose::catalog::Catalog::compile(
         ng_driver_iec61850::goose::catalog::Reference {
@@ -1691,11 +1846,14 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     let mut changed = original.clone();
     changed[0] ^= 1;
     std::fs::write(&document, &changed)?;
-    assert!(
-        Originals::model(service.as_ref(), observation.digest, context())
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        native_inputs.read(observation.digest, context()).await,
+        Err(DriverError::ValidationError(_))
+    ));
+    assert!(service
+        .inspect_model(observation.digest, context())
+        .await
+        .is_err());
     std::fs::write(&document, &original)?;
     let captured = settings
         .asset_dir
@@ -1704,19 +1862,21 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     let mut changed = original.clone();
     changed[0] ^= 1;
     std::fs::write(&captured, &changed)?;
-    assert!(
-        Originals::model(service.as_ref(), observation.digest, context())
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        native_inputs.read(observation.digest, context()).await,
+        Err(DriverError::ValidationError(_))
+    ));
+    assert!(service
+        .inspect_model(observation.digest, context())
+        .await
+        .is_err());
     std::fs::write(&captured, &original)?;
     let cancelled = context();
     cancelled.cancel.cancel();
-    assert!(
-        Originals::model(service.as_ref(), observation.digest, cancelled)
-            .await
-            .is_err()
-    );
+    assert!(service
+        .inspect_model(observation.digest, cancelled)
+        .await
+        .is_err());
     service.shutdown().await?;
     assert_eq!(held.model(), &contract);
     assert!(service.source_outputs.available_permits() < before);
@@ -1725,6 +1885,10 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     drop(compiled);
     assert_eq!(service.source_outputs.available_permits(), before);
     auth.service.stop().await?;
+    println!(
+        "OBSERVED_NATIVE_MMS_MODEL_INPUTS\t{}\t{}\t{}\tarchive-replay-fixture\tassociation-and-cpu-interruption-refused\tsupport-and-capture-corruption-refused\tlast-contract-owner-retired-original",
+        observation.size_bytes, unrecorded.size_bytes, snapshot_digest,
+    );
     Ok(())
 }
 
@@ -1732,17 +1896,6 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
 #[tokio::test]
 async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_parts(
 ) -> Result<(), Box<dyn Error>> {
-    use ng_gateway_models::domain::{
-        engineering_publication::EngineeringPublicationRecord,
-        ied_contract::{CapturedContract, CapturedDeclarations},
-    };
-    use ng_gateway_sdk::engineering::{
-        declarations::{
-            DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
-        },
-        namespaces::NamespaceBasis,
-        CapturedDeclarationProvenance, NsdRole,
-    };
     let directory = tempfile::tempdir()?;
     let auth = crate::auth::tests::Fixture::new().await?;
     let principal = auth.ready().await?;
@@ -1754,7 +1907,8 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -1922,7 +2076,11 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             let archive = serde_json::to_vec(
                 &json!({"source":metadata,"declarations":claims,"records":records}),
             )?;
-            let _: super::super::capture::Archive<'_> = serde_json::from_slice(&archive)?;
+            let _: ng_engineering_iec61850::mms_capture::Archive<
+                '_,
+                AssetSource,
+                CapturedDeclarations,
+            > = serde_json::from_slice(&archive)?;
             let capture = Source::parse_mms(
                 Bytes::from(archive),
                 metadata,
@@ -2084,53 +2242,8 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             "rejected source compilation releases its complete admission"
         );
     }
-    let prepared = ng_driver_iec61850::goose::preparation::PreparedSource::compile(
-        ng_driver_iec61850::goose::preparation::Request {
-            source: reference.clone(),
-            namespaces: namespaces.clone(),
-        },
-        service.as_ref(),
-        bounds,
-        std::time::Instant::now() + Duration::from_secs(10),
-        CancellationToken::new(),
-    )
-    .await?;
-    assert_eq!(
-        prepared
-            .value::<ng_driver_iec61850::goose::preparation::PreparedSource>()
-            .ok_or("prepared source")?
-            .scope_count(),
-        3
-    );
-    let wire = ng_driver_iec61850::goose::preparation::PreparedSource::wire(
-        Arc::clone(&prepared),
-        ng_driver_iec61850::goose::catalog::WireSelection {
-            publisher: [2, 17, 34, 51, 68, 85],
-            vlan: ng_proto_iec61850::goose::wire::Vlan::Tagged {
-                identifier: 0,
-                priority: 4,
-                drop_eligible: false,
-            },
-            reserved_one: 0,
-            reserved_two: 0,
-            pdu_flag: false,
-        },
-    )?;
-    assert_eq!(wire.view().header.app_id, 0x8001);
-    assert_eq!(wire.view().members.len(), 1);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        use ng_driver_iec61850::{
-            dispatch::IecConnector,
-            goose::configuration::{self, GooseConfig},
-        };
-        use ng_gateway_sdk::{
-            southward::{
-                model::{ChannelModel, ConnectionPolicy, DeviceModel, PointModel},
-                types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
-            },
-            supervision::{converter::SouthwardModelConverter, protocol::Connector},
-        };
         // Static factory model conversion is exercised without unsafe FFI ownership or network IO.
         let factory = ng_driver_iec61850::converter::Iec61850Converter;
         let mut policy = GooseConfig {
@@ -2203,6 +2316,17 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 Box::new(policy.clone()),
             ))?,
         };
+        if std::env::var_os("NG_PHASE01_IEC61850_IMAGE").is_some() {
+            crate::southward::ingress::tests::native_driver::native_material::exercise_goose_material(
+                &auth.original_runtime,
+                auth.repository().revocation_store(),
+                Arc::clone(&service) as Arc<dyn ng_gateway_sdk::engineering::Originals>,
+                &model,
+                &settings.asset_dir.join(format!("{}.source", support.digest)),
+                || service.models.available_permits(),
+            )
+            .await?;
+        }
         let channel = factory.convert_runtime_channel(model.clone())?;
         let mut polling = model.clone();
         polling.collection_type = CollectionType::Collection;
@@ -2316,15 +2440,9 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         resources.verify(context).await?;
         drop(resources);
         // Exercise the sole real coordinator with native conversion and original qualification.
-        use ng_gateway_models::domain::{
-            engineering_goose_publication as intent,
-            engineering_publication::{
-                PublicationAcquisition, PublicationChannel, PublicationRequest, PublicationTarget,
-            },
-        };
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
         let publication_fixture = super::super::goose_publication_fixture::coordinator(
-            auth.db.clone(),
+            &auth.repository(),
+            &auth.db,
             Arc::clone(&service),
         )
         .await?;
@@ -2373,7 +2491,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                     source_index: 0,
                     name: "Published value".into(),
                     key: "published-value".into(),
-                    r#type: ng_gateway_models::enums::common::DataPointType::Telemetry,
+                    r#type: ng_gateway_domain::enums::common::DataPointType::Telemetry,
                     unit: None,
                     value: intent::Field {
                         member_index: 0,
@@ -2389,9 +2507,9 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             channel: PublicationChannel {
                 name: "qualified-goose-publication".into(),
                 driver_id: 1,
-                status: ng_gateway_models::enums::common::Status::Disabled,
+                status: ng_gateway_domain::enums::common::Status::Disabled,
                 period: None,
-                report_type: ng_gateway_models::enums::common::ReportType::Change,
+                report_type: ng_gateway_domain::enums::common::ReportType::Change,
                 connection_policy: ConnectionPolicy::default(),
                 connection_config: connection,
             },
@@ -2423,8 +2541,8 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             .authorize(
                 principal.user_id,
                 principal.credential_generation,
-                &ng_gateway_models::authentication::Permission::AnyRole(vec![
-                    ng_gateway_models::rbac::SYSTEM_ADMIN_ROLE_CODE.into(),
+                &ng_gateway_domain::authentication::Permission::AnyRole(vec![
+                    ng_gateway_domain::rbac::SYSTEM_ADMIN_ROLE_CODE.into(),
                 ]),
             )
             .await?;
@@ -2475,18 +2593,13 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         assert!(config.get("reportSources").is_none());
         let mut conflicting = request.clone();
         conflicting.channel.name = "other-GOOSE-channel".into();
+        let conflict = service
+            .prepare_publication_fixture(declaration.digest, conflicting, Arc::clone(&coordinator))
+            .await;
         assert!(
-            matches!(
-                service
-                    .prepare_publication_fixture(
-                        declaration.digest,
-                        conflicting,
-                        Arc::clone(&coordinator)
-                    )
-                    .await,
-                Err(NGError::ConfigurationConflict(_))
-            ),
-            "business-device name conflicts must reject preview before desired mutation"
+            matches!(conflict, Err(NGError::ConfigurationConflict(_))),
+            "business-device name conflicts must reject preview before desired mutation: {:?}",
+            conflict.as_ref().err(),
         );
         let dependencies=auth.db.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"SELECT count(*) AS count FROM engineering_publication_dependency WHERE channel_id=?",vec![published_channel.into()])).await?.ok_or("dependency count")?;
         assert_eq!(dependencies.try_get::<i64>("", "count")?, 6);
@@ -2511,19 +2624,15 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         }
         let native_publication = async {
             if native.is_some() {
-                let state =
-                ng_gateway_repository::channel_configuration::ChannelConfigurationRepository::get(
-                    &auth.db,
-                    published_channel,
-                )
-                .await?
-                .ok_or("published desired revision")?;
+                let state = ConfigurationRow::read(&auth.db, published_channel)
+                    .await?
+                    .ok_or("published desired revision")?;
                 let mut enabled = request.clone();
                 enabled.target = PublicationTarget::Replace {
                     channel_id: published_channel,
                     base_revision: state.desired_revision_value()?.to_string().parse()?,
                 };
-                enabled.channel.status = ng_gateway_models::enums::common::Status::Enabled;
+                enabled.channel.status = ng_gateway_domain::enums::common::Status::Enabled;
                 let reviewed = service
                     .prepare_publication_fixture(
                         declaration.digest,
@@ -2557,7 +2666,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 assert_eq!(committed.publication.desired_revision, "2");
                 assert_eq!(
                     committed.configuration.state,
-                    ng_gateway_models::domain::configuration::ConfigurationState::Active
+                    ng_gateway_domain::domain::configuration::ConfigurationState::Active
                 );
             }
             Ok::<_, Box<dyn Error>>(())
@@ -2568,19 +2677,30 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         native_publication?;
         if native.is_some() {
             let fresh = super::super::goose_publication_fixture::Fixture::attach(
-                auth.db.clone(),
+                &auth.repository(),
                 Arc::clone(&service),
             )
             .await?;
-            let restored=async {
-                let peer=std::env::var("NG_IEC61850_PREPARED_PEER")?;
-                let interface=std::env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
-                let (restored,observed)=tokio::join!(fresh.coordinator.restore(),fresh.observe_publisher(published_channel,&peer,&interface));
-                restored?;observed?;
-                let state=ng_gateway_repository::channel_configuration::ChannelConfigurationRepository::get(&auth.db,published_channel).await?.ok_or("restored desired revision")?;
-                assert_eq!(state.desired_revision_value()?,2,"restart must not fabricate a new desired revision");
-                Ok::<_,Box<dyn Error>>(())
-            }.await;
+            let restored = async {
+                let peer = std::env::var("NG_IEC61850_PREPARED_PEER")?;
+                let interface = std::env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
+                let (restored, observed) = tokio::join!(
+                    fresh.coordinator.restore(),
+                    fresh.observe_publisher(published_channel, &peer, &interface)
+                );
+                restored?;
+                observed?;
+                let state = ConfigurationRow::read(&auth.db, published_channel)
+                    .await?
+                    .ok_or("restored desired revision")?;
+                assert_eq!(
+                    state.desired_revision_value()?,
+                    2,
+                    "restart must not fabricate a new desired revision"
+                );
+                Ok::<_, Box<dyn Error>>(())
+            }
+            .await;
             fresh.shutdown().await?;
             restored?;
         }
@@ -2588,6 +2708,40 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         drop(coordinator);
         drop(publication_fixture);
     }
+    let prepared = ng_driver_iec61850::goose::preparation::PreparedSource::compile(
+        ng_driver_iec61850::goose::preparation::Request {
+            source: reference.clone(),
+            namespaces: namespaces.clone(),
+        },
+        service.as_ref(),
+        bounds,
+        std::time::Instant::now() + Duration::from_secs(10),
+        CancellationToken::new(),
+    )
+    .await?;
+    assert_eq!(
+        prepared
+            .value::<ng_driver_iec61850::goose::preparation::PreparedSource>()
+            .ok_or("prepared source")?
+            .scope_count(),
+        3
+    );
+    let wire = ng_driver_iec61850::goose::preparation::PreparedSource::wire(
+        Arc::clone(&prepared),
+        ng_driver_iec61850::goose::catalog::WireSelection {
+            publisher: [2, 17, 34, 51, 68, 85],
+            vlan: ng_proto_iec61850::goose::wire::Vlan::Tagged {
+                identifier: 0,
+                priority: 4,
+                drop_eligible: false,
+            },
+            reserved_one: 0,
+            reserved_two: 0,
+            pdu_flag: false,
+        },
+    )?;
+    assert_eq!(wire.view().header.app_id, 0x8001);
+    assert_eq!(wire.view().members.len(), 1);
     service.shutdown().await?;
     assert!(service.models.available_permits() < settings.model_pool_bytes);
     drop(prepared);

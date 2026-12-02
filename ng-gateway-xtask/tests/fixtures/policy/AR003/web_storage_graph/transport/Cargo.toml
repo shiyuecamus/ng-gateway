@@ -1,0 +1,10 @@
+[package]
+name = "fixture-transport"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+stored = ["helper/storage"]
+
+[dependencies]
+helper = { package = "fixture-helper", path = "../helper" }

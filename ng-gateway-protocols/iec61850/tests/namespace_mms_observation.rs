@@ -2,11 +2,13 @@
 
 use ng_proto_iec61850::{
     engineering::{
+        directory::{Page, Stream},
         namespace::{
             observation::{ReadEvidence, SelectionEvidence, TypeEvidence},
             Limits as NamespaceLimits, Selection,
         },
-        observation::{Error, Fcd, Input, Limits},
+        observation::{Error, Fcd, Input, Limits, Variables},
+        work::Work,
         FunctionalConstraint, MmsScalar, Model, NodeKind, PathComponent, ValueType,
     },
     error::ProtocolError,
@@ -36,11 +38,6 @@ fn structure(
 #[test]
 fn complete_variable_directory_distinguishes_absent_ex_from_unobserved_types(
 ) -> Result<(), Box<dyn StdError>> {
-    use ng_proto_iec61850::engineering::{
-        directory::{Page, Stream},
-        observation::Variables,
-        work::Work,
-    };
     let mut checkpoint = || Ok(());
     let mut work = Work::new(100_000, &mut checkpoint)?;
     let names = ["GGIO1$DC$NamPlt", "GGIO1$ST$Ind", "LLN0$EX$NamPlt"];

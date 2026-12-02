@@ -1,0 +1,279 @@
+//! Native ownership of one admitted northward delivery and its independent completion.
+
+use super::{
+    abi::{
+        NgDeliveryReceipt, NgNativeObject, NgNorthwardOperationRequest, NgOperationHandle,
+        NgOperationRequest, NG_DELIVERY_APPLIED_LOCALLY, NG_DELIVERY_BROKER_ACKNOWLEDGED,
+        NG_DELIVERY_NOT_APPLICABLE, NG_DELIVERY_TRANSPORT_FLUSHED, NG_OBJECT_DELIVERY_TICKET,
+        NG_STATUS_BUSY, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
+        NG_STATUS_DELIVERY_CAPACITY_INPUT, NG_STATUS_DELIVERY_CAPACITY_OTHER,
+        NG_STATUS_DELIVERY_DISCONNECTED, NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_TRANSIENT,
+        NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
+        NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
+    },
+    northward_instance::Instance,
+    object::OfferedObject,
+    operation::{self, AcknowledgementMode, Reply},
+    owned,
+    runtime::LibraryBinding,
+};
+use crate::{
+    admission::{ByteBudget, DataLease},
+    allocation::{BackingOwner, PreparedShared, Shared},
+    delivery::{
+        DeliveryConfirmation, DeliveryError, DeliveryPayload, DeliveryReceipt, DeliveryRequest,
+        DeliveryTicket,
+    },
+    error::NorthwardError,
+    northward::NorthwardData,
+};
+
+use maitake_sync::{blocking::Mutex, spin::Spinlock};
+use std::{
+    io,
+    panic::{catch_unwind, AssertUnwindSafe},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+pub(super) struct Ticket {
+    original: Mutex<Option<DeliveryTicket>, Spinlock>,
+    binding: LibraryBinding,
+    generation: u64,
+    deadline: Instant,
+}
+
+/// # Safety
+/// The original application's exact instance, time callback and input remain live through retain.
+pub(super) unsafe fn submit(
+    instance: &Shared<Instance>,
+    request: NgNorthwardOperationRequest,
+    output: *mut NgOperationHandle,
+) -> u32 {
+    let Some(remaining) = request.remaining_ns else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
+    let (Ok(max_payload_bytes), Ok(receiving_bytes), Ok(retained_bytes)) = (
+        usize::try_from(request.max_payload_bytes),
+        usize::try_from(request.receiving_bytes),
+        usize::try_from(request.retained_bytes),
+    ) else {
+        return NG_STATUS_RESOURCE_LIMIT;
+    };
+    let body = request.request.input.bytes;
+    if body.data.is_null()
+        || body.len == 0
+        || body.len > request.max_payload_bytes
+        || body.len > request.retained_bytes
+        || request.retained_bytes > request.receiving_bytes
+    {
+        return NG_STATUS_INVALID_BUFFER;
+    }
+    let generation = request.request.key.generation;
+    let delivery_id = Uuid::from_bytes(request.delivery_id);
+    let started = catch_unwind(AssertUnwindSafe(|| {
+        let active = instance.clone();
+        let original = instance.binding.budget();
+        let Ok(storage) = owned::Prepared::<Shared<Ticket>>::new(original) else {
+            return NG_STATUS_RESOURCE_LIMIT;
+        };
+        let Ok(ticket) = PreparedShared::<Ticket>::try_new(original) else {
+            return NG_STATUS_RESOURCE_LIMIT;
+        };
+        // SAFETY: This call's receiver and bytes share a live retained host context.
+        unsafe {
+            operation::start(
+                instance.binding.handle(),
+                original,
+                request.request,
+                output,
+                AcknowledgementMode::Direct,
+                move |input, cancel| async move {
+                    if !active.lifecycle.active() {
+                        return Reply::status(NG_STATUS_DELIVERY_DISCONNECTED);
+                    }
+                    // Sample locally first so callback latency can only shorten the deadline.
+                    let sampled = Instant::now();
+                    let mut remaining_ns = 0;
+                    let status = remaining(input.context(), &mut remaining_ns);
+                    if status != NG_STATUS_OK {
+                        return Reply::status(status);
+                    }
+                    let Some(deadline) = sampled.checked_add(Duration::from_nanos(remaining_ns))
+                    else {
+                        return Reply::status(NG_STATUS_INVALID_BUFFER);
+                    };
+                    if Instant::now() >= deadline {
+                        return Reply::status(NG_STATUS_EXPIRED);
+                    }
+                    let original = active.binding.budget();
+                    let Some(mut credit) = original.reserve(receiving_bytes) else {
+                        return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                    };
+                    let Ok(payload) = PreparedShared::<
+                        BackingOwner<NorthwardData, Shared<DataLease>>,
+                    >::try_new(original) else {
+                        return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                    };
+                    let mut data = match serde_json::from_slice(input.bytes()) {
+                        Ok(data) => data,
+                        Err(error) => {
+                            return Reply::diagnostic(
+                                NG_STATUS_DELIVERY_PAYLOAD,
+                                original,
+                                format_args!("{error}"),
+                            );
+                        }
+                    };
+                    if !credit.shrink_to(retained_bytes) {
+                        return Reply::status(NG_STATUS_INVALID_BUFFER);
+                    }
+                    let Ok(receiving) = Shared::try_new(original, || DataLease::from(credit))
+                    else {
+                        return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                    };
+                    if let NorthwardData::WritePointResponse(response) = &mut data {
+                        response.admit_receiving(receiving.clone());
+                    }
+                    let Ok(data) = payload.initialize(BackingOwner::new(data, receiving)) else {
+                        return Reply::status(NG_STATUS_RESOURCE_LIMIT);
+                    };
+                    drop(input);
+                    let request = DeliveryRequest {
+                        delivery_id,
+                        data: DeliveryPayload::received(data),
+                        deadline,
+                        max_payload_bytes,
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Reply::status(NG_STATUS_CANCELLED),
+                        result = tokio::time::timeout_at(deadline.into(), active.plugin.submit_delivery(request)) => result,
+                    };
+                    let pending = match result {
+                        Ok(Ok(pending)) if pending.delivery_id == delivery_id => pending,
+                        Ok(Ok(_)) => return Reply::status(NG_STATUS_INVALID_BUFFER),
+                        Ok(Err(error)) => return admission_failure(error, original),
+                        Err(_) => return Reply::status(NG_STATUS_EXPIRED),
+                    };
+                    match ticket.initialize(Ticket {
+                        original: Mutex::new_with_raw_mutex(Some(pending), Spinlock::new()),
+                        binding: active.binding.clone(),
+                        generation,
+                        deadline,
+                    }) {
+                        Ok(ticket) => {
+                            Reply::offered(OfferedObject::delivery_ticket(storage, ticket))
+                        }
+                        Err(_) => Reply::status(NG_STATUS_RESOURCE_LIMIT),
+                    }
+                },
+            )
+        }
+    }));
+    started.unwrap_or(NG_STATUS_PLUGIN_FAILURE)
+}
+
+/// # Safety
+/// The original app keeps the exact issued ticket and output live through dispatch.
+pub(super) unsafe fn wait(
+    raw: NgNativeObject,
+    request: NgOperationRequest,
+    output: *mut NgOperationHandle,
+) -> u32 {
+    if raw.kind != NG_OBJECT_DELIVERY_TICKET {
+        return NG_STATUS_INVALID_BUFFER;
+    }
+    // SAFETY: This exact image allocates every issued delivery ticket with this private type.
+    let Some(ticket) = (unsafe { owned::borrow::<Shared<Ticket>>(raw.handle) }) else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
+    if request.key.generation != ticket.generation {
+        return NG_STATUS_RESOURCE_RETIRED;
+    }
+    let started = catch_unwind(AssertUnwindSafe(|| {
+        let admitted = ticket.clone();
+        // SAFETY: The original peer keeps its owner and exclusive output live through retain.
+        unsafe {
+            operation::start(
+                ticket.binding.handle(),
+                ticket.binding.budget(),
+                request,
+                output,
+                AcknowledgementMode::Direct,
+                move |input, cancel| async move {
+                    drop(input);
+                    let Some(pending) = admitted.original.lock().take() else {
+                        return Reply::status(NG_STATUS_RESOURCE_RETIRED);
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Reply::status(NG_STATUS_CANCELLED),
+                        result = tokio::time::timeout_at(admitted.deadline.into(), pending.wait()) => result,
+                    };
+                    let original = admitted.binding.budget();
+                    match result {
+                        Ok(Ok(receipt)) => confirmed(receipt),
+                        Ok(Err(error)) => completion_failure(error, original),
+                        Err(_) => Reply::status(NG_STATUS_EXPIRED),
+                    }
+                },
+            )
+        }
+    }));
+    started.unwrap_or(NG_STATUS_PLUGIN_FAILURE)
+}
+
+fn confirmed(receipt: DeliveryReceipt) -> Reply {
+    let confirmation = match receipt.confirmation {
+        DeliveryConfirmation::TransportFlushed => NG_DELIVERY_TRANSPORT_FLUSHED,
+        DeliveryConfirmation::BrokerAcknowledged => NG_DELIVERY_BROKER_ACKNOWLEDGED,
+        DeliveryConfirmation::AppliedLocally => NG_DELIVERY_APPLIED_LOCALLY,
+        DeliveryConfirmation::NotApplicable => NG_DELIVERY_NOT_APPLICABLE,
+    };
+    Reply::delivery_receipt(
+        NgDeliveryReceipt {
+            delivery_id: *receipt.delivery_id.as_bytes(),
+            confirmation,
+        }
+        .into(),
+    )
+}
+
+fn capacity_status(kind: io::ErrorKind) -> u32 {
+    match kind {
+        io::ErrorKind::OutOfMemory => NG_STATUS_RESOURCE_LIMIT,
+        io::ErrorKind::InvalidInput => NG_STATUS_DELIVERY_CAPACITY_INPUT,
+        _ => NG_STATUS_DELIVERY_CAPACITY_OTHER,
+    }
+}
+
+fn admission_failure(error: NorthwardError, original: &ByteBudget) -> Reply {
+    let status = match error {
+        NorthwardError::MemoryAdmission { kind } => return Reply::status(capacity_status(kind)),
+        NorthwardError::NotConnected => return Reply::status(NG_STATUS_DELIVERY_DISCONNECTED),
+        NorthwardError::Timeout { .. } => return Reply::status(NG_STATUS_EXPIRED),
+        NorthwardError::QueueFull => return Reply::status(NG_STATUS_BUSY),
+        NorthwardError::ConfigurationError { .. }
+        | NorthwardError::OperationNotSupported { .. }
+        | NorthwardError::AuthenticationFailed { .. } => NG_STATUS_CONFIGURATION,
+        NorthwardError::SerializationError { .. }
+        | NorthwardError::InvalidMessageFormat { .. }
+        | NorthwardError::ValidationFailed { .. } => NG_STATUS_DELIVERY_PAYLOAD,
+        _ => NG_STATUS_DELIVERY_TRANSIENT,
+    };
+    Reply::diagnostic(status, original, format_args!("{error}"))
+}
+
+fn completion_failure(error: DeliveryError, original: &ByteBudget) -> Reply {
+    let (status, diagnostic) = match error {
+        DeliveryError::ReceivingCapacity { kind } => return Reply::status(capacity_status(kind)),
+        DeliveryError::Disconnected => return Reply::status(NG_STATUS_DELIVERY_DISCONNECTED),
+        DeliveryError::TimedOut => return Reply::status(NG_STATUS_EXPIRED),
+        DeliveryError::Cancelled => return Reply::status(NG_STATUS_CANCELLED),
+        DeliveryError::Transient(detail) => (NG_STATUS_DELIVERY_TRANSIENT, detail),
+        DeliveryError::PayloadRejected(detail) => (NG_STATUS_DELIVERY_PAYLOAD, detail),
+        DeliveryError::ConfigurationRejected(detail) => (NG_STATUS_CONFIGURATION, detail),
+    };
+    Reply::diagnostic(status, original, format_args!("{diagnostic}"))
+}

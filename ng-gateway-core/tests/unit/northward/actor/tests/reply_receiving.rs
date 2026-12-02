@@ -1,17 +1,22 @@
 //! Pure reply receiving ownership; no control execution or Session is started.
 
 use super::*;
-use ng_gateway_models::json_copy;
+use ng_gateway_domain::json_copy;
+use ng_gateway_models::control::state::ControlOperationState;
+use ng_gateway_native::budget::HostBudgetProvider;
+use ng_gateway_runtime::admission::ByteLease as HostLease;
 use ng_gateway_sdk::{
-    control_operation::{ControlOperationState, ControlReceipt},
-    northward::model::WritePointResponseTarget,
+    control_operation::ControlReceipt, northward::model::WritePointResponseTarget,
 };
 use std::{alloc::Layout, io};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Receive actual typed graph, text and both Arc layers before constructing a native reply.
-fn received_reply(receiving: &Shared<DataLease>) -> TestResult<Arc<NorthwardData>> {
+fn received_reply(
+    receiving: &HostShared<HostDataLease>,
+    reply: Shared<DataLease>,
+) -> TestResult<Arc<NorthwardData>> {
     let labels = ["device", "value"]
         .into_iter()
         .try_fold(0usize, |total, text| {
@@ -50,24 +55,28 @@ fn received_reply(receiving: &Shared<DataLease>) -> TestResult<Arc<NorthwardData
         evidence: Some(evidence),
     };
     Ok(Arc::new(NorthwardData::WritePointResponse(
-        WritePointResponse::operation(target, receipt, Utc::now(), receiving.clone()),
+        WritePointResponse::operation(target, receipt, Utc::now(), reply),
     )))
+}
+
+fn host_receiving(original: &HostBudget) -> io::Result<HostShared<HostDataLease>> {
+    HostShared::try_new(original, || {
+        HostDataLease::from(HostLease::new(original.clone()))
+    })
 }
 
 /// Queueing and dequeueing retain the actual reply graph until its last immutable Arc retires.
 #[tokio::test]
 async fn real_event_queue_retains_received_reply_until_last_arc() -> TestResult {
-    let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let original = HostBudget::try_new(32 * 1024 * 1024)?;
     let (actor, _submitted, _state) = fixture(original.clone())?;
     // No actor start, plugin call, delivery task, registration or protocol is involved.
     actor
         .state
         .store(AppActorState::Running as u8, Ordering::Release);
     let baseline = original.used_bytes();
-    let receiving = Shared::try_new(&original, || {
-        DataLease::from(ByteLease::new(original.clone()))
-    })?;
-    let data = received_reply(&receiving)?;
+    let receiving = host_receiving(&original)?;
+    let data = received_reply(&receiving, actor.retain_control_reply(receiving.clone())?)?;
     let encoded = crate::northward::latest_delivery::encoded_size(data.as_ref(), 16 * 1024)?;
     assert!(
         receiving.bytes() > encoded,
@@ -98,16 +107,14 @@ async fn real_event_queue_retains_received_reply_until_last_arc() -> TestResult 
 /// Decode cannot mint a receipt and neither quota equality nor a mixed-domain wrapper can bypass admission.
 #[tokio::test]
 async fn event_admission_rejects_unowned_foreign_and_mixed_domain_replies() -> TestResult {
-    let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let original = HostBudget::try_new(32 * 1024 * 1024)?;
     let (actor, _submitted, _state) = fixture(original.clone())?;
     actor
         .state
         .store(AppActorState::Running as u8, Ordering::Release);
     let baseline = original.used_bytes();
-    let receiving = Shared::try_new(&original, || {
-        DataLease::from(ByteLease::new(original.clone()))
-    })?;
-    let source = received_reply(&receiving)?;
+    let receiving = host_receiving(&original)?;
+    let source = received_reply(&receiving, actor.retain_control_reply(receiving.clone())?)?;
     let bytes = serde_json::to_vec(source.as_ref())?;
     let decoded: NorthwardData = serde_json::from_slice(&bytes)?;
     assert!(
@@ -121,13 +128,28 @@ async fn event_admission_rejects_unowned_foreign_and_mixed_domain_replies() -> T
     drop(receiving);
     assert_eq!(original.used_bytes(), baseline);
 
-    let foreign = ByteBudget::try_new(original.limit())?;
+    let foreign = HostBudget::try_new(original.limit())?;
+    let sdk_foreign = HostBudgetProvider::retained_sdk(&foreign)?;
     let foreign_baseline = foreign.used_bytes();
     for mixed_control in [false, true] {
-        let control = if mixed_control { &original } else { &foreign };
-        let receiving =
-            Shared::try_new(control, || DataLease::from(ByteLease::new(foreign.clone())))?;
-        let data = received_reply(&receiving)?;
+        let control = if mixed_control {
+            &actor.reply_budget
+        } else {
+            &sdk_foreign
+        };
+        let receiving = host_receiving(&foreign)?;
+        assert!(matches!(
+            actor.retain_control_reply(receiving.clone()),
+            Err(NGError::DataAdmission)
+        ));
+        let reply = Shared::try_new(control, || {
+            (
+                DataLease::from(ByteLease::new(sdk_foreign.clone())),
+                receiving.clone(),
+            )
+        })?
+        .map(|owner| &owner.0);
+        let data = received_reply(&receiving, reply)?;
         assert!(matches!(
             actor.send_data(data).await,
             Err(NGError::DataAdmission)
@@ -143,14 +165,13 @@ async fn event_admission_rejects_unowned_foreign_and_mixed_domain_replies() -> T
 #[tokio::test]
 async fn received_actor_and_terminal_errors_keep_owner_display_and_retry_classification(
 ) -> TestResult {
-    let original = ByteBudget::try_new(32 * 1024 * 1024)?;
+    let original = HostBudget::try_new(32 * 1024 * 1024)?;
     let (actor, _submitted, _state) = fixture(original.clone())?;
     let baseline = original.used_bytes();
-    let receiving = Shared::try_new(&original, || {
-        DataLease::from(ByteLease::new(original.clone()))
-    })?;
+    let receiving = host_receiving(&original)?;
+    let reply = actor.retain_control_reply(receiving.clone())?;
     let error = actor
-        .send_data(received_reply(&receiving)?)
+        .send_data(received_reply(&receiving, reply)?)
         .await
         .err()
         .ok_or("unstarted actor accepted a reply")?;
@@ -168,8 +189,8 @@ async fn received_actor_and_terminal_errors_keep_owner_display_and_retry_classif
         "Write response target differs from the admitted request",
         "OPC UA pending write owner is poisoned",
     ] {
-        let receiving = Shared::try_new(&original, || {
-            DataLease::from(ByteLease::new(original.clone()))
+        let receiving = Shared::try_new(&actor.reply_budget, || {
+            DataLease::from(ByteLease::new(actor.reply_budget.clone()))
         })?;
         let text = receiving.format(format_args!("{message}"))?;
         let error =
@@ -214,8 +235,8 @@ async fn received_actor_and_terminal_errors_keep_owner_display_and_retry_classif
         assert_eq!(original.used_bytes(), before);
     }
 
-    let receiving = Shared::try_new(&original, || {
-        DataLease::from(ByteLease::new(original.clone()))
+    let receiving = Shared::try_new(&actor.reply_budget, || {
+        DataLease::from(ByteLease::new(actor.reply_budget.clone()))
     })?;
     let text = receiving.format(format_args!("retained fixed native failure"))?;
     let error = NorthwardError::ReceivedGatewayError(BackingOwner::new(text, receiving.clone()));

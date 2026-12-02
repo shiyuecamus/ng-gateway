@@ -6,9 +6,10 @@ use super::{
         transform::Transform,
     },
     transport::{noop::NoopSouthwardTransportMeter, SouthwardTransportMeter},
-    types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+    types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
     RuntimeChannel, RuntimeDevice, RuntimePoint,
 };
+use ng_gateway_models::value::data_type::DataType;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -127,9 +128,9 @@ pub struct Parameter {
 #[derive(Clone)]
 pub struct SouthwardInitContext {
     /// Exact original process domain for actual actor output and runtime storage.
-    pub allocation_budget: ng_gateway_runtime::admission::ByteBudget,
+    pub allocation_budget: crate::admission::ByteBudget,
     /// Host-global sample staging capacity shared by every channel and producer.
-    pub pending_ingress: ng_gateway_runtime::admission::ByteBudget,
+    pub pending_ingress: crate::admission::ByteBudget,
     /// Canonical compiled resources retain their host byte admission until native retirement.
     pub prepared: Option<super::preparation::Prepared>,
     /// Host-owned durable revocation knowledge; offline contexts fail closed.
@@ -156,7 +157,6 @@ impl SouthwardInitContext {
     /// Attach a disabled/no-op observability configuration.
     ///
     /// This is intended for tests and offline tools that do not run inside the gateway host.
-    #[inline]
     pub fn with_noop_observability(mut self) -> Self {
         self.transport_meter = Arc::new(NoopSouthwardTransportMeter);
         self.observer_factory = Arc::new(NoopObserverFactory);

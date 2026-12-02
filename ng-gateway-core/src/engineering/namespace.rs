@@ -2,12 +2,10 @@
 
 use super::{
     goose::{NamespaceOriginal, RelationshipEvidence},
-    input::NamespaceFacts,
     view::PageBudget,
 };
-use ng_engineering_iec61850::Documentary;
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::{
+use ng_engineering_iec61850::{nsd_input::NamespaceFacts, Documentary};
+use ng_gateway_domain::{
     domain::{
         engineering::AssetSource,
         engineering_goose::{
@@ -25,11 +23,12 @@ use ng_gateway_models::{
         },
         ied_contract::CapturedDeclarations,
     },
+    error::engineering::EngineeringError,
     settings::EngineeringSettings,
 };
-use ng_gateway_sdk::engineering::declarations::{Edition, StandardPart};
-use ng_gateway_sdk::engineering::namespaces::{
-    MappingPrimitive, NamespaceBasis, NamespaceRules, PresenceRules,
+use ng_gateway_sdk::engineering::{
+    declarations::{Edition, StandardPart},
+    namespaces::{MappingPrimitive, NamespaceBasis, NamespaceRules, PresenceRules},
 };
 use ng_proto_iec61850::{
     engineering::{
@@ -220,7 +219,7 @@ impl<'a> Planner<'a> {
                 ));
             }
             output.charge(
-                size_of::<ng_gateway_models::domain::engineering::AssetInfo>()
+                size_of::<ng_gateway_domain::domain::engineering::AssetInfo>()
                     + original.info.imported_by.len()
                     + 512,
             )?;
@@ -1369,14 +1368,33 @@ fn namespace_error(error: ng_proto_iec61850::nsd::Error) -> EngineeringError {
 
 #[cfg(test)]
 mod tests {
-    use super::{PageBudget, Projection};
-    use ng_gateway_error::engineering::EngineeringError;
-    use ng_proto_iec61850::{
-        engineering::namespace::{Limits as DeclarationLimits, Selection as DeclarationSelection},
-        nsd::set::{Limits as SetLimits, NamespaceSet},
+    use super::{
+        super::{goose::NamespaceOriginal, input::Source},
+        PageBudget, Projection,
+    };
+    use bytes::Bytes;
+    use ng_gateway_domain::{
+        domain::{
+            engineering::AssetInfo,
+            engineering_publication::EngineeringPublicationRecord,
+            ied_contract::{CapturedContract, CapturedDeclarations},
+        },
+        error::engineering::EngineeringError,
+        settings::EngineeringSettings,
+    };
+    use ng_gateway_sdk::engineering::{
+        declarations::{
+            DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
+        },
+        namespaces::NamespaceBasis,
+        AssetDigest, NsdRole,
     };
     use ng_proto_iec61850::{
         engineering::{
+            namespace::{
+                observation::{ReadEvidence, SelectionEvidence, State, TypeEvidence},
+                Limits as DeclarationLimits, Selection as DeclarationSelection,
+            },
             observation::{Fcd, Input, Limits},
             FunctionalConstraint, Model, PathComponent,
         },
@@ -1384,6 +1402,14 @@ mod tests {
         mms::{
             codec::{TypeComponent, TypeSpecification},
             data::{AccessError, AccessResult, Data},
+        },
+        nsd::{
+            namespace::{
+                effective::{Origin, State as Effective, Value},
+                observed::{Comparison, ComparisonUnknown, Field, Reference, Unknown},
+                Level,
+            },
+            set::{Limits as SetLimits, NamespaceSet},
         },
     };
     use serde_json::json;
@@ -1393,20 +1419,6 @@ mod tests {
     #[test]
     fn host_definition_default_retains_exact_original_context_without_manufacturing_a_read(
     ) -> Result<(), Box<dyn Error>> {
-        use super::super::{goose::NamespaceOriginal, input::Source};
-        use bytes::Bytes;
-        use ng_gateway_models::domain::engineering::AssetInfo;
-        use ng_gateway_sdk::engineering::NsdRole;
-        use ng_proto_iec61850::{
-            engineering::namespace::observation::{
-                ReadEvidence, SelectionEvidence, State, TypeEvidence,
-            },
-            nsd::namespace::{
-                effective::{Origin, State as Effective, Value},
-                observed::{Comparison, ComparisonUnknown, Field, Reference, Unknown},
-                Level,
-            },
-        };
         let original = |id: &str| {
             let bytes = format!(
                 r#"<NS xmlns="http://www.iec.ch/61850/2016/NSD" nsdVersion="2017" nsdRevision="B" nsdRelease="6" id="{id}" version="2007" revision="B" namespaceType="private"/>"#
@@ -1717,18 +1729,6 @@ mod tests {
     #[test]
     fn capture_time_71_declaration_scope_and_exact_edition_control_rule_applicability(
     ) -> Result<(), Box<dyn Error>> {
-        use ng_gateway_models::{
-            domain::{
-                engineering_publication::EngineeringPublicationRecord,
-                ied_contract::{CapturedContract, CapturedDeclarations},
-            },
-            settings::EngineeringSettings,
-        };
-        use ng_gateway_sdk::engineering::declarations::{
-            DocumentReference, DocumentRole, Edition, IedContract, PartDeclaration, StandardPart,
-        };
-        use ng_gateway_sdk::engineering::namespaces::NamespaceBasis;
-        use ng_gateway_sdk::engineering::AssetDigest;
         let declared = ng_proto_iec61850::scl::Document::parse(
             include_bytes!(
                 "../../../ng-gateway-protocols/iec61850/tests/fixtures/scl/engineering.scd"

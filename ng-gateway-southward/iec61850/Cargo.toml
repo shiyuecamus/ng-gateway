@@ -9,8 +9,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-ng-gateway-runtime = { workspace = true }
-ng-gateway-sdk = "=0.0.0-boot"
+ng-gateway-models.workspace = true
+ng-gateway-sdk = "=0.2.0"
 ng-proto-iec61850 = { path = "../../ng-gateway-protocols/iec61850" }
 ng-engineering-iec61850 = { path = "../../ng-gateway-engineering/iec61850" }
 async-trait = "0.1.92"
@@ -50,3 +50,6 @@ uuid = "1.28.0"
 tempfile.workspace = true
 rcgen.workspace = true
 time = "0.3.55"
+
+[dev-dependencies.ng-gateway-error]
+workspace = true

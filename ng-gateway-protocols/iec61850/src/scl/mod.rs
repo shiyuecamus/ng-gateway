@@ -13,6 +13,7 @@
 mod bindings;
 mod cardinality;
 mod compile;
+pub mod encoding;
 pub mod error;
 pub mod schema;
 mod templates;
@@ -31,6 +32,18 @@ pub enum Profile {
     Edition2_1,
     /// Version 2007, revision C, release 5.
     Edition2_2,
+}
+
+impl Profile {
+    /// The committed source profile identifier for this exact schema.
+    pub const fn identifier(self) -> &'static str {
+        match self {
+            Self::Edition1 => "2003",
+            Self::Edition2 => "2007B",
+            Self::Edition2_1 => "2007B4",
+            Self::Edition2_2 => "2007C5",
+        }
+    }
 }
 
 impl TryFrom<&xml::Node<'_>> for Profile {

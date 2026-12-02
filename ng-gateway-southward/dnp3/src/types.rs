@@ -1,7 +1,8 @@
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     southward::{
         model::ConnectionPolicy,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     transform::Transform,
@@ -512,7 +513,7 @@ pub struct Dnp3ChannelConfig {
     pub integrity_scan_interval_ms: u64,
 
     /// Event (Class 1/2/3) scan interval (ms).
-    #[serde(default = "Dnp3ChannelConfig::default_event_scan_interval_ms")]
+    #[serde(default = "Dnp3ChannelConfig::default_event_scan_ms")]
     pub event_scan_interval_ms: u64,
     /// Maximum configured point projections in one immutable topology.
     #[serde(default = "Dnp3ChannelConfig::default_points")]
@@ -612,7 +613,7 @@ impl Dnp3ChannelConfig {
     fn default_integrity_scan_ms() -> u64 {
         20_000
     }
-    fn default_event_scan_interval_ms() -> u64 {
+    fn default_event_scan_ms() -> u64 {
         1_000
     }
 }

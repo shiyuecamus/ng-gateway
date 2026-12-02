@@ -1,41 +1,30 @@
 //! Enforce original Rust definition paths across first-party workspace packages.
 
-use crate::protocol_boundary::Metadata;
+use crate::architecture::{authored, workspace::Workspace};
 use anyhow::{ensure, Context, Result};
 use std::{fs, path::Path};
-use syn::{visit::Visit, ItemUse, Visibility};
 
-/// Reject public and restricted re-exports in any authored production Rust module.
-pub(super) fn check(root: &Path) -> Result<()> {
-    let metadata = Metadata::workspace(root)?;
+/// Read the legacy physical source and SDK export checks from the selected Cargo workspace.
+pub(crate) fn inspect(metadata: &Workspace) -> Result<usize> {
     let mut inspected = 0;
-    for source in metadata.owned_rust_sources() {
-        visit(&source, &mut inspected)?;
+    for member in metadata.first_party() {
+        let source = member.root().join("src");
+        if source.is_dir() {
+            visit(&source, &mut inspected)?;
+        }
     }
     ensure!(inspected > 0, "No first-party Rust sources were inspected");
-    println!("First-party public paths verified: {inspected} Rust files");
-    Ok(())
-}
-
-/// Record a public forwarding import from the Rust syntax tree.
-#[derive(Default)]
-struct PublicImports {
-    found: bool,
-}
-impl<'ast> Visit<'ast> for PublicImports {
-    fn visit_item_use(&mut self, item: &'ast ItemUse) {
-        self.found |= !matches!(item.vis, Visibility::Inherited);
-    }
+    Ok(inspected)
 }
 
 /// Inspect the real module and existing macro path restrictions with file context.
 fn check_source(source: &str, path: &Path) -> Result<()> {
-    let file =
-        syn::parse_file(source).with_context(|| format!("Invalid Rust in {}", path.display()))?;
-    let mut imports = PublicImports::default();
-    imports.visit_file(&file);
+    let findings =
+        authored::inspect_imports(source).with_context(|| format!("Inspect {}", path.display()))?;
     ensure!(
-        !imports.found,
+        findings
+            .iter()
+            .all(|finding| finding.rule_id != authored::FORWARDING_IMPORT),
         "Public forwarding import in {}",
         path.display()
     );

@@ -4,8 +4,8 @@
 //! module covers native typed-error text and the original DbErr String copy.
 //! Third-party control layouts and allocator usable sizes are not claimed here.
 
-use ng_gateway_error::{web::WebError, WebResult};
-use ng_gateway_repository::app::read::AppRow;
+use crate::response::{error::WebError, WebResult};
+use ng_gateway_domain::ports::app_read::AppRowView;
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::{northward::model::QueuePolicy, retry::RetryPolicy};
 use serde::de::DeserializeOwned;
@@ -38,13 +38,9 @@ const VALIDATION_MESSAGES: [&str; 5] = [
     "invalid latest-state delivery budget: positive limits, at least two delivery slots, and in-flight payloads within the byte budget are required",
 ];
 
-/// Checked byte addition fails closed before any corresponding allocation.
-fn add(left: usize, right: usize) -> Option<usize> {
-    left.checked_add(right)
-}
 /// Pinned std String growth/shrink peak with old and replacement backing alive.
 fn text_peak(length: usize) -> Option<usize> {
-    add(length, length.checked_mul(2)?.max(8))
+    length.checked_add(length.checked_mul(2)?.max(8))
 }
 /// Decimal usize width without materializing a diagnostic beforehand.
 fn digits(mut value: usize) -> usize {
@@ -57,10 +53,13 @@ fn digits(mut value: usize) -> usize {
 }
 /// Largest native message for only RetryPolicy and QueuePolicy from a Value.
 fn error_length(input_bytes: usize) -> Option<usize> {
-    let debug = add(input_bytes.checked_mul(6)?, 2)?;
-    let string = add("string ".len(), debug)?;
+    let debug = input_bytes.checked_mul(6)?.checked_add(2)?;
+    let string = "string ".len().checked_add(debug)?;
     // serde_json 1.0.154 uses the actual locked zmij 1.0.23 Buffer of24 bytes.
-    let floating = add("floating point `".len(), 24)?.checked_add("`".len())?;
+    let floating = "floating point `"
+        .len()
+        .checked_add(24)?
+        .checked_add("`".len())?;
     let unexpected = [
         string,
         floating,
@@ -85,24 +84,29 @@ fn error_length(input_bytes: usize) -> Option<usize> {
     .into_iter()
     .map(str::len)
     .max()?;
-    let invalid = add("invalid value: ".len(), unexpected)?
+    let invalid = "invalid value: "
+        .len()
+        .checked_add(unexpected)?
         .checked_add(", expected ".len())?
         .checked_add(expected)?;
     // serde_core OneOf uses backticks around each field and comma-space joins.
     let names = RETRY_FIELDS
         .iter()
-        .try_fold(0usize, |total, field| add(total, field.len()))?;
-    let one_of = add("one of ".len(), names)?
+        .try_fold(0usize, |total, field| total.checked_add(field.len()))?;
+    let one_of = "one of "
+        .len()
+        .checked_add(names)?
         .checked_add(RETRY_FIELDS.len().checked_mul(2)?)?
         .checked_add((RETRY_FIELDS.len() - 1).checked_mul(", ".len())?)?;
-    let unknown = add("unknown field `".len(), input_bytes)?
+    let unknown = "unknown field `"
+        .len()
+        .checked_add(input_bytes)?
         .checked_add("`, expected ".len())?
         .checked_add(one_of)?;
-    let missing = add(
-        "missing field `".len(),
-        QUEUE_REQUIRED.into_iter().map(str::len).max()?,
-    )?
-    .checked_add("`".len())?;
+    let missing = "missing field `"
+        .len()
+        .checked_add(QUEUE_REQUIRED.into_iter().map(str::len).max()?)?
+        .checked_add("`".len())?;
     let sequence_expected = [
         "struct RetryPolicy with 6 elements",
         "struct QueuePolicy with 15 elements",
@@ -111,11 +115,15 @@ fn error_length(input_bytes: usize) -> Option<usize> {
     .into_iter()
     .map(str::len)
     .max()?;
-    let sequence = add("invalid length ".len(), digits(input_bytes))?
+    let sequence = "invalid length "
+        .len()
+        .checked_add(digits(input_bytes))?
         .checked_add(", expected ".len())?
         .checked_add(sequence_expected)?;
-    let repr =
-        add("invalid value: ".len(), "-32768".len())?.checked_add(", expected 0 or 1".len())?;
+    let repr = "invalid value: "
+        .len()
+        .checked_add("-32768".len())?
+        .checked_add(", expected 0 or 1".len())?;
     [invalid, unknown, missing, sequence, repr]
         .into_iter()
         .max()
@@ -123,7 +131,8 @@ fn error_length(input_bytes: usize) -> Option<usize> {
 
 /// Preserve owned from_value semantics: duplicate keys have already collapsed,
 /// sequence representations remain valid, and native errors have no source position.
-fn decode<T: DeserializeOwned + Copy>(
+pub(super) fn decode<T: DeserializeOwned + Copy>(
+    row: &dyn AppRowView,
     value: Value,
     input_bytes: usize,
     receiving: &Shared<DataLease>,
@@ -131,11 +140,9 @@ fn decode<T: DeserializeOwned + Copy>(
     let error_bytes = error_length(input_bytes).ok_or(WebError::TooManyRequests)?;
     // Error's boxed message coexists with the entire second String growth in
     // error.to_string(); the caller independently retains the consumed Value lease.
-    let peak = add(
-        error_bytes,
-        text_peak(error_bytes).ok_or(WebError::TooManyRequests)?,
-    )
-    .ok_or(WebError::TooManyRequests)?;
+    let peak = error_bytes
+        .checked_add(text_peak(error_bytes).ok_or(WebError::TooManyRequests)?)
+        .ok_or(WebError::TooManyRequests)?;
     let mut working = receiving
         .budget()
         .reserve(peak)
@@ -146,29 +153,14 @@ fn decode<T: DeserializeOwned + Copy>(
             receiving
                 .merge(&mut working)
                 .map_err(|_| WebError::TooManyRequests)?;
-            Err(AppRow::policy_error(error.to_string()).into())
+            Err(row.policy_error(error).into())
         }
     }
 }
 
-/// Decode the first stored policy without running its semantic validation early.
-pub(super) fn retry(
-    value: Value,
-    bytes: usize,
-    receiving: &Shared<DataLease>,
-) -> WebResult<RetryPolicy> {
-    decode(value, bytes, receiving)
-}
-/// Decode the second stored policy before either semantic validation runs.
-pub(super) fn queue(
-    value: Value,
-    bytes: usize,
-    receiving: &Shared<DataLease>,
-) -> WebResult<QueuePolicy> {
-    decode(value, bytes, receiving)
-}
 /// Preserve retry-then-queue validation after both original typed decodes complete.
 pub(super) fn validate(
+    row: &dyn AppRowView,
     retry: &RetryPolicy,
     queue: &QueuePolicy,
     receiving: &Shared<DataLease>,
@@ -176,8 +168,8 @@ pub(super) fn validate(
     let peak = VALIDATION_MESSAGES
         .into_iter()
         .try_fold(0usize, |largest, message| {
-            let displayed = add("Configuration error: ".len(), message.len())?;
-            let peak = add(message.len(), text_peak(displayed)?)?;
+            let displayed = "Configuration error: ".len().checked_add(message.len())?;
+            let peak = message.len().checked_add(text_peak(displayed)?)?;
             Some(largest.max(peak))
         })
         .ok_or(WebError::TooManyRequests)?;
@@ -189,13 +181,13 @@ pub(super) fn validate(
         receiving
             .merge(&mut working)
             .map_err(|_| WebError::TooManyRequests)?;
-        return Err(AppRow::validation_error(error.to_string()).into());
+        return Err(row.validation_error(error.to_string()).into());
     }
     if let Err(error) = queue.validate() {
         receiving
             .merge(&mut working)
             .map_err(|_| WebError::TooManyRequests)?;
-        return Err(AppRow::validation_error(error.to_string()).into());
+        return Err(row.validation_error(error.to_string()).into());
     }
     Ok(())
 }

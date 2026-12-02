@@ -113,7 +113,7 @@ impl ObjectClass {
             11 => Self::OperatorStation,
             12 => Self::DataExchange,
             13 => Self::AccessControlList,
-            _ => return Err(invalid("unsupported basic object class")),
+            _ => return Err(ProtocolError::InvalidMms("unsupported basic object class")),
         })
     }
 }
@@ -294,12 +294,6 @@ pub enum Pdu<'a> {
     Reject(Reject),
     Unconfirmed(InformationReport<'a>),
 }
-fn invalid(reason: &'static str) -> ProtocolError {
-    ProtocolError::InvalidMms(reason)
-}
-fn unsupported(kind: &'static str, tag: u32) -> ProtocolError {
-    ProtocolError::UnsupportedMms { kind, tag }
-}
 fn limit(count: usize, max: usize, resource: &'static str) -> Result<(), ProtocolError> {
     if count > max {
         Err(ProtocolError::LimitExceeded {
@@ -311,10 +305,12 @@ fn limit(count: usize, max: usize, resource: &'static str) -> Result<(), Protoco
     }
 }
 fn integer_u32(el: &Element<'_>) -> Result<u32, ProtocolError> {
-    u32::try_from(el.unsigned_u64()?).map_err(|_| invalid("integer exceeds Unsigned32"))
+    u32::try_from(el.unsigned_u64()?)
+        .map_err(|_| ProtocolError::InvalidMms("integer exceeds Unsigned32"))
 }
 fn integer_u8(el: &Element<'_>) -> Result<u8, ProtocolError> {
-    u8::try_from(el.unsigned_u64()?).map_err(|_| invalid("integer exceeds Unsigned8"))
+    u8::try_from(el.unsigned_u64()?)
+        .map_err(|_| ProtocolError::InvalidMms("integer exceeds Unsigned8"))
 }
 pub(super) fn identifier<'a>(
     el: &Element<'a>,
@@ -323,13 +319,15 @@ pub(super) fn identifier<'a>(
 ) -> Result<Cow<'a, str>, ProtocolError> {
     let name = data::text(el, false, limits.max_identifier_bytes, budget)?;
     if name.is_empty() {
-        return Err(invalid("empty MMS identifier"));
+        return Err(ProtocolError::InvalidMms("empty MMS identifier"));
     }
     Ok(name)
 }
 fn null(el: &Element<'_>) -> Result<(), ProtocolError> {
     if el.tag.constructed || !el.primitive()?.is_empty() {
-        Err(invalid("NULL must have empty primitive contents"))
+        Err(ProtocolError::InvalidMms(
+            "NULL must have empty primitive contents",
+        ))
     } else {
         Ok(())
     }
@@ -341,7 +339,7 @@ fn object_name<'a>(
 ) -> Result<ObjectName<'a>, ProtocolError> {
     budget.work(1)?;
     if el.tag.class != Class::Context {
-        return Err(invalid("ObjectName tag class"));
+        return Err(ProtocolError::InvalidMms("ObjectName tag class"));
     }
     match el.tag.number {
         0 => Ok(ObjectName::Vmd(identifier(&el, limits, budget)?)),
@@ -349,22 +347,28 @@ fn object_name<'a>(
         1 => {
             let fields = children(el, context(1, true))?;
             let mut fields = fields.into_iter();
-            let domain = fields.next().ok_or(invalid("missing domain identifier"))?;
-            let item = fields.next().ok_or(invalid("missing item identifier"))?;
+            let domain = fields
+                .next()
+                .ok_or(ProtocolError::InvalidMms("missing domain identifier"))?;
+            let item = fields
+                .next()
+                .ok_or(ProtocolError::InvalidMms("missing item identifier"))?;
             if domain.tag.class != Class::Universal
                 || domain.tag.number != 26
                 || item.tag.class != Class::Universal
                 || item.tag.number != 26
                 || fields.next().is_some()
             {
-                return Err(invalid("domain-specific ObjectName fields"));
+                return Err(ProtocolError::InvalidMms(
+                    "domain-specific ObjectName fields",
+                ));
             }
             Ok(ObjectName::Domain {
                 domain: identifier(&domain, limits, budget)?,
                 item: identifier(&item, limits, budget)?,
             })
         }
-        tag => Err(unsupported("ObjectName", tag)),
+        tag => Err(ProtocolError::unsupported_mms("ObjectName", tag)),
     }
 }
 fn variable_list<'a>(
@@ -373,12 +377,15 @@ fn variable_list<'a>(
     budget: &mut DecodeBudget,
 ) -> Result<Vec<VariableDefinition<'a>>, ProtocolError> {
     if el.tag != context(0, true) {
-        return Err(unsupported("VariableAccessSpecification", el.tag.number));
+        return Err(ProtocolError::unsupported_mms(
+            "VariableAccessSpecification",
+            el.tag.number,
+        ));
     }
     let variables = children(el, context(0, true))?;
     limit(variables.len(), limits.max_variables, "MMS variable list")?;
     if variables.is_empty() {
-        return Err(invalid("empty named-variable list"));
+        return Err(ProtocolError::InvalidMms("empty named-variable list"));
     }
     let mut result = budget.vector(variables.len())?;
     for variable in variables {
@@ -394,9 +401,14 @@ fn variable_definition<'a>(
     let parts = children(element, universal(16, true))?;
     budget.work(parts.len())?;
     let mut parts = parts.into_iter();
-    let name = parts.next().ok_or(invalid("empty VariableDef"))?;
+    let name = parts
+        .next()
+        .ok_or(ProtocolError::InvalidMms("empty VariableDef"))?;
     if name.tag != context(0, true) {
-        return Err(unsupported("VariableSpecification", name.tag.number));
+        return Err(ProtocolError::unsupported_mms(
+            "VariableSpecification",
+            name.tag.number,
+        ));
     }
     let alternate_access = if let Some(extra) = parts.next() {
         Some(AlternateAccess::decode(
@@ -410,7 +422,7 @@ fn variable_definition<'a>(
         None
     };
     if parts.next().is_some() {
-        return Err(invalid("extra VariableDef fields"));
+        return Err(ProtocolError::InvalidMms("extra VariableDef fields"));
     }
     Ok(VariableDefinition {
         name: object_name(explicit(name)?, limits, budget)?,
@@ -429,7 +441,10 @@ fn variable_access<'a>(
         tag if tag == context(1, true) => {
             object_name(explicit(element)?, limits, budget).map(VariableAccess::Named)
         }
-        tag => Err(unsupported("VariableAccessSpecification", tag.number)),
+        tag => Err(ProtocolError::unsupported_mms(
+            "VariableAccessSpecification",
+            tag.number,
+        )),
     }
 }
 fn access_results<'a>(
@@ -462,7 +477,9 @@ pub fn decode_element<'a>(
     budget: &mut DecodeBudget,
 ) -> Result<Pdu<'a>, ProtocolError> {
     if root.tag.class != Class::Context || !root.tag.constructed {
-        return Err(invalid("MMS PDU must be context-specific constructed"));
+        return Err(ProtocolError::InvalidMms(
+            "MMS PDU must be context-specific constructed",
+        ));
     }
     let number = root.tag.number;
     if matches!(number, 8 | 9) {
@@ -481,25 +498,31 @@ pub fn decode_element<'a>(
         return unconfirmed(root, limits, budget).map(Pdu::Unconfirmed);
     }
     if !matches!(number, 0 | 1) {
-        return Err(unsupported("PDU", number));
+        return Err(ProtocolError::unsupported_mms("PDU", number));
     }
     let fields = children(root, context(number, true))?;
     budget.work(fields.len())?;
     let mut fields = fields.into_iter();
-    let invoke = fields.next().ok_or(invalid("missing invoke identifier"))?;
+    let invoke = fields
+        .next()
+        .ok_or(ProtocolError::InvalidMms("missing invoke identifier"))?;
     if invoke.tag != universal(2, false) {
-        return Err(invalid("invoke identifier must be universal INTEGER"));
+        return Err(ProtocolError::InvalidMms(
+            "invoke identifier must be universal INTEGER",
+        ));
     }
     let invoke_id = integer_u32(&invoke)?;
-    let service = fields.next().ok_or(invalid("missing confirmed service"))?;
+    let service = fields
+        .next()
+        .ok_or(ProtocolError::InvalidMms("missing confirmed service"))?;
     if let Some(extra) = fields.next() {
-        return Err(unsupported(
+        return Err(ProtocolError::unsupported_mms(
             "confirmed modifier or companion detail",
             extra.tag.number,
         ));
     }
     if service.tag.class != Class::Context {
-        return Err(unsupported(
+        return Err(ProtocolError::unsupported_mms(
             "confirmed modifier or service",
             service.tag.number,
         ));
@@ -532,14 +555,17 @@ fn decode_request<'a>(
             let mut continue_after = None;
             for field in fields {
                 if field.tag.class != Class::Context {
-                    return Err(invalid("GetNameList field class"));
+                    return Err(ProtocolError::InvalidMms("GetNameList field class"));
                 }
                 ordered(&mut previous, field.tag.number)?;
                 match field.tag.number {
                     0 => {
                         let basic = explicit(field)?;
                         if basic.tag != context(0, false) {
-                            return Err(unsupported("extended object class", basic.tag.number));
+                            return Err(ProtocolError::unsupported_mms(
+                                "extended object class",
+                                basic.tag.number,
+                            ));
                         }
                         class = Some(ObjectClass::from_code(basic.integer_i128()?)?);
                     }
@@ -557,16 +583,16 @@ fn decode_request<'a>(
                             tag if tag.class == Class::Context && tag.number == 1 => {
                                 ObjectScope::Domain(identifier(&choice, limits, budget)?)
                             }
-                            _ => return Err(invalid("GetNameList scope")),
+                            _ => return Err(ProtocolError::InvalidMms("GetNameList scope")),
                         });
                     }
                     2 => continue_after = Some(identifier(&field, limits, budget)?),
-                    tag => return Err(unsupported("GetNameList field", tag)),
+                    tag => return Err(ProtocolError::unsupported_mms("GetNameList field", tag)),
                 }
             }
             Ok(Request::GetNameList {
-                class: class.ok_or(invalid("missing object class"))?,
-                scope: scope.ok_or(invalid("missing object scope"))?,
+                class: class.ok_or(ProtocolError::InvalidMms("missing object class"))?,
+                scope: scope.ok_or(ProtocolError::InvalidMms("missing object scope"))?,
                 continue_after,
             })
         }
@@ -578,18 +604,20 @@ fn decode_request<'a>(
             let mut access = None;
             for field in fields {
                 if field.tag.class != Class::Context {
-                    return Err(invalid("Read field class"));
+                    return Err(ProtocolError::InvalidMms("Read field class"));
                 }
                 ordered(&mut previous, field.tag.number)?;
                 match field.tag.number {
                     0 => specification_with_result = field.boolean()?,
                     1 => access = Some(variable_access(explicit(field)?, limits, budget)?),
-                    tag => return Err(unsupported("Read field", tag)),
+                    tag => return Err(ProtocolError::unsupported_mms("Read field", tag)),
                 }
             }
             Ok(Request::Read {
                 specification_with_result,
-                access: access.ok_or(invalid("missing Read variable specification"))?,
+                access: access.ok_or(ProtocolError::InvalidMms(
+                    "missing Read variable specification",
+                ))?,
             })
         }
         5 => {
@@ -599,18 +627,20 @@ fn decode_request<'a>(
             let access = variable_access(
                 fields
                     .next()
-                    .ok_or(invalid("missing Write variable access"))?,
+                    .ok_or(ProtocolError::InvalidMms("missing Write variable access"))?,
                 limits,
                 budget,
             )?;
-            let values = fields.next().ok_or(invalid("missing Write data list"))?;
+            let values = fields
+                .next()
+                .ok_or(ProtocolError::InvalidMms("missing Write data list"))?;
             if fields.next().is_some() {
-                return Err(invalid("extra Write request field"));
+                return Err(ProtocolError::InvalidMms("extra Write request field"));
             }
             let elements = children(values, context(0, true))?;
             limit(elements.len(), limits.max_variables, "MMS Write values")?;
             if elements.is_empty() {
-                return Err(invalid("empty Write data list"));
+                return Err(ProtocolError::InvalidMms("empty Write data list"));
             }
             let mut values = budget.vector(elements.len())?;
             for element in elements {
@@ -618,7 +648,9 @@ fn decode_request<'a>(
             }
             if let VariableAccess::Explicit(variables) = &access {
                 if variables.len() != values.len() {
-                    return Err(invalid("Write variable/data count mismatch"));
+                    return Err(ProtocolError::InvalidMms(
+                        "Write variable/data count mismatch",
+                    ));
                 }
             }
             Ok(Request::Write { access, values })
@@ -626,7 +658,7 @@ fn decode_request<'a>(
         6 => {
             let choice = explicit(service)?;
             if choice.tag != context(0, true) {
-                return Err(unsupported(
+                return Err(ProtocolError::unsupported_mms(
                     "GetVariableAccessAttributes choice",
                     choice.tag.number,
                 ));
@@ -647,7 +679,10 @@ fn decode_request<'a>(
             limits,
             budget,
         )?)),
-        tag => Err(unsupported("confirmed request service", tag)),
+        tag => Err(ProtocolError::unsupported_mms(
+            "confirmed request service",
+            tag,
+        )),
     }
 }
 fn decode_response<'a>(
@@ -657,7 +692,10 @@ fn decode_response<'a>(
 ) -> Result<Response<'a>, ProtocolError> {
     let number = service.tag.number;
     if !matches!(number, 1 | 4 | 5 | 6 | 12 | 15) {
-        return Err(unsupported("confirmed response service", number));
+        return Err(ProtocolError::unsupported_mms(
+            "confirmed response service",
+            number,
+        ));
     }
     let fields = children(service, context(number, true))?;
     budget.work(fields.len())?;
@@ -668,7 +706,9 @@ fn decode_response<'a>(
             let mut more_follows = true;
             for field in fields {
                 if field.tag.class != Class::Context {
-                    return Err(invalid("GetNameList response field class"));
+                    return Err(ProtocolError::InvalidMms(
+                        "GetNameList response field class",
+                    ));
                 }
                 ordered(&mut previous, field.tag.number)?;
                 match field.tag.number {
@@ -678,18 +718,25 @@ fn decode_response<'a>(
                         let mut parsed = budget.vector(elements.len())?;
                         for name in elements {
                             if name.tag.class != Class::Universal || name.tag.number != 26 {
-                                return Err(invalid("returned Identifier tag"));
+                                return Err(ProtocolError::InvalidMms("returned Identifier tag"));
                             }
                             parsed.push(identifier(&name, limits, budget)?);
                         }
                         names = Some(parsed);
                     }
                     1 => more_follows = field.boolean()?,
-                    tag => return Err(unsupported("GetNameList response field", tag)),
+                    tag => {
+                        return Err(ProtocolError::unsupported_mms(
+                            "GetNameList response field",
+                            tag,
+                        ))
+                    }
                 }
             }
             Ok(Response::GetNameList {
-                names: names.ok_or(invalid("missing returned identifier list"))?,
+                names: names.ok_or(ProtocolError::InvalidMms(
+                    "missing returned identifier list",
+                ))?,
                 more_follows,
             })
         }
@@ -698,7 +745,7 @@ fn decode_response<'a>(
             let mut results = None;
             for field in fields {
                 if field.tag.class != Class::Context {
-                    return Err(invalid("Read response field class"));
+                    return Err(ProtocolError::InvalidMms("Read response field class"));
                 }
                 ordered(&mut previous, field.tag.number)?;
                 match field.tag.number {
@@ -712,18 +759,19 @@ fn decode_response<'a>(
                             budget,
                         )?)
                     }
-                    tag => return Err(unsupported("Read response field", tag)),
+                    tag => return Err(ProtocolError::unsupported_mms("Read response field", tag)),
                 }
             }
             Ok(Response::Read {
                 access,
-                results: results.ok_or(invalid("missing Read access result list"))?,
+                results: results
+                    .ok_or(ProtocolError::InvalidMms("missing Read access result list"))?,
             })
         }
         5 => {
             limit(fields.len(), limits.max_variables, "MMS Write results")?;
             if fields.is_empty() {
-                return Err(invalid("empty Write result list"));
+                return Err(ProtocolError::InvalidMms("empty Write result list"));
             }
             let mut results = budget.vector(fields.len())?;
             for field in fields {
@@ -735,7 +783,7 @@ fn decode_response<'a>(
                         null(&field)?;
                         WriteResult::Success
                     }
-                    tag => return Err(unsupported("Write result", tag.number)),
+                    tag => return Err(ProtocolError::unsupported_mms("Write result", tag.number)),
                 });
             }
             Ok(Response::Write { results })
@@ -745,23 +793,36 @@ fn decode_response<'a>(
             let mut specification = None;
             for field in fields {
                 if field.tag.class != Class::Context {
-                    return Err(invalid("GetVariableAccessAttributes response field class"));
+                    return Err(ProtocolError::InvalidMms(
+                        "GetVariableAccessAttributes response field class",
+                    ));
                 }
                 ordered(&mut previous, field.tag.number)?;
                 match field.tag.number {
                     0 => deletable = Some(field.boolean()?),
-                    1 => return Err(unsupported("variable attributes address", 1)),
+                    1 => {
+                        return Err(ProtocolError::unsupported_mms(
+                            "variable attributes address",
+                            1,
+                        ))
+                    }
                     2 => {
                         specification =
                             Some(type_specification(explicit(field)?, limits, budget, 1)?)
                     }
-                    tag => return Err(unsupported("variable attributes field", tag)),
+                    tag => {
+                        return Err(ProtocolError::unsupported_mms(
+                            "variable attributes field",
+                            tag,
+                        ))
+                    }
                 }
             }
             Ok(Response::GetVariableAccessAttributes {
-                deletable: deletable.ok_or(invalid("missing mmsDeletable"))?,
-                specification: specification
-                    .ok_or(invalid("missing variable type specification"))?,
+                deletable: deletable.ok_or(ProtocolError::InvalidMms("missing mmsDeletable"))?,
+                specification: specification.ok_or(ProtocolError::InvalidMms(
+                    "missing variable type specification",
+                ))?,
             })
         }
         15 => {
@@ -770,15 +831,17 @@ fn decode_response<'a>(
             let mut fields = fields.into_iter();
             let deletable = fields
                 .next()
-                .ok_or(invalid("missing named-type mmsDeletable"))?;
+                .ok_or(ProtocolError::InvalidMms("missing named-type mmsDeletable"))?;
             if deletable.tag != context(0, false) {
-                return Err(invalid("named-type mmsDeletable field"));
+                return Err(ProtocolError::InvalidMms("named-type mmsDeletable field"));
             }
-            let specification = fields
-                .next()
-                .ok_or(invalid("missing named type specification"))?;
+            let specification = fields.next().ok_or(ProtocolError::InvalidMms(
+                "missing named type specification",
+            ))?;
             if fields.next().is_some() {
-                return Err(invalid("unsupported named-type attribute extension"));
+                return Err(ProtocolError::InvalidMms(
+                    "unsupported named-type attribute extension",
+                ));
             }
             Ok(Response::GetNamedTypeAttributes {
                 deletable: deletable.boolean()?,
@@ -790,7 +853,9 @@ fn decode_response<'a>(
             let mut variables = None;
             for field in fields {
                 if field.tag.class != Class::Context {
-                    return Err(invalid("named-list attributes field class"));
+                    return Err(ProtocolError::InvalidMms(
+                        "named-list attributes field class",
+                    ));
                 }
                 ordered(&mut previous, field.tag.number)?;
                 match field.tag.number {
@@ -808,15 +873,26 @@ fn decode_response<'a>(
                         }
                         variables = Some(parsed);
                     }
-                    tag => return Err(unsupported("named-list attributes field", tag)),
+                    tag => {
+                        return Err(ProtocolError::unsupported_mms(
+                            "named-list attributes field",
+                            tag,
+                        ))
+                    }
                 }
             }
             Ok(Response::GetNamedVariableListAttributes {
-                deletable: deletable.ok_or(invalid("missing named-list deletable flag"))?,
-                variables: variables.ok_or(invalid("missing named-list members"))?,
+                deletable: deletable.ok_or(ProtocolError::InvalidMms(
+                    "missing named-list deletable flag",
+                ))?,
+                variables: variables
+                    .ok_or(ProtocolError::InvalidMms("missing named-list members"))?,
             })
         }
-        tag => Err(unsupported("confirmed response service", tag)),
+        tag => Err(ProtocolError::unsupported_mms(
+            "confirmed response service",
+            tag,
+        )),
     }
 }
 fn unconfirmed<'a>(
@@ -829,34 +905,39 @@ fn unconfirmed<'a>(
     let mut fields = fields.into_iter();
     let service = fields
         .next()
-        .ok_or(invalid("missing unconfirmed service"))?;
+        .ok_or(ProtocolError::InvalidMms("missing unconfirmed service"))?;
     if fields.next().is_some() || service.tag != context(0, true) {
-        return Err(unsupported("unconfirmed service", service.tag.number));
+        return Err(ProtocolError::unsupported_mms(
+            "unconfirmed service",
+            service.tag.number,
+        ));
     }
     let fields = children(service, context(0, true))?;
     budget.work(fields.len())?;
     let mut fields = fields.into_iter();
     let access = variable_access(
-        fields
-            .next()
-            .ok_or(invalid("missing InformationReport variable access"))?,
+        fields.next().ok_or(ProtocolError::InvalidMms(
+            "missing InformationReport variable access",
+        ))?,
         limits,
         budget,
     )?;
     let results = access_results(
-        fields
-            .next()
-            .ok_or(invalid("missing InformationReport results"))?,
+        fields.next().ok_or(ProtocolError::InvalidMms(
+            "missing InformationReport results",
+        ))?,
         context(0, true),
         limits,
         limits.max_report_results,
         budget,
     )?;
     if results.is_empty() {
-        return Err(invalid("empty InformationReport result list"));
+        return Err(ProtocolError::InvalidMms(
+            "empty InformationReport result list",
+        ));
     }
     if fields.next().is_some() {
-        return Err(invalid("extra InformationReport field"));
+        return Err(ProtocolError::InvalidMms("extra InformationReport field"));
     }
     Ok(InformationReport { access, results })
 }
@@ -869,10 +950,11 @@ fn type_specification<'a>(
     limit(depth, limits.data.max_depth.min(64), "MMS type depth")?;
     budget.work(1)?;
     if element.tag.class != Class::Context {
-        return Err(invalid("TypeSpecification tag class"));
+        return Err(ProtocolError::InvalidMms("TypeSpecification tag class"));
     }
     let signed = |e: &Element<'_>| {
-        i32::try_from(e.integer_i128()?).map_err(|_| invalid("type length exceeds Integer32"))
+        i32::try_from(e.integer_i128()?)
+            .map_err(|_| ProtocolError::InvalidMms("type length exceeds Integer32"))
     };
     match element.tag.number {
         0 => Ok(TypeSpecification::Named(object_name(
@@ -889,7 +971,7 @@ fn type_specification<'a>(
             let mut inner = None;
             for field in fields {
                 if field.tag.class != Class::Context {
-                    return Err(invalid("array type field class"));
+                    return Err(ProtocolError::InvalidMms("array type field class"));
                 }
                 ordered(&mut previous, field.tag.number)?;
                 match field.tag.number {
@@ -903,13 +985,15 @@ fn type_specification<'a>(
                             depth + 1,
                         )?)
                     }
-                    tag => return Err(unsupported("array type field", tag)),
+                    tag => return Err(ProtocolError::unsupported_mms("array type field", tag)),
                 }
             }
             Ok(TypeSpecification::Array {
                 packed,
-                elements: elements.ok_or(invalid("missing array element count"))?,
-                element: budget.boxed(inner.ok_or(invalid("missing array element type"))?)?,
+                elements: elements
+                    .ok_or(ProtocolError::InvalidMms("missing array element count"))?,
+                element: budget
+                    .boxed(inner.ok_or(ProtocolError::InvalidMms("missing array element type"))?)?,
             })
         }
         2 => {
@@ -920,7 +1004,7 @@ fn type_specification<'a>(
             let mut components = None;
             for field in fields {
                 if field.tag.class != Class::Context {
-                    return Err(invalid("structure type field class"));
+                    return Err(ProtocolError::InvalidMms("structure type field class"));
                 }
                 ordered(&mut previous, field.tag.number)?;
                 match field.tag.number {
@@ -941,7 +1025,9 @@ fn type_specification<'a>(
                             let mut specification = None;
                             for field in fields {
                                 if field.tag.class != Class::Context {
-                                    return Err(invalid("type component field class"));
+                                    return Err(ProtocolError::InvalidMms(
+                                        "type component field class",
+                                    ));
                                 }
                                 ordered(&mut previous, field.tag.number)?;
                                 match field.tag.number {
@@ -954,23 +1040,29 @@ fn type_specification<'a>(
                                             depth + 1,
                                         )?)
                                     }
-                                    tag => return Err(unsupported("type component field", tag)),
+                                    tag => {
+                                        return Err(ProtocolError::unsupported_mms(
+                                            "type component field",
+                                            tag,
+                                        ))
+                                    }
                                 }
                             }
                             parsed.push(TypeComponent {
                                 name,
                                 specification: specification
-                                    .ok_or(invalid("missing component type"))?,
+                                    .ok_or(ProtocolError::InvalidMms("missing component type"))?,
                             });
                         }
                         components = Some(parsed);
                     }
-                    tag => return Err(unsupported("structure type field", tag)),
+                    tag => return Err(ProtocolError::unsupported_mms("structure type field", tag)),
                 }
             }
             Ok(TypeSpecification::Structure {
                 packed,
-                components: components.ok_or(invalid("missing structure components"))?,
+                components: components
+                    .ok_or(ProtocolError::InvalidMms("missing structure components"))?,
             })
         }
         3 => {
@@ -983,13 +1075,17 @@ fn type_specification<'a>(
         7 => {
             let fields = children(element, context(7, true))?;
             let mut fields = fields.into_iter();
-            let width = fields.next().ok_or(invalid("missing float format width"))?;
-            let exponent = fields.next().ok_or(invalid("missing exponent width"))?;
+            let width = fields
+                .next()
+                .ok_or(ProtocolError::InvalidMms("missing float format width"))?;
+            let exponent = fields
+                .next()
+                .ok_or(ProtocolError::InvalidMms("missing exponent width"))?;
             if width.tag != universal(2, false)
                 || exponent.tag != universal(2, false)
                 || fields.next().is_some()
             {
-                return Err(invalid("floating type fields"));
+                return Err(ProtocolError::InvalidMms("floating type fields"));
             }
             Ok(TypeSpecification::FloatingPoint {
                 format_width: integer_u8(&width)?,
@@ -1013,7 +1109,7 @@ fn type_specification<'a>(
             null(&element)?;
             Ok(TypeSpecification::UtcTime)
         }
-        tag => Err(unsupported("TypeSpecification", tag)),
+        tag => Err(ProtocolError::unsupported_mms("TypeSpecification", tag)),
     }
 }
 fn service_error<'a>(
@@ -1030,17 +1126,20 @@ fn service_error<'a>(
     let mut description = None;
     for field in fields {
         if field.tag.class != Class::Context {
-            return Err(invalid("ServiceError field class"));
+            return Err(ProtocolError::InvalidMms("ServiceError field class"));
         }
         ordered(&mut previous, field.tag.number)?;
         match field.tag.number {
             0 => {
                 let value = explicit(field)?;
                 if value.tag.class != Class::Context || value.tag.constructed {
-                    return Err(invalid("error class tag"));
+                    return Err(ProtocolError::InvalidMms("error class tag"));
                 }
                 if value.tag.number > 12 {
-                    return Err(unsupported("ServiceError class", value.tag.number));
+                    return Err(ProtocolError::unsupported_mms(
+                        "ServiceError class",
+                        value.tag.number,
+                    ));
                 }
                 error = Some((value.tag.number, value.integer_i128()?));
             }
@@ -1053,10 +1152,15 @@ fn service_error<'a>(
                     budget,
                 )?)
             }
-            tag => return Err(unsupported("ServiceError specific information", tag)),
+            tag => {
+                return Err(ProtocolError::unsupported_mms(
+                    "ServiceError specific information",
+                    tag,
+                ))
+            }
         }
     }
-    let (class, code) = error.ok_or(invalid("missing service error class"))?;
+    let (class, code) = error.ok_or(ProtocolError::InvalidMms("missing service error class"))?;
     Ok(ServiceError {
         class,
         code,
@@ -1077,20 +1181,20 @@ fn confirmed_error<'a>(
     let mut error = None;
     for field in fields {
         if field.tag.class != Class::Context {
-            return Err(invalid("ConfirmedError field class"));
+            return Err(ProtocolError::InvalidMms("ConfirmedError field class"));
         }
         ordered(&mut previous, field.tag.number)?;
         match field.tag.number {
             0 => invoke_id = Some(integer_u32(&field)?),
             1 => modifier_position = Some(integer_u32(&field)?),
             2 => error = Some(service_error(field, context(2, true), limits, budget)?),
-            tag => return Err(unsupported("ConfirmedError field", tag)),
+            tag => return Err(ProtocolError::unsupported_mms("ConfirmedError field", tag)),
         }
     }
     Ok(Pdu::ConfirmedError {
-        invoke_id: invoke_id.ok_or(invalid("missing error invoke identifier"))?,
+        invoke_id: invoke_id.ok_or(ProtocolError::InvalidMms("missing error invoke identifier"))?,
         modifier_position,
-        error: error.ok_or(invalid("missing ServiceError"))?,
+        error: error.ok_or(ProtocolError::InvalidMms("missing ServiceError"))?,
     })
 }
 fn reject(root: Element<'_>, budget: &mut DecodeBudget) -> Result<Reject, ProtocolError> {
@@ -1101,7 +1205,7 @@ fn reject(root: Element<'_>, budget: &mut DecodeBudget) -> Result<Reject, Protoc
     let mut reason = None;
     for field in fields {
         if field.tag.class != Class::Context || field.tag.constructed {
-            return Err(invalid("Reject field tag"));
+            return Err(ProtocolError::InvalidMms("Reject field tag"));
         }
         ordered(&mut previous, field.tag.number)?;
         match field.tag.number {
@@ -1111,13 +1215,14 @@ fn reject(root: Element<'_>, budget: &mut DecodeBudget) -> Result<Reject, Protoc
                     .replace((field.tag.number, field.integer_i128()?))
                     .is_some()
                 {
-                    return Err(invalid("multiple Reject reasons"));
+                    return Err(ProtocolError::InvalidMms("multiple Reject reasons"));
                 }
             }
-            tag => return Err(unsupported("Reject reason class", tag)),
+            tag => return Err(ProtocolError::unsupported_mms("Reject reason class", tag)),
         }
     }
-    let (reason_class, reason) = reason.ok_or(invalid("missing Reject reason"))?;
+    let (reason_class, reason) =
+        reason.ok_or(ProtocolError::InvalidMms("missing Reject reason"))?;
     Ok(Reject {
         invoke_id,
         reason_class,

@@ -18,28 +18,29 @@ use crate::{
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
-use ng_gateway_runtime::{
-    admission::{ByteLease, DataLease},
-    allocation::Shared,
+use ng_gateway_models::{
+    control::{binding::PhysicalAuthorityId, phase::ControlSendPhase},
+    sample::{Freshness, PointSample, QualityValidity, SampleUpdateKind},
+    value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
+    admission::{ByteLease, DataLease},
+    allocation::Shared,
     control::{
         ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlProgress,
-        ControlSendPhase, ControlTarget,
+        ControlTarget,
     },
-    control_binding::PhysicalAuthorityId,
     error::{DriverError, DriverResult},
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, PointPatch, SampleIngress,
         SourceTimeUpdate, TimedIngressReceipt,
     },
     northward::NorthwardData,
-    sample::{Freshness, PointSample, QualityValidity, SampleUpdateKind},
     southward::{
         model::{ConnectionPolicy, DeviceModel, PointModel, SouthwardInitContext},
         supervised::SouthwardHandle,
         transport::{noop::NoopSouthwardTransportMeter, stream::MeteredStream},
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         CollectItem, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
     supervision::{
@@ -50,9 +51,8 @@ use ng_gateway_sdk::{
         state::Phase,
     },
     transform::Transform,
-    value::NGValue,
 };
-use ng_proto_iec61850::mms::model::{Shape, Step};
+
 use ng_proto_iec61850::{
     asn1::{BitStringValue, DecodeBudget, EmbeddedValue},
     ber::{BitString, Class, EncodeLimits, LengthForm, Tag, Writer},
@@ -61,6 +61,7 @@ use ng_proto_iec61850::{
         codec::{self as mms, TypeComponent, TypeSpecification},
         control::{self, ControlReport},
         data::{self, Data},
+        model::{Shape, Step},
         owner::{ReceiveOutcome, UnconfirmedFrame},
         report,
     },
@@ -383,7 +384,7 @@ impl SampleIngress for Ingress {
                 accepted_samples: count,
                 changed_samples: count,
             },
-            admitted_at,
+            admitted_no_later_than: admitted_at,
         })
     }
     fn accept_with_work(
@@ -400,7 +401,7 @@ impl SampleIngress for Ingress {
             None => self.accept(generation, data).map(|receipt| {
                 ng_gateway_sdk::ingress::TimedIngressReceipt {
                     receipt,
-                    admitted_at: std::time::Instant::now(),
+                    admitted_no_later_than: std::time::Instant::now(),
                 }
             }),
         }
@@ -3724,18 +3725,18 @@ fn fixture(
     Ok((
         SouthwardInitContext {
             allocation_budget: {
-                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                let root = ng_gateway_sdk::admission::ByteBudget::control_bytes()
                     .expect("test root layout");
-                ng_gateway_runtime::admission::ByteBudget::try_new(
+                ng_gateway_sdk::admission::ByteBudget::try_new(
                     root.checked_add(256 * 1024 * 1024)
                         .expect("test quota total"),
                 )
                 .expect("test budget admission")
             },
             pending_ingress: {
-                let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
+                let root = ng_gateway_sdk::admission::ByteBudget::control_bytes()
                     .expect("test root layout");
-                ng_gateway_runtime::admission::ByteBudget::try_new(
+                ng_gateway_sdk::admission::ByteBudget::try_new(
                     root.checked_add(64 * 1024 * 1024)
                         .expect("test quota total"),
                 )
@@ -4092,12 +4093,12 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     .map_err(|cause| config_error(cause.to_string()))?;
     assert!(ScalarCodec { shape: &bits }
         .encode_write(&NGValue::Binary(
-            ng_gateway_sdk::value::binary::BinaryValue::from(&[3, 0x80, 0x00])
+            ng_gateway_models::value::binary::BinaryValue::from(&[3, 0x80, 0x00])
         ))
         .is_ok());
     assert!(ScalarCodec { shape: &bits }
         .encode_write(&NGValue::Binary(
-            ng_gateway_sdk::value::binary::BinaryValue::from(&[3, 0x80, 0x07])
+            ng_gateway_models::value::binary::BinaryValue::from(&[3, 0x80, 0x07])
         ))
         .is_err());
 
@@ -4109,12 +4110,12 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     .map_err(|cause| config_error(cause.to_string()))?;
     assert!(ScalarCodec { shape: &time }
         .encode_write(&NGValue::Binary(
-            ng_gateway_sdk::value::binary::BinaryValue::from(&[0x05, 0x26, 0x5b, 0xff])
+            ng_gateway_models::value::binary::BinaryValue::from(&[0x05, 0x26, 0x5b, 0xff])
         ))
         .is_ok());
     assert!(ScalarCodec { shape: &time }
         .encode_write(&NGValue::Binary(
-            ng_gateway_sdk::value::binary::BinaryValue::from(&[0x05, 0x26, 0x5c, 0x00])
+            ng_gateway_models::value::binary::BinaryValue::from(&[0x05, 0x26, 0x5c, 0x00])
         ))
         .is_err());
 
@@ -4123,7 +4124,7 @@ fn parameter_write_uses_the_exact_online_mms_scalar_shape() -> Result<()> {
     assert!(ScalarCodec { shape: &utc }
         .encode_write(&NGValue::Timestamp(1_700_000_000_000))
         .is_err());
-    let raw_time = NGValue::Binary(ng_gateway_sdk::value::binary::BinaryValue::from(&[
+    let raw_time = NGValue::Binary(ng_gateway_models::value::binary::BinaryValue::from(&[
         0, 0, 0, 1, 0, 0, 0, 0x20,
     ]));
     assert_eq!(
@@ -4751,9 +4752,9 @@ async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() 
             attempt: 2,
         },
         ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -4893,9 +4894,9 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
             attempt: 1,
         },
         ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -4910,9 +4911,9 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
             attempt: 2,
         },
         ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -5052,9 +5053,9 @@ async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it()
             attempt: 2,
         },
         ng_gateway_sdk::collection::plan::CollectionPlan::from_items(&items, {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -8892,9 +8893,9 @@ fn collection_context(
             attempt: 1,
         },
         ng_gateway_sdk::collection::plan::CollectionPlan::from_items(items, {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -9760,8 +9761,8 @@ async fn reference_peer_report_pending_budget_precedes_projection_and_connected(
         two_source_report_context(address.port(), ReservationPolicy::BrTimed { seconds: 60 })?;
     let budget = {
         let root =
-            ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("test root layout");
-        ng_gateway_runtime::admission::ByteBudget::try_new(
+            ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+        ng_gateway_sdk::admission::ByteBudget::try_new(
             root.checked_add(0).expect("test quota total"),
         )
         .expect("test budget admission")
@@ -9810,7 +9811,7 @@ async fn reference_peer_report_pending_budget_precedes_projection_and_connected(
         .is_empty());
     assert_eq!(
         budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout")
     );
     Ok(())
 }
@@ -9826,7 +9827,7 @@ async fn reference_peer_report_global_staging_credit_lives_until_native_owner_st
     let budget = context.pending_ingress.clone();
     assert_eq!(
         budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout")
+        ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout")
     );
     let (supervisor, task, handle) = ready(context).await?;
     let live_charge = budget.used_bytes();
@@ -9837,8 +9838,7 @@ async fn reference_peer_report_global_staging_credit_lives_until_native_owner_st
         .len();
     task.stop().await?;
     assert!(
-        live_charge
-            > ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout"),
+        live_charge > ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout"),
         "live report descriptors had no actual global admission owner"
     );
     assert_eq!(baselines, 2);
@@ -9846,7 +9846,7 @@ async fn reference_peer_report_global_staging_credit_lives_until_native_owner_st
     assert!(handle.live.load().is_none());
     assert_eq!(
         budget.used_bytes(),
-        ng_gateway_runtime::admission::ByteBudget::control_bytes().expect("root layout"),
+        ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("root layout"),
         "native report owner retained credit after joined shutdown"
     );
     Ok(())

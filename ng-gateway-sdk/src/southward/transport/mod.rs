@@ -12,7 +12,6 @@
 pub mod ethernet;
 pub mod noop;
 pub mod stream;
-pub mod tcp;
 pub mod udp;
 
 use std::{
@@ -60,8 +59,6 @@ pub trait SouthwardTransportMeter: Send + Sync + Debug {
 ///
 /// Prefer calling this helper directly inside the plugin so the returned Future is implemented
 /// by the plugin-linked `tokio` and is polled by the plugin's own Tokio runtime.
-#[inline]
-#[allow(unused)]
 pub async fn connect_tcp_metered(
     addr: SocketAddr,
     meter: Arc<dyn SouthwardTransportMeter>,
@@ -71,8 +68,6 @@ pub async fn connect_tcp_metered(
 }
 
 /// Same as [`connect_tcp_metered`] but enforces a connect timeout.
-#[inline]
-#[allow(unused)]
 pub async fn connect_tcp_metered_with_timeout(
     addr: SocketAddr,
     meter: Arc<dyn SouthwardTransportMeter>,
@@ -89,8 +84,6 @@ pub async fn connect_tcp_metered_with_timeout(
 ///
 /// This should be called from inside the plugin runtime, for the same reason as TCP:
 /// keep the Future implementation and the Tokio runtime in the same dylib \"world\".
-#[inline]
-#[allow(unused)]
 pub async fn bind_udp_metered(
     bind_addr: SocketAddr,
     meter: Arc<dyn SouthwardTransportMeter>,
@@ -100,8 +93,6 @@ pub async fn bind_udp_metered(
 }
 
 /// Bind a UDP socket with timeout and wrap it with metering.
-#[inline]
-#[allow(unused)]
 pub async fn bind_udp_metered_with_timeout(
     bind_addr: SocketAddr,
     meter: Arc<dyn SouthwardTransportMeter>,
@@ -132,8 +123,6 @@ pub struct SerialConnectConfig {
 /// Notes:
 /// - `open_native_async()` is a synchronous OS call and cannot be meaningfully timed out.
 /// - This helper keeps serial metering setup consistent across drivers.
-#[inline]
-#[allow(unused)]
 pub fn connect_serial_metered(
     cfg: SerialConnectConfig,
     meter: Arc<dyn SouthwardTransportMeter>,

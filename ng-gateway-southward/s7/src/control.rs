@@ -6,12 +6,14 @@ use crate::{
     value_codec::S7Codec,
 };
 use bytes::BytesMut;
+use ng_gateway_models::{
+    control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+    value::NGValue,
+};
 use ng_gateway_sdk::{
     control::{ControlBindingRequest, ControlOutcome},
-    control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
     error::{DriverError, DriverResult},
     southward::types::AccessMode,
-    value::NGValue,
 };
 use ng_proto_s7::{
     address::Address,

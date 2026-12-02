@@ -7,18 +7,18 @@ use dashmap::DashMap;
 use ng_gateway_common::metrics::{
     southward::SouthwardChannelMetricHandles, NGMetricsHub, SouthwardChannelSnapshotParams,
 };
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     core::metrics::{ChannelStatsSnapshot, SouthwardManagerMetricsSnapshot},
+    error::{NGError, NGResult},
     settings::Southward,
     SouthwardManager,
 };
+use ng_gateway_native::sample_batch::PendingIngress;
 use ng_gateway_sdk::{
     southward::{RuntimeAction, RuntimePoint},
     supervision::state::ConnectionState,
 };
 use std::sync::{atomic::AtomicUsize, Arc};
-use tokio_util::sync::CancellationToken;
 
 impl NGSouthwardManager {
     /// Create a new data manager
@@ -29,13 +29,10 @@ impl NGSouthwardManager {
         revocations: Arc<dyn ng_gateway_sdk::revocation::Authority>,
         originals: Arc<dyn ng_gateway_sdk::engineering::Originals>,
         allocation_budget: ng_gateway_runtime::admission::ByteBudget,
+        host_runtime: tokio::runtime::Handle,
     ) -> NGResult<Self> {
-        let index = Arc::new(RuntimeIndex::new());
-        let snapshot_gc = Arc::new(SnapshotGcRuntime {
-            started: AtomicUsize::new(0),
-            shutdown: CancellationToken::new(),
-            cfg: snapshot_gc_cfg,
-        });
+        let index = Arc::new(RuntimeIndex::default());
+        let snapshot_gc = Arc::new(SnapshotGcRuntime::new(snapshot_gc_cfg));
         let runtime = Arc::new(SouthwardRuntime {
             originals,
             material_quota: Arc::new(MaterialQuotaOwner::new(snapshot_gc.cfg.as_ref().into())?),
@@ -52,8 +49,10 @@ impl NGSouthwardManager {
             retained_state_quota: Arc::new(RetainedStateQuotaOwner::new(
                 snapshot_gc.cfg.as_ref().into(),
             )?),
-            pending_ingress_budget: ng_gateway_runtime::admission::ByteBudget::try_new(
-                snapshot_gc.cfg.ingress_max_pending_bytes(),
+            pending_ingress: PendingIngress::try_from(
+                ng_gateway_runtime::admission::ByteBudget::try_new(
+                    snapshot_gc.cfg.ingress_max_pending_bytes(),
+                )?,
             )?,
             index,
             device_snapshots: Arc::new(DashMap::new()),
@@ -61,6 +60,7 @@ impl NGSouthwardManager {
         });
         Ok(Self {
             allocation_budget,
+            host_runtime,
             runtime,
             southward_registry,
             metrics_hub,
@@ -71,7 +71,6 @@ impl NGSouthwardManager {
     ///
     /// This is intended for core-internal adapters (e.g. `NorthwardRuntimeApi`) and should not
     /// be exposed outside of core.
-    #[inline]
     pub(crate) fn runtime_index(&self) -> Arc<RuntimeIndex> {
         Arc::clone(&self.runtime.index)
     }
@@ -81,7 +80,6 @@ impl NGSouthwardManager {
     /// # Notes
     /// These handles are created during channel instance construction and are backed by
     /// `NGMetricsHub` (single source of truth).
-    #[inline]
     pub fn get_channel_metric_handles(
         &self,
         channel_id: i32,
@@ -96,36 +94,26 @@ impl NGSouthwardManager {
     // === Thin delegates to `RuntimeIndex` (control-plane helpers) ===
 
     /// Get device ids bound to a channel (best-effort snapshot).
-    #[inline]
     pub fn channel_device_ids(&self, channel_id: i32) -> Vec<i32> {
         self.runtime.index.channel_device_ids(channel_id)
     }
 
     /// Get points for a specific device (returns a cached empty slice when missing).
-    #[inline]
     pub fn get_device_points(&self, device_id: i32) -> Arc<[Arc<dyn RuntimePoint>]> {
         self.runtime.index.get_device_points(device_id)
     }
 
-    /// Borrow the current topology's readable point snapshot for collection.
-    pub(crate) fn readable_device_points(&self, device_id: i32) -> Arc<[Arc<dyn RuntimePoint>]> {
-        self.runtime.index.readable_device_points(device_id)
-    }
-
     /// Get actions for a specific device (returns a cached empty slice when missing).
-    #[inline]
     pub fn get_device_actions(&self, device_id: i32) -> Arc<[Arc<dyn RuntimeAction>]> {
         self.runtime.index.get_device_actions(device_id)
     }
 
     /// Get readable points for a device (best-effort snapshot).
-    #[inline]
     pub fn get_readable_data_points(&self, device_id: i32) -> Vec<Arc<dyn RuntimePoint>> {
         self.runtime.index.get_readable_data_points(device_id)
     }
 
     /// Get writable points for a device (best-effort snapshot).
-    #[inline]
     pub fn get_writable_data_points(&self, device_id: i32) -> Vec<Arc<dyn RuntimePoint>> {
         self.runtime.index.get_writable_data_points(device_id)
     }
@@ -138,7 +126,7 @@ impl NGSouthwardManager {
         self.metrics_hub
             .set_southward_total_devices(self.runtime.index.devices.len() as u64);
         self.metrics_hub
-            .set_southward_total_data_points(self.runtime.index.point_entries_by_id.len() as u64);
+            .set_southward_point_total(self.runtime.index.point_entries_by_id.len() as u64);
         let total_actions = self
             .runtime
             .index
@@ -161,7 +149,6 @@ impl NGSouthwardManager {
     ///   not for the hot-path data pipeline.
     /// - `driver_name` is currently populated as a stable placeholder (`driver_id`) because the
     ///   runtime layer does not guarantee a human-readable driver name without querying the DB.
-    #[inline]
     pub fn get_channel_snapshot(&self, channel_id: i32) -> Option<ChannelStatsSnapshot> {
         let entry = self.runtime.index.channels.get(&channel_id)?;
         let channel_name = entry.config.name().to_string();
@@ -193,10 +180,21 @@ impl NGSouthwardManager {
         )
     }
 
-    /// Start background snapshot GC tasks (idempotent).
-    #[inline]
-    pub fn start_snapshot_gc(&self) {
-        self.runtime.start_snapshot_gc();
+    /// Start snapshot maintenance under the original activation witnesses.
+    pub(crate) async fn start_snapshot_gc(
+        &self,
+        startup: &ng_gateway_domain::lifecycle::StartupContext,
+    ) -> NGResult<()> {
+        self.runtime
+            .snapshot_gc
+            .start(
+                &self.host_runtime,
+                &self.allocation_budget,
+                Arc::clone(&self.runtime.device_snapshots),
+                Arc::clone(&self.runtime.index),
+                startup,
+            )
+            .await
     }
 }
 

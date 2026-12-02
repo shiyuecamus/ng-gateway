@@ -129,7 +129,6 @@ pub async fn sample_for(duration: Duration, interval: Duration) -> anyhow::Resul
     Ok(sampler.finish())
 }
 
-#[inline]
 fn total_net_bytes(networks: &Networks) -> (u64, u64) {
     let mut rx: u64 = 0;
     let mut tx: u64 = 0;

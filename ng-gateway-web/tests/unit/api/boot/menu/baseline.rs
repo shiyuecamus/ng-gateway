@@ -1,10 +1,9 @@
 //! Original 13-field derive and concrete old builder, restricted to small safe fixtures.
 //! No duplicate/cycle test ever calls this recursive baseline.
+use self::original_row::{Column as MenuColumn, Entity as Menu};
 use super::fixture::TestResult;
-use ng_gateway_models::{
-    entities::menu::{Column as MenuColumn, Entity as Menu},
-    enums::{common::Status, menu::MenuType},
-};
+use ng_gateway_domain::enums::{common::Status, menu::MenuType};
+use ng_gateway_test_support::sqlite_rows::SqliteInteger;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
     FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement,
@@ -12,13 +11,48 @@ use sea_orm::{
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
+/// The original SeaORM row is local to the independent comparison query.
+mod original_row {
+    use sea_orm::{
+        prelude::DateTimeUtc, ActiveModelBehavior, DeriveEntityModel, DerivePrimaryKey,
+        DeriveRelation, EntityTrait, EnumIter, PrimaryKeyTrait,
+    };
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
+    #[sea_orm(table_name = "menu")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub name: String,
+        pub parent_id: i32,
+        pub r#type: i16,
+        pub path: Option<String>,
+        pub component: Option<String>,
+        pub sort: Option<i32>,
+        pub title: Option<String>,
+        pub icon: Option<String>,
+        pub affix_tab: bool,
+        pub keep_alive: bool,
+        pub hide_in_menu: bool,
+        pub hide_children_in_menu: bool,
+        pub status: i16,
+        pub created_at: Option<DateTimeUtc>,
+        pub updated_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 #[derive(Debug, Clone, Serialize, FromQueryResult)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct OriginalMenuInfo {
     pub(super) id: i32,
     pub(super) parent_id: i32,
     pub(super) name: String,
-    pub(super) r#type: MenuType,
+    pub(super) r#type: SqliteInteger<MenuType>,
     pub(super) path: Option<String>,
     pub(super) component: Option<String>,
     pub(super) sort: Option<i32>,
@@ -48,7 +82,7 @@ fn query() -> sea_orm::Select<Menu> {
 }
 pub(super) async fn all(db: &DatabaseConnection) -> TestResult<Vec<OriginalMenuInfo>> {
     Ok(query()
-        .filter(MenuColumn::Status.eq(Status::Enabled))
+        .filter(MenuColumn::Status.eq(Status::Enabled as i16))
         .order_by_asc(MenuColumn::Sort)
         .into_model::<OriginalMenuInfo>()
         .all(db)

@@ -1,8 +1,7 @@
-use super::io::register_inflight_request;
-use super::io::run_connection_with_stream;
 use super::{
-    write_report::WriteBatchResult, Connection, ConnectionConfig, ConnectionLifecycle,
-    SessionRequest,
+    io::{register_inflight_request, run_connection_with_stream},
+    write_report::WriteBatchResult,
+    Connection, ConnectionConfig, ConnectionLifecycle, SessionRequest,
 };
 use crate::{error::Error, framing::Codec};
 use bytes::Bytes;
@@ -12,14 +11,14 @@ use ng_proto_s7::{address::Address, pdu::Pdu, transaction::Transactions, value::
 use std::{
     collections::HashMap,
     error::Error as StdError,
-    sync::{atomic::AtomicUsize, Arc},
-    time::{Duration, Instant},
-};
-use std::{
     io,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf},

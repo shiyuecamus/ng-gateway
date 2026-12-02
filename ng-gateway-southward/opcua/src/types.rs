@@ -1,9 +1,10 @@
 use super::node_ref::OpcUaNodeRef;
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::ConnectionPolicy,
-        types::{AccessMode, CollectionType, DataPointType, DataType, ReportType, Status},
+        types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     transform::Transform,
@@ -57,10 +58,10 @@ pub struct OpcUaChannelConfig {
     #[serde(default = "OpcUaChannelConfig::default_session_timeout_ms")]
     pub session_timeout: u32,
     /// Keep alive interval
-    #[serde(default = "OpcUaChannelConfig::default_keep_alive_interval_ms")]
+    #[serde(default = "OpcUaChannelConfig::default_keep_alive_ms")]
     pub keep_alive_interval: u32,
     /// Maximum number of failed keep alives before the client will be closed.
-    #[serde(default = "OpcUaChannelConfig::default_max_failed_keep_alive_count")]
+    #[serde(default = "OpcUaChannelConfig::default_keep_alive_failures")]
     pub max_failed_keep_alive_count: u32,
     /// Batch size for create/modify/delete monitored items
     #[serde(default = "OpcUaChannelConfig::default_subscribe_batch_size")]
@@ -70,10 +71,10 @@ pub struct OpcUaChannelConfig {
     pub max_concurrent_reads: usize,
     /// Maximum ordinary native services retained by the current association.
     /// Publish and secure-channel maintenance have independent admission.
-    #[serde(default = "OpcUaChannelConfig::default_max_pending_service_requests")]
+    #[serde(default = "OpcUaChannelConfig::default_service_queue_limit")]
     pub max_pending_service_requests: NonZeroUsize,
     /// Maximum native Publish futures retained by this channel's session.
-    #[serde(default = "OpcUaChannelConfig::default_max_pending_publish_requests")]
+    #[serde(default = "OpcUaChannelConfig::default_publish_queue_limit")]
     pub max_pending_publish_requests: NonZeroUsize,
     /// Number of consecutive read timeouts before requesting a reconnect.
     ///
@@ -116,11 +117,11 @@ impl OpcUaChannelConfig {
         Ok(())
     }
 
-    fn default_max_pending_service_requests() -> NonZeroUsize {
+    fn default_service_queue_limit() -> NonZeroUsize {
         opcua_client::transport::admission::RequestSend::DEFAULT_SERVICE_LIMIT
     }
 
-    fn default_max_pending_publish_requests() -> NonZeroUsize {
+    fn default_publish_queue_limit() -> NonZeroUsize {
         opcua_client::services::subscriptions::PublishLimits::DEFAULT_MAX_PENDING_REQUESTS
     }
 
@@ -132,11 +133,11 @@ impl OpcUaChannelConfig {
         30000
     }
 
-    fn default_keep_alive_interval_ms() -> u32 {
+    fn default_keep_alive_ms() -> u32 {
         30000
     }
 
-    fn default_max_failed_keep_alive_count() -> u32 {
+    fn default_keep_alive_failures() -> u32 {
         3
     }
 
@@ -523,7 +524,6 @@ pub(super) enum MonitoredItemFailureKind {
 
 impl MonitoredItemFailureKind {
     /// Return a stable string label for use in structured logging and metrics.
-    #[inline]
     pub(super) fn as_str(self) -> &'static str {
         match self {
             MonitoredItemFailureKind::CapacityOrResources => "capacity_or_resources",
@@ -535,7 +535,6 @@ impl MonitoredItemFailureKind {
 }
 
 impl From<StatusCode> for MonitoredItemFailureKind {
-    #[inline]
     fn from(status: StatusCode) -> Self {
         if status == StatusCode::BadTooManyMonitoredItems
             || status == StatusCode::BadTooManyOperations

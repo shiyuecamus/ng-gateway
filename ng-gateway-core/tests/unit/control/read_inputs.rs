@@ -1,17 +1,11 @@
 //! Full SQLite boot and offline terminal metadata; no runtime control owner is started.
 use super::super::*;
-use ng_gateway_runtime::admission::native::NativeJoinScope;
-use ng_gateway_sdk::control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
-use sea_orm::{
-    sqlx::{
-        self,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions,
-    },
-    SqlxSqliteConnector,
-};
+use ng_gateway_domain::settings::Sqlite;
+use ng_gateway_models::control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
+use ng_gateway_repository::installation::SqliteRepository;
+use ng_gateway_test_support::sqlite::InstalledSqlite;
+use sea_orm::{sqlx, DatabaseConnection};
 use std::{error::Error, io};
-use tokio::runtime::Handle;
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const COLUMNS: &[&str] = &[
@@ -57,30 +51,46 @@ pub(super) struct Fixture {
     pub(super) coordinator: Arc<ControlCoordinator>,
     pub(super) original: ByteBudget,
     pub(super) id: Uuid,
+    seed: ControlOperation,
     rows: ByteBudget,
-    native: NativeJoinScope,
+    installation: SqliteRepository,
+    _installed: InstalledSqlite,
 }
 impl Fixture {
     /// Complete the private boot schema and its real terminal audit triggers before any read.
     pub(super) async fn new() -> TestResult<Self> {
+        let installed = InstalledSqlite::new().await?;
+        let config = Sqlite {
+            path: installed
+                .path()
+                .to_str()
+                .ok_or("SQLite path must be UTF-8")?
+                .into(),
+            max_connections: 1,
+            max_value_bytes: 8 * 1024 * 1024,
+            max_result_rows: 2048,
+            max_result_bytes: 8 * 1024 * 1024,
+            result_storage_bytes: 16 * 1024 * 1024,
+            ..Sqlite::default()
+        };
         let native_budget = ByteBudget::try_new(64 * 1024 * 1024)?;
-        let native = NativeJoinScope::new(&Handle::current(), &native_budget, 2)?;
-        let rows = ByteBudget::try_new(16 * 1024 * 1024)?;
-        let options = "sqlite::memory:"
-            .parse::<SqliteConnectOptions>()?
-            .admitted_on(&native)
-            .row_data_budget(&rows)
-            .max_value_bytes(8 * 1024 * 1024)
-            .max_result_rows(2048)
-            .max_result_bytes(8 * 1024 * 1024)
-            .foreign_keys(true)
-            .disable_statement_logging();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let db = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
-        ng_gateway_storage::boot::initialize(&db).await?;
+        let rows = ByteBudget::try_new(config.result_storage_bytes)?;
+        let (installation, db) =
+            InstalledSqlite::open_with_pool(&config, native_budget, [0x41; 32].into()).await?;
+        let pool = db.get_sqlite_connection_pool();
+        let initial = pool.acquire().await?;
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .row_data_budget(&rows);
+        pool.set_connect_options(options);
+        initial.close().await?;
+        let baseline = rows.used_bytes();
+        let probe = sqlx::query("SELECT 1").fetch_one(pool).await?;
+        assert!(rows.used_bytes() > baseline);
+        drop(probe);
+        assert_eq!(rows.used_bytes(), baseline);
         let id = Uuid::from_u128(153);
         let authority = PhysicalAuthorityId::try_from(Uuid::from_u128(1))?;
         let created: chrono::DateTime<Utc> = "2026-10-30T00:00:00+00:00".parse()?;
@@ -147,7 +157,7 @@ impl Fixture {
                 ControlOperationState::FailedBeforeDispatch,
             ),
         ] {
-            let event = ng_gateway_models::domain::control::ControlOperationEvent {
+            let event = ng_gateway_domain::domain::control::ControlOperationEvent {
                 operation_id: id,
                 sequence,
                 completion_fingerprint: None,
@@ -169,8 +179,8 @@ impl Fixture {
                 .execute(&mut *transaction).await?;
         }
         transaction.commit().await?;
-        let state: String =
-            sqlx::query_scalar("SELECT state FROM control_operation WHERE operation_id=?")
+        let (state, event_count): (String, i64) =
+            sqlx::query_as("SELECT state,event_count FROM control_operation WHERE operation_id=?")
                 .bind(id.to_string())
                 .fetch_one(db.get_sqlite_connection_pool())
                 .await?;
@@ -178,21 +188,27 @@ impl Fixture {
             .fetch_one(db.get_sqlite_connection_pool())
             .await?;
         assert_eq!(state, "failedBeforeDispatch");
+        assert_eq!(event_count, 2);
         assert_eq!(occupied, 0);
         assert!(sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(db.get_sqlite_connection_pool())
             .await?
             .is_empty());
         let original = ByteBudget::try_new(4 * 1024 * 1024)?;
-        let coordinator =
-            ControlCoordinator::new(db.clone(), ControlSettings::default(), original.clone())?;
+        let coordinator = ControlCoordinator::new(
+            installation.control_operations(),
+            ControlSettings::default(),
+            original.clone(),
+        )?;
         Ok(Self {
             db,
             coordinator,
             original,
             id,
+            seed: operation,
             rows,
-            native,
+            installation,
+            _installed: installed,
         })
     }
 
@@ -220,6 +236,14 @@ impl Fixture {
         Ok(())
     }
 
+    /// Compare the native reader to the independently seeded row and its audited event count.
+    pub(super) fn expected(&self, state: ControlOperationState) -> ControlOperation {
+        let mut row = self.seed.clone();
+        row.state = state;
+        row.event_count = 2;
+        row
+    }
+
     /// Allocate one receiving capability from this coordinator's existing original domain.
     pub(super) fn receiving(&self) -> io::Result<Shared<DataLease>> {
         Shared::try_new(&self.original, || {
@@ -227,21 +251,21 @@ impl Fixture {
         })
     }
 
-    /// The coordinator was never launched; close its pool and join the actual native worker.
+    /// Close the exact installed pool and check its attached native row budget.
     pub(super) async fn close(self) -> TestResult {
         let Self {
+            _installed,
             db,
             coordinator,
             original: _,
             id: _,
+            seed: _,
             rows,
-            native,
+            installation,
         } = self;
         drop(coordinator);
-        let closed = db.close().await;
-        let joined = native.shutdown().await;
-        closed?;
-        joined?;
+        drop(db);
+        installation.close().await?;
         assert_eq!(rows.used_bytes(), ByteBudget::control_bytes()?);
         Ok(())
     }

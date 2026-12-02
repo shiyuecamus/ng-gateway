@@ -3,7 +3,7 @@
 
 use chrono::Utc;
 use maitake_sync::{blocking::Mutex as InlineMutex, spin::Spinlock};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         web_http_ingress::{
             HttpIngressQuotaSnapshot, HttpIngressQuotaSource, QuotaManagementSnapshot,
@@ -1056,8 +1056,10 @@ mod tests {
     use super::*;
     use crate::ingress::RequestArrival;
     use bytes::Bytes;
-    use ng_gateway_runtime::cancellation::Authority;
-    use ng_gateway_runtime::execution::{RuntimeContext, RuntimeOwner};
+    use ng_gateway_runtime::{
+        cancellation::Authority,
+        execution::{RuntimeContext, RuntimeOwner},
+    };
     use ng_gateway_utils::zip_stream;
     use std::{error::Error, sync::Arc, time::Duration};
 
@@ -1107,7 +1109,7 @@ mod tests {
             let second_request = second.fixed(())?;
             assert!(matches!(
                 second.reserve_quota_source(&second_request),
-                Err(ng_gateway_error::web::WebError::TooManyRequests)
+                Err(crate::response::error::WebError::TooManyRequests)
             ));
             let held = quota
                 .sample_quota_management()
@@ -1548,7 +1550,7 @@ mod tests {
                             .blocking(context, input, move |input| {
                                 let _ = entered.send(());
                                 releasing.recv().map_err(|_| {
-                                    ng_gateway_error::web::WebError::ServiceUnavailable
+                                    crate::response::error::WebError::ServiceUnavailable
                                 })?;
                                 Ok(input.bytes.len())
                             })

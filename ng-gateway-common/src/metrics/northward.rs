@@ -9,9 +9,9 @@
 
 use chrono::{DateTime, Utc};
 use dashmap::{mapref::entry::Entry, DashMap};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::core::metrics::{
-    NorthwardAppMetricsSnapshot, NorthwardManagerMetricsSnapshot,
+use ng_gateway_domain::{
+    core::metrics::{NorthwardAppMetricsSnapshot, NorthwardManagerMetricsSnapshot},
+    error::{NGError, NGResult},
 };
 use prometheus::{
     core::Collector, opts, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
@@ -34,7 +34,6 @@ pub enum NorthwardDirection {
 
 impl NorthwardDirection {
     /// Convert to Prometheus `direction` label value.
-    #[inline]
     pub const fn as_label(self) -> &'static str {
         match self {
             NorthwardDirection::Uplink => "uplink",
@@ -56,12 +55,20 @@ pub enum NorthwardResult {
 
 impl NorthwardResult {
     /// Convert to Prometheus `result` label value.
-    #[inline]
     pub const fn as_label(self) -> &'static str {
         match self {
             NorthwardResult::Success => "success",
             NorthwardResult::Fail => "fail",
             NorthwardResult::Dropped => "dropped",
+        }
+    }
+
+    /// Select the pre-resolved result column shared by counters and histograms.
+    const fn series_index(self) -> usize {
+        match self {
+            Self::Success => 0,
+            Self::Fail => 1,
+            Self::Dropped => 2,
         }
     }
 }
@@ -81,42 +88,36 @@ pub struct NorthwardAppMetricHandles {
 
 impl NorthwardAppMetricHandles {
     /// Set app connected gauge (0/1).
-    #[inline]
     pub fn set_connected(&self, connected: bool) {
         self.connected.set(if connected { 1 } else { 0 });
     }
 
     /// Set app state gauge as enum value.
-    #[inline]
     pub fn set_state(&self, state_value: i64) {
         self.state.set(state_value);
     }
 
     /// Increment reconnect counter.
-    #[inline]
     pub fn inc_reconnect(&self) {
         self.reconnect_total.inc();
     }
 
     /// Increment messages counter for the given direction/result.
-    #[inline]
     pub fn inc_message(&self, direction: NorthwardDirection, result: NorthwardResult) {
-        self.messages_total[dir_idx(direction)][res_idx(result)].inc();
+        self.messages_total[dir_idx(direction)][result.series_index()].inc();
     }
 
     /// Observe message latency seconds for the given direction/result.
-    #[inline]
     pub fn observe_latency_seconds(
         &self,
         direction: NorthwardDirection,
         result: NorthwardResult,
         seconds: f64,
     ) {
-        self.message_latency_seconds[dir_idx(direction)][res_idx(result)].observe(seconds);
+        self.message_latency_seconds[dir_idx(direction)][result.series_index()].observe(seconds);
     }
 
     /// Record a successfully processed uplink message with latency.
-    #[inline]
     pub fn record_uplink_success(&self, elapsed_ns: u64, elapsed_seconds: f64) {
         self.inc_message(NorthwardDirection::Uplink, NorthwardResult::Success);
         self.observe_latency_seconds(
@@ -128,7 +129,6 @@ impl NorthwardAppMetricHandles {
     }
 
     /// Record a failed uplink message with latency.
-    #[inline]
     pub fn record_uplink_fail(&self, elapsed_seconds: f64) {
         self.inc_message(NorthwardDirection::Uplink, NorthwardResult::Fail);
         self.observe_latency_seconds(
@@ -140,7 +140,6 @@ impl NorthwardAppMetricHandles {
     }
 
     /// Record a dropped uplink message.
-    #[inline]
     pub fn record_uplink_dropped(&self) {
         self.inc_message(NorthwardDirection::Uplink, NorthwardResult::Dropped);
         self.snapshot_state.record_dropped();
@@ -150,7 +149,6 @@ impl NorthwardAppMetricHandles {
     ///
     /// # Notes
     /// This updates snapshot diagnostics (last_error timestamp) without changing message counters.
-    #[inline]
     pub fn record_error_event(&self) {
         self.snapshot_state.record_error();
     }
@@ -163,13 +161,13 @@ impl NorthwardAppMetricHandles {
     /// - Snapshot is **uplink-only** for now.
     pub fn snapshot(&self) -> NorthwardAppMetricsSnapshot {
         let sent = self.messages_total[dir_idx(NorthwardDirection::Uplink)]
-            [res_idx(NorthwardResult::Success)]
+            [NorthwardResult::Success.series_index()]
         .get();
         let dropped = self.messages_total[dir_idx(NorthwardDirection::Uplink)]
-            [res_idx(NorthwardResult::Dropped)]
+            [NorthwardResult::Dropped.series_index()]
         .get();
         let errors = self.messages_total[dir_idx(NorthwardDirection::Uplink)]
-            [res_idx(NorthwardResult::Fail)]
+            [NorthwardResult::Fail.series_index()]
         .get();
 
         let (last_sent, last_error, avg_latency_ms) = self.snapshot_state.snapshot();
@@ -187,7 +185,6 @@ impl NorthwardAppMetricHandles {
     }
 }
 
-#[inline]
 const fn dir_idx(d: NorthwardDirection) -> usize {
     match d {
         NorthwardDirection::Uplink => 0,
@@ -195,16 +192,6 @@ const fn dir_idx(d: NorthwardDirection) -> usize {
     }
 }
 
-#[inline]
-const fn res_idx(r: NorthwardResult) -> usize {
-    match r {
-        NorthwardResult::Success => 0,
-        NorthwardResult::Fail => 1,
-        NorthwardResult::Dropped => 2,
-    }
-}
-
-#[inline]
 fn register_collector_into(registry: &Registry, collector: Box<dyn Collector>, name: &'static str) {
     if let Err(e) = registry.register(collector) {
         // Duplicate registration should not crash the gateway.
@@ -224,7 +211,6 @@ struct AppSnapshotState {
 }
 
 impl AppSnapshotState {
-    #[inline]
     fn record_sent(&self, elapsed_ns: u64) {
         if let Ok(mut g) = self.last_sent.write() {
             *g = Some(Utc::now());
@@ -239,14 +225,12 @@ impl AppSnapshotState {
         self.avg_latency_ns.store(new, Ordering::Relaxed);
     }
 
-    #[inline]
     fn record_error(&self) {
         if let Ok(mut g) = self.last_error.write() {
             *g = Some(Utc::now());
         }
     }
 
-    #[inline]
     fn record_dropped(&self) {
         self.dropped_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -266,14 +250,12 @@ struct ManagerSnapshotState {
 }
 
 impl ManagerSnapshotState {
-    #[inline]
     fn touch(&self) {
         if let Ok(mut g) = self.last_update.write() {
             *g = Some(Utc::now());
         }
     }
 
-    #[inline]
     fn last_update(&self) -> Option<DateTime<Utc>> {
         self.last_update.read().ok().and_then(|g| *g)
     }
@@ -460,35 +442,30 @@ impl NorthwardMetricsHub {
     }
 
     /// Update total apps gauge.
-    #[inline]
     pub(crate) fn set_apps_total(&self, value: u64) {
         self.apps_total.set(value as i64);
         self.manager_state.touch();
     }
 
     /// Update active apps gauge.
-    #[inline]
     pub(crate) fn set_apps_active(&self, value: u64) {
         self.apps_active.set(value as i64);
         self.manager_state.touch();
     }
 
     /// Increment events received counter.
-    #[inline]
     pub(crate) fn inc_events_received(&self) {
         self.events_received_total.inc();
         self.manager_state.touch();
     }
 
     /// Increment data routed counter.
-    #[inline]
     pub(crate) fn inc_data_routed(&self) {
         self.data_routed_total.inc();
         self.manager_state.touch();
     }
 
     /// Increment routing errors counter.
-    #[inline]
     pub(crate) fn inc_routing_errors(&self) {
         self.routing_errors_total.inc();
         self.manager_state.touch();
@@ -507,7 +484,6 @@ impl NorthwardMetricsHub {
     }
 
     /// Snapshot a northward app metrics DTO, if it is registered.
-    #[inline]
     pub(crate) fn snapshot_app_metrics(
         &self,
         app_id: i32,
@@ -773,5 +749,93 @@ impl NorthwardMetricsHub {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod result_series_tests {
+    use super::{
+        NorthwardDirection::{Downlink, Uplink},
+        NorthwardResult::{Dropped, Fail, Success},
+    };
+    use crate::metrics::NGMetricsHub;
+    use std::error::Error;
+
+    fn series_value(
+        text: &str,
+        metric: &str,
+        direction: &str,
+        result: &str,
+    ) -> Result<u64, Box<dyn Error>> {
+        let prefix = format!("{metric}{{");
+        let labels = [
+            "app_id=\"701\"".to_string(),
+            "plugin_id=\"71\"".to_string(),
+            format!("direction=\"{direction}\""),
+            format!("result=\"{result}\""),
+        ];
+        let mut matches = text.lines().filter(|line| {
+            line.starts_with(&prefix) && labels.iter().all(|label| line.contains(label))
+        });
+        let found = matches.next().ok_or("exported result series missing")?;
+        assert!(matches.next().is_none());
+        let (_, value) = found.rsplit_once('}').ok_or("malformed result series")?;
+        Ok(value.trim().parse()?)
+    }
+
+    #[test]
+    fn result_indexes_match_series() -> Result<(), Box<dyn Error>> {
+        let hub = NGMetricsHub::new()?;
+        let handles = hub.register_northward_app_metrics(701, 71)?;
+        let expected = [
+            (Uplink, Success, "uplink", "success", 1_u64),
+            (Uplink, Fail, "uplink", "fail", 2),
+            (Uplink, Dropped, "uplink", "dropped", 3),
+            (Downlink, Success, "downlink", "success", 4),
+            (Downlink, Fail, "downlink", "fail", 5),
+            (Downlink, Dropped, "downlink", "dropped", 6),
+        ];
+        for (direction, result, _, _, count) in expected {
+            for _ in 0..count {
+                handles.inc_message(direction, result);
+            }
+            for _ in 0..=count {
+                handles.observe_latency_seconds(direction, result, 0.125);
+            }
+        }
+
+        let snapshot = hub
+            .snapshot_northward_app_metrics(701, 71)
+            .ok_or("app metrics snapshot missing")?;
+        assert_eq!(
+            (
+                snapshot.messages_sent,
+                snapshot.errors,
+                snapshot.messages_dropped
+            ),
+            (1, 2, 3)
+        );
+        let text = String::from_utf8(hub.gather_prometheus_text()?.body)?;
+        for (_, _, direction, result, count) in expected {
+            assert_eq!(
+                series_value(
+                    &text,
+                    "ng_gateway_northward_messages_total",
+                    direction,
+                    result
+                )?,
+                count
+            );
+            assert_eq!(
+                series_value(
+                    &text,
+                    "ng_gateway_northward_message_latency_seconds_count",
+                    direction,
+                    result,
+                )?,
+                count + 1
+            );
+        }
+        Ok(())
     }
 }

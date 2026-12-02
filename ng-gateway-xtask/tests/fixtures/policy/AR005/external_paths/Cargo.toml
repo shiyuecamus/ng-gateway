@@ -1,0 +1,3 @@
+[workspace]
+members = ["api", "canonical", "obsolete"]
+resolver = "3"

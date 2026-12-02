@@ -56,13 +56,11 @@ pub struct NorthwardObserverLabels {
 /// - This keeps metrics/logging wiring out of the SDK.
 pub trait ObserverFactory: Send + Sync + 'static {
     /// Create a southward observer for a specific channel instance.
-    #[inline]
     fn create_southward(&self, _: SouthwardObserverLabels) -> Arc<dyn Observer> {
         noop_observer_arc()
     }
 
     /// Create a northward observer for a specific app instance.
-    #[inline]
     fn create_northward(&self, _: NorthwardObserverLabels) -> Arc<dyn Observer> {
         noop_observer_arc()
     }
@@ -73,13 +71,10 @@ pub trait ObserverFactory: Send + Sync + 'static {
 pub struct NoopObserver;
 
 impl Observer for NoopObserver {
-    #[inline]
     fn on_state(&self, _: &ConnectionState) {}
 
-    #[inline]
     fn on_failure(&self, _: &FailureReport) {}
 
-    #[inline]
     fn on_backoff(&self, _: Duration, _: &RetryBudgetSnapshot) {}
 }
 
@@ -91,7 +86,6 @@ impl ObserverFactory for NoopObserverFactory {
     // Use default implementations.
 }
 
-#[inline]
 fn noop_observer_arc() -> Arc<dyn Observer> {
     static OBS: OnceLock<Arc<dyn Observer>> = OnceLock::new();
     Arc::clone(OBS.get_or_init(|| Arc::new(NoopObserver)))

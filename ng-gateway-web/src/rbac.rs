@@ -1,8 +1,8 @@
 //! Registered endpoint rules evaluate the same immutable-user authority as controls.
-use ng_gateway_error::{rbac::RBACError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     authentication::Permission,
     enums::common::{EntityType, Operation},
+    error::{rbac::RBACError, NGResult},
     rbac::{AuthorizationContext, BasePermRule},
 };
 use std::{future::Future, pin::Pin};

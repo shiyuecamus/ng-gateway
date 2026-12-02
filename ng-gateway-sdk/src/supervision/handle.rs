@@ -26,20 +26,12 @@ impl<H> Default for HandleCell<H> {
 }
 
 impl<H> HandleCell<H> {
-    /// Create an empty handle cell.
-    #[inline]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Store a new handle (or clear the handle by passing `None`).
-    #[inline]
     pub fn store(&self, h: Option<Arc<H>>) {
         self.inner.store(h);
     }
 
     /// Load the current handle if available.
-    #[inline]
     pub fn load(&self) -> Option<Arc<H>> {
         self.inner.load_full()
     }

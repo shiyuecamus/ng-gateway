@@ -2,8 +2,9 @@
 
 use super::{Action, Reason, Unit};
 use futures::StreamExt;
-use ng_gateway_error::network::ApJobResult;
-use ng_gateway_models::{settings::NetworkServiceSettings, web::input::RequestInput};
+use ng_gateway_domain::{
+    error::network::ApJobResult, settings::NetworkServiceSettings, web::input::RequestInput,
+};
 use ng_gateway_runtime::admission::{output::Output, ByteLease};
 use std::{
     future::{poll_fn, Future},

@@ -5,13 +5,13 @@ use super::{
     view::PageBudget,
 };
 use ng_engineering_iec61850::{Applicability, ApplicabilityError, ApplicabilityInput};
-use ng_gateway_error::engineering::EngineeringError;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::engineering::{
         AssetInfo, AssetSource, ComparisonEvidence, ComparisonFinding, ComparisonLocation,
         ComparisonPage, ComparisonReason, ComparisonReportOptions, ComparisonReportTriggers,
-        ComparisonRequest, ComparisonStatus, ComparisonSummary, ReportDataSetView,
+        ComparisonRequest, ComparisonStatus, ComparisonSummary, ReportDataSetView, ReportKind,
     },
+    error::engineering::EngineeringError,
     settings::EngineeringSettings,
 };
 use ng_gateway_sdk::engineering::{CapturedDeclarationProvenance, DeclarationSource};
@@ -556,11 +556,17 @@ impl PageBudget {
                 })
             })
             .transpose()?;
+        let (report_kind, label) = match report.kind {
+            ng_proto_iec61850::mms::report::rcb::Kind::Buffered => {
+                (ReportKind::Buffered, "buffered")
+            }
+            ng_proto_iec61850::mms::report::rcb::Kind::Unbuffered => {
+                (ReportKind::Unbuffered, "unbuffered")
+            }
+        };
+        self.charge_text(label)?;
         Ok(ComparisonEvidence::Report {
-            report_kind: self.text(match report.kind {
-                ng_proto_iec61850::mms::report::rcb::Kind::Buffered => "buffered",
-                ng_proto_iec61850::mms::report::rcb::Kind::Unbuffered => "unbuffered",
-            })?,
+            report_kind,
             report_id: report
                 .report_id
                 .as_deref()
@@ -600,12 +606,12 @@ fn invalid(reason: &'static str) -> EngineeringError {
 mod tests {
     use super::{Comparer, EngineeringQuotaMeter, Sources};
     use chrono::Utc;
-    use ng_gateway_error::engineering::EngineeringError;
-    use ng_gateway_models::{
+    use ng_gateway_domain::{
         domain::engineering::{
             AssetInfo, AssetSelection, AssetSource, ComparisonReason, ComparisonRequest,
             ComparisonStatus, XmlEncoding,
         },
+        error::engineering::EngineeringError,
         settings::EngineeringSettings,
     };
     use ng_gateway_sdk::engineering::{
@@ -1059,7 +1065,7 @@ mod tests {
         assert!(matches!(
             finding.observation,
             Some(
-                ng_gateway_models::domain::engineering::ComparisonEvidence::Boolean {
+                ng_gateway_domain::domain::engineering::ComparisonEvidence::Boolean {
                     value: Some(false)
                 }
             )

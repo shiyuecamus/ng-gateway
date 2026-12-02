@@ -1,0 +1,14 @@
+[package]
+name = "p01_directional_schema"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+schemars = "=1.1.0"
+serde_json = "=1.0.154"

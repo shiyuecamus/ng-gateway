@@ -1,11 +1,11 @@
 //! Count and refusal observations on the original app publication admission.
 
 use chrono::Utc;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{
         app_configuration::AppConfigurationQuotaSnapshot, QuotaAmount, QuotaUsage,
     },
+    error::{NGError, NGResult},
     settings::AppConfigurationSettings,
 };
 use parking_lot::Mutex;

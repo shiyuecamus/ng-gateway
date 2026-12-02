@@ -4,21 +4,22 @@ use super::{
     capacity::{EventCapacity, EventQueuePause},
     NorthwardEventEnvelope, NorthwardEventsBus,
 };
-use ng_gateway_common::metrics::{
-    channel::{bounded, InstrumentedReceiver},
-    NGMetricsHub,
+use ng_gateway_common::{
+    metrics::{
+        channel::{bounded, InstrumentedReceiver},
+        NGMetricsHub,
+    },
+    settings::resource_quotas::{configuration, SOURCE_OBSERVATION_RESERVATION_BYTES},
 };
-use ng_gateway_common::settings::resource_quotas::{
-    configuration, SOURCE_OBSERVATION_RESERVATION_BYTES,
-};
-use ng_gateway_error::{NGError, NGResult};
 #[cfg(test)]
-use ng_gateway_models::web::input::RequestInput;
-use ng_gateway_models::{
+use ng_gateway_domain::web::input::RequestInput;
+use ng_gateway_domain::{
     domain::resource_quota::{
         northward_queue::{NorthwardEventQueueLimit, NorthwardEventQueueQuotaPatch},
-        QuotaApplyContext, QuotaPolicyWitness,
+        QuotaPolicyWitness,
     },
+    error::{NGError, NGResult},
+    ports::runtime_quotas::QuotaApplyContext,
     settings::Settings,
 };
 use ng_gateway_runtime::admission::blocking::BlockingWork;

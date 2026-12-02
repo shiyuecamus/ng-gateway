@@ -1,3 +1,4 @@
+#[path = "support/common.rs"]
 mod common;
 #[path = "support/manual_settings.rs"]
 mod manual_settings;
@@ -5,13 +6,10 @@ mod manual_settings;
 use common::{build_init_context, build_modbus_tcp_topology, init_tracing, TestPointConfig};
 use manual_settings::{SLAVE_ID, SLAVE_IP, SLAVE_PORT};
 use ng_driver_modbus::{connector::ModbusConnector, types::ModbusFunctionCode};
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     northward::NorthwardData,
-    southward::{
-        supervised::SupervisedDriver,
-        types::{AccessMode, DataType},
-        Driver,
-    },
+    southward::{supervised::SupervisedDriver, types::AccessMode, Driver},
     supervision::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
@@ -102,7 +100,7 @@ async fn test_modbus_tcp_collect() {
         loop {
             let state = conn_rx.borrow().clone();
             tracing::debug!("Current connection state: {:?}", state);
-            if state.is_connected() {
+            if state.phase.is_connected() {
                 break;
             }
             if conn_rx.changed().await.is_err() {
@@ -188,9 +186,9 @@ fn collection_context(
             attempt: 1,
         },
         ng_gateway_sdk::collection::plan::CollectionPlan::from_items(items, {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )

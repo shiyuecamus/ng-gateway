@@ -1,0 +1,70 @@
+{
+  "phase": "P01",
+  "schema_version": 2,
+  "sites": [
+    {
+      "file": "ng-gateway-core/src/northward/extension/mod.rs",
+      "span": {
+        "start": 3502,
+        "end": 3552
+      },
+      "callee": "sync::mpsc::bounded::channel",
+      "owner": "northward::extension::HostExtensionStoreHub",
+      "count_limit": "ExtensionStoreSettings.max_pending across accepted requests, bounded by MAX_PERMITS",
+      "byte_limit": "ExtensionStoreSettings.max_bytes, charging the serialized request limit and reserved result limit",
+      "reserve": "Admission::acquire before request construction and queue send",
+      "release": "Admission::drop after the last Message, started SQL operation or Reply owner retires",
+      "cancellation": "The original request deadline and State::close stop admission; already-started SQL stays owned",
+      "drain": "HostExtensionStoreHub::shutdown retains and awaits the actor join and preserves a failed join",
+      "source_sha256": {
+        "ng-gateway-core/src/northward/extension/mod.rs": "a72f7bd023c503e61e47b256b92c92ef11f2b0b27dcc192921114aeafa12ba26",
+        "ng-gateway-core/src/northward/extension/capacity.rs": "7d920e0888a1cb471256eb70e372e4874467a32a8e2138aa0f71cad495493135",
+        "ng-gateway-domain/src/settings.rs": "195c05fa8db052b264ac64f12f284e3d3a8e604c95efd4708637bf6a4e7cdcb6",
+        "ng-gateway-core/tests/unit/northward/extension/mod.rs": "80174f6a9e719f7b4ebb41a01f002fefe5b1e95006045dd961da6069fbfede44",
+        "Cargo.lock": "9e64ead971d2ee6c0d73bfc22eae36e0b73e8db879fc2ce2b16b73facf5a3994",
+        "ng-gateway-xtask/policy/phase-01/system-baseline-cases.json": "df22e798acd3cc873d52a6d89afe044ca091e39fed2f64fd8052372939a69d71"
+      },
+      "behavior_cases": [
+        "queued-and-started-sql-retirement"
+      ]
+    },
+    {
+      "file": "ng-gateway-core/src/southward/snapshot_gc/mod.rs",
+      "span": {
+        "start": 3655,
+        "end": 3678
+      },
+      "callee": "southward::snapshot_gc::queue::Mailbox::open",
+      "owner": "southward::snapshot_gc::SnapshotGcRuntime and its private Mailbox",
+      "count_limit": "16 SPSC mailboxes with 1024 i32 slots each; one scheduler and at most one synchronous prune in flight per worker",
+      "byte_limit": "65536 bytes of fixed aggregate ID slots plus actual Shared<Mailbox> control layouts and the exact charged 16-Sender Buffer; original TaskSet registry and concrete admitted task frames separately owned",
+      "reserve": "Mailbox::open admits physical Shared storage in the original host ByteBudget before constructing either endpoint; the fixed producer table and real task futures reserve against the same original domain",
+      "release": "The last real sender/receiver alias frees its original physical shared object before releasing credit; the producer table and retained task handles retire with their actual owners",
+      "cancellation": "Startup refusal cancels already-registered tasks; biased original cancellation may discard untouched IDs but cannot interrupt an already-started synchronous prune; one Notify permit wakes the sole receiver",
+      "drain": "Southward shutdown closes before waiting; SnapshotGcRuntime joins the real 17 registered tasks against its first original deadline, retaining handles on timeout or abandoned wait",
+      "behavior_cases": [
+        "snapshot-fifo-full-reuse",
+        "snapshot-fifo-original-budget",
+        "snapshot-fifo-cancelled-wait",
+        "snapshot-fifo-start-rollback",
+        "snapshot-fifo-active-prune",
+        "snapshot-fifo-original-deadline"
+      ],
+      "source_sha256": {
+        "ng-gateway-core/src/southward/snapshot_gc/mod.rs": "f49982815eb7821e6372a9578936808a0bbb702272eeb3f2ccced6bf97ed9d9b",
+        "ng-gateway-core/src/southward/snapshot_gc/queue.rs": "dc6b6ea323cc267b528c5a1d23130f8f0d77a64c661525177015fc6b67bf2065",
+        "ng-gateway-core/tests/unit/southward/snapshot_gc_lifecycle.rs": "6d89ea362d6151990587b68c2ec0452031d5934f9b75d991cb0af9601b7cb35e",
+        "ng-gateway-core/src/lib.rs": "1da1aeee77ff1281e74e513716bbb402801e0ebded877361fde8861647294b4a",
+        "ng-gateway-core/src/southward/mod.rs": "a2aac8b732c563265e4b71eed40c7bb5bbdcb880176dc3d2be829a97734077bb",
+        "ng-gateway-core/src/southward/manager.rs": "36c9ae8e513b136cfc929b5861fb8a23061879bd6d51dc7ff6f9abf564971bb2",
+        "ng-gateway-core/src/southward/lifecycle.rs": "2f0a0dfcaceaa2cc6888dea7ce7d8eff89dc6cee0c73219ed1b2475a13fd0f18",
+        "ng-gateway-runtime/src/allocation/mod.rs": "092f2ef63d6f749de139e0087ad9f977590c117524a1c1a6ad08db87daaee464",
+        "ng-gateway-runtime/src/admission/task.rs": "143cabfd78c3896adffe50538e398089131723ca23100135fd177d2373542ea6",
+        "ng-gateway-runtime/src/admission/future.rs": "d713dd7bcd711eef88450d4e5ff9b43a738eaad0c5082342b65e742c4d36cdc6",
+        "Cargo.lock": "9e64ead971d2ee6c0d73bfc22eae36e0b73e8db879fc2ce2b16b73facf5a3994",
+        "ng-gateway-core/Cargo.toml": "771bb3e8faafb3b5bbd6049ca45bc97bd1d8664798a5bf6a6ddc3ec4cac6ec66",
+        "ng-gateway-xtask/policy/phase-01/system-current-cases.json": "798e84dc70d9660a6d77dd9035ca33820cd4d64fb3697eba51f5542b49f9bf0a"
+      }
+    }
+  ]
+}

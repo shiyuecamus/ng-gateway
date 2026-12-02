@@ -88,3 +88,5 @@ tests/output/
 /*.pfx
 # Generated stores are rebuilt from the frontend stage inside the builder.
 /ng-gateway-web/ui-dist/
+# Local verification archives are outside the build inputs.
+/roadmap/evidence/

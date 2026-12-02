@@ -3,11 +3,13 @@ use super::{
     list_tests::{
         principal, receiving, request, web_owner, OwnedSystem, ScriptedAuthority, TestResult,
     },
+    projection::ControlDetailsResponse,
     ControlReadPrincipal,
 };
 use crate::{
     extractors::{ValidatedPath, ValidatedQuery},
     ingress::{owner::Owner, RequestArrival},
+    response::{error::WebError, handler::RetainResponse, WebResponse},
 };
 use actix_web::{
     body::MessageBody, dev::Payload, http::StatusCode, middleware::from_fn, test, web, App, Error,
@@ -15,23 +17,22 @@ use actix_web::{
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use ng_gateway_error::web::WebError;
-use ng_gateway_models::{
+use ng_gateway_contracts::management::control::{ControlByKeyRequest, ControlDetailRequest};
+use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
     domain::{
         control::{ControlOperation, ControlOperationEvent},
-        control_request::{ControlIdentityQuery, ControlOperationDetails},
+        control_request::ControlOperationDetails,
     },
     rbac::AuthorizationContext,
-    web::WebResponse,
+};
+use ng_gateway_models::control::{
+    binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+    state::ControlOperationState,
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, DataLease},
     allocation::{Buffer, Shared},
-};
-use ng_gateway_sdk::{
-    control_binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
-    control_operation::ControlOperationState,
 };
 use serde_json::Value;
 use std::{io, mem::size_of, sync::Arc};
@@ -131,12 +132,13 @@ async fn uuid_path_keeps_native_scalar_cardinality_nil_and_error_text() -> TestR
     ] {
         let request = matched_request(&owner, pattern, uri).await?;
         let expected = web::Path::<Uuid>::from_request(&request, &mut Payload::None).await;
-        let actual = ValidatedPath::<Uuid>::from_request(&request, &mut Payload::None).await;
+        let actual =
+            ValidatedPath::<ControlDetailRequest>::from_request(&request, &mut Payload::None).await;
         assert_eq!(expected.is_ok(), success, "native branch: {uri}");
         match (expected, actual) {
             (Ok(expected), Ok(actual)) => {
                 let actual = actual.into_inner();
-                assert_eq!(*actual, expected.into_inner());
+                assert_eq!(actual.0, expected.into_inner());
                 assert_eq!(actual.storage_credit().bytes(), 0);
                 assert!(actual
                     .storage_credit()
@@ -167,7 +169,7 @@ async fn uuid_path_receiving_refuses_recovers_and_retains_final_wire_alias() -> 
     )
     .await?;
     let pressure = occupy(&original)?;
-    let error = ValidatedPath::<Uuid>::from_request(&request, &mut Payload::None)
+    let error = ValidatedPath::<ControlDetailRequest>::from_request(&request, &mut Payload::None)
         .await
         .err()
         .ok_or_else(|| io::Error::other("full UUID receiving domain accepted"))?;
@@ -177,12 +179,13 @@ async fn uuid_path_receiving_refuses_recovers_and_retains_final_wire_alias() -> 
     );
     drop(error);
     drop(pressure);
-    let input = ValidatedPath::<Uuid>::from_request(&request, &mut Payload::None)
+    let input = ValidatedPath::<ControlDetailRequest>::from_request(&request, &mut Payload::None)
         .await?
         .into_inner();
-    assert!(input.is_nil());
+    assert!(input.0.is_nil());
     let response = input
-        .map(|id| Ok::<_, WebError>(WebResponse::ok(id)))
+        .map(|ControlDetailRequest(id)| Ok::<_, WebError>(WebResponse::ok(id)))
+        .retain_response()
         .respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
@@ -207,22 +210,22 @@ async fn identity_query_keeps_native_required_unknown_duplicate_and_backend_inva
 ) -> TestResult {
     let owner = web_owner()?;
     for (raw, success) in [
-        ("idempotencyKey=known", true),
-        ("idempotencyKey=", true),
-        ("idempotencyKey=%00", true),
-        ("idempotencyKey=a%2Bb%FF", true),
+        ("idempotency_key=known", true),
+        ("idempotency_key=", true),
+        ("idempotency_key=%00", true),
+        ("idempotency_key=a%2Bb%FF", true),
         ("", false),
         ("unknown=x", false),
-        ("idempotencyKey=a&idempotencyKey=b", false),
-        ("idempotencyKey=a&unknown=x", false),
-        ("unknown=x&idempotencyKey=a", false),
+        ("idempotency_key=a&idempotency_key=b", false),
+        ("idempotency_key=a&unknown=x", false),
+        ("unknown=x&idempotency_key=a", false),
+        ("idempotencyKey=a", false),
     ] {
-        let expected = web::Query::<ControlIdentityQuery>::from_query(raw).map_err(Error::from);
+        let expected = web::Query::<ControlByKeyRequest>::from_query(raw).map_err(Error::from);
         assert_eq!(expected.is_ok(), success);
         let request = request(&owner, raw)?;
         let actual =
-            ValidatedQuery::<ControlIdentityQuery>::from_request(&request, &mut Payload::None)
-                .await;
+            ValidatedQuery::<ControlByKeyRequest>::from_request(&request, &mut Payload::None).await;
         match (expected, actual) {
             (Ok(expected), Ok(actual)) => {
                 let actual = actual.into_inner();
@@ -241,9 +244,9 @@ async fn identity_query_keeps_native_required_unknown_duplicate_and_backend_inva
             _ => return Err(io::Error::other("native identity query diverged").into()),
         }
     }
-    let raw = format!("idempotencyKey={}", "x".repeat(1024));
+    let raw = format!("idempotency_key={}", "x".repeat(1024));
     let request = request(&owner, &raw)?;
-    let value = ValidatedQuery::<ControlIdentityQuery>::from_request(&request, &mut Payload::None)
+    let value = ValidatedQuery::<ControlByKeyRequest>::from_request(&request, &mut Payload::None)
         .await?
         .into_inner();
     assert_eq!(
@@ -263,9 +266,9 @@ async fn by_key_principal_transfer_is_zero_recharge_and_null_response_keeps_orig
     let owner = web_owner()?;
     let original = owner.allocation_budget().clone();
     let baseline = original.used_bytes();
-    let request = request(&owner, "idempotencyKey=a%2Bb")?;
+    let request = request(&owner, "idempotency_key=a%2Bb")?;
     let pressure = occupy(&original)?;
-    let error = ValidatedQuery::<ControlIdentityQuery>::from_request(&request, &mut Payload::None)
+    let error = ValidatedQuery::<ControlByKeyRequest>::from_request(&request, &mut Payload::None)
         .await
         .err()
         .ok_or_else(|| io::Error::other("full identity receiving domain accepted"))?;
@@ -275,7 +278,7 @@ async fn by_key_principal_transfer_is_zero_recharge_and_null_response_keeps_orig
     );
     drop(error);
     drop(pressure);
-    let input = ValidatedQuery::<ControlIdentityQuery>::from_request(&request, &mut Payload::None)
+    let input = ValidatedQuery::<ControlByKeyRequest>::from_request(&request, &mut Payload::None)
         .await?
         .into_inner();
     let principal = ControlReadPrincipal {
@@ -292,7 +295,8 @@ async fn by_key_principal_transfer_is_zero_recharge_and_null_response_keeps_orig
     drop(pressure);
     // A missing by-key result remains200/null, with the same accepted input receipt.
     let response = input
-        .map(|_| Ok::<_, WebError>(WebResponse::ok(None::<ControlOperationDetails>)))
+        .map(|_| Ok::<_, WebError>(WebResponse::ok(None::<ControlDetailsResponse>)))
+        .retain_response()
         .respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
@@ -479,29 +483,34 @@ async fn retained_details_decimal_wire_and_last_alias_survive_output_refusal_and
     let input = receiving(&owner)?;
     let value = details_value(input.storage_credit())?;
     let response = input
-        .map(|_| Ok::<_, WebError>(WebResponse::ok(value)))
+        .map(|_| Ok::<_, WebError>(WebResponse::ok(ControlDetailsResponse(value))))
+        .retain_response()
         .respond_to(&test::TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::OK);
     let body = bytes(response.into_body())?;
     let wire: Value = serde_json::from_slice(&body)?;
     assert_eq!(
-        wire["data"]["operation"]["authorityBindingRevision"],
+        wire["data"]["operation"]["authority_binding_revision"],
         "9223372036854775807"
     );
     assert_eq!(
-        wire["data"]["operation"]["configurationRevision"],
+        wire["data"]["operation"]["configuration_revision"],
         "9223372036854775807"
     );
-    assert_eq!(wire["data"]["operation"]["eventCount"], "1");
+    assert_eq!(wire["data"]["operation"]["event_count"], "1");
     assert_eq!(wire["data"]["events"][0]["sequence"], "1");
     assert_eq!(
-        wire["data"]["operation"]["binding"]["footprints"][0]["endExclusive"],
+        wire["data"]["operation"]["binding"]["footprints"][0]["end_exclusive"],
         "9223372036854775807"
     );
     assert_eq!(
         wire["data"]["events"][0]["reason"],
         "Historical \"reason\" 界\n"
     );
+    assert!(wire["data"]
+        .get("current_observation")
+        .is_some_and(Value::is_null));
+    assert!(wire["data"].get("canCancel").is_none());
     let alias = body.clone();
     let retained = original.used_bytes();
     drop(body);
@@ -511,16 +520,19 @@ async fn retained_details_decimal_wire_and_last_alias_survive_output_refusal_and
     assert_eq!(original.used_bytes(), baseline);
     let input = receiving(&owner)?;
     let value = details_value(input.storage_credit())?;
-    let reply = input.map(|_| Ok::<_, WebError>(WebResponse::ok(value)));
+    let reply = input.map(|_| Ok::<_, WebError>(WebResponse::ok(ControlDetailsResponse(value))));
     let pressure = occupy(&original)?;
-    let refused = reply.respond_to(&test::TestRequest::get().to_http_request());
+    let refused = reply
+        .retain_response()
+        .respond_to(&test::TestRequest::get().to_http_request());
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(refused);
     drop(pressure);
     let input = receiving(&owner)?;
     let value = details_value(input.storage_credit())?;
     let response = input
-        .map(|_| Ok::<_, WebError>(WebResponse::ok(value)))
+        .map(|_| Ok::<_, WebError>(WebResponse::ok(ControlDetailsResponse(value))))
+        .retain_response()
         .respond_to(&test::TestRequest::get().to_http_request());
     assert_eq!(response.status(), StatusCode::OK);
     drop(response);

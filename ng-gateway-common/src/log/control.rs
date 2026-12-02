@@ -6,8 +6,12 @@
 //! - **Driver propagation**: best-effort sink to push effective levels to `cdylib` drivers.
 
 use dashmap::DashMap;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{domain::system_settings::LogLevel, settings::LoggingControl};
+use ng_gateway_domain::{
+    domain::system_settings::{LogLevel, TtlRange},
+    error::{NGError, NGResult},
+    ports::logging::{ActiveLogOverride, LogOverrideScope, LogScopeState, ScopedLogging},
+    settings::LoggingControl,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -18,14 +22,6 @@ use std::{
 };
 use tracing::Instrument;
 use uuid::Uuid;
-
-/// Override scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogOverrideScope {
-    Global,
-    Channel(i32),
-    App(i32),
-}
 
 /// A single override lease.
 #[derive(Debug, Clone)]
@@ -55,7 +51,6 @@ pub fn set_change_sink(sink: Arc<dyn LogOverrideChangeSink>) -> bool {
     CHANGE_SINK.set(sink).is_ok()
 }
 
-#[inline]
 fn notify_change(scope: LogOverrideScope, level_u8: u8) {
     if let Some(sink) = CHANGE_SINK.get() {
         sink.on_effective_level_change(scope, LogLevel::from(level_u8));
@@ -106,14 +101,12 @@ impl From<LoggingControl> for LogControlSettings {
 }
 
 impl LogControlSettings {
-    #[inline]
     pub fn clamp_override_ttl_ms(&self, ttl_ms: u64) -> u64 {
         let min = self.override_min_ttl_ms.max(1);
         let max = self.override_max_ttl_ms.max(min);
         ttl_ms.clamp(min, max)
     }
 
-    #[inline]
     pub fn validate_override_ttl_ms(&self, ttl_ms: u64) -> NGResult<()> {
         let min = self.override_min_ttl_ms.max(1);
         let max = self.override_max_ttl_ms.max(min);
@@ -178,13 +171,11 @@ impl LogOverrideManager {
     }
 
     /// Effective global max level.
-    #[inline]
     pub fn effective_global_level(&self) -> LogLevel {
         LogLevel::from(self.global_level.load(Ordering::Relaxed))
     }
 
     /// Effective max level for a channel (fallback to global).
-    #[inline]
     pub fn effective_channel_level(&self, channel_id: i32) -> LogLevel {
         if let Some(v) = self.channel_levels.get(&channel_id) {
             return LogLevel::from(*v);
@@ -193,7 +184,6 @@ impl LogOverrideManager {
     }
 
     /// Effective max level for an app (fallback to global).
-    #[inline]
     pub fn effective_app_level(&self, app_id: i32) -> LogLevel {
         if let Some(v) = self.app_levels.get(&app_id) {
             return LogLevel::from(*v);
@@ -451,18 +441,15 @@ pub fn init(settings: LogControlSettings) -> NGResult<Arc<LogControlRuntime>> {
 }
 
 /// Get global runtime.
-#[inline]
 pub fn global() -> Option<&'static Arc<LogControlRuntime>> {
     GLOBAL.get()
 }
 
 impl LogControlRuntime {
-    #[inline]
     pub fn settings(&self) -> LogControlSettings {
         *self.settings.read()
     }
 
-    #[inline]
     pub fn overrides(&self) -> Arc<LogOverrideManager> {
         Arc::clone(&self.overrides)
     }
@@ -470,5 +457,50 @@ impl LogControlRuntime {
     pub fn apply_settings(&self, new_settings: LogControlSettings) {
         *self.settings.write() = new_settings;
         self.overrides.update_settings(&new_settings);
+    }
+}
+
+impl ScopedLogging for LogControlRuntime {
+    fn scope_state(&self, scope: LogOverrideScope) -> LogScopeState {
+        let effective = match scope {
+            LogOverrideScope::Global => self.overrides.effective_global_level(),
+            LogOverrideScope::Channel(id) => self.overrides.effective_channel_level(id),
+            LogOverrideScope::App(id) => self.overrides.effective_app_level(id),
+        };
+        let active_override =
+            self.overrides
+                .active_scope_lease(scope)
+                .map(|lease| ActiveLogOverride {
+                    level: lease.level,
+                    ttl_ms: lease.ttl_ms,
+                    expires_at_ms: lease.expires_at_ms,
+                });
+        let settings = self.settings();
+        LogScopeState {
+            effective,
+            active_override,
+            ttl: TtlRange {
+                min_ms: settings.override_min_ttl_ms,
+                max_ms: settings.override_max_ttl_ms,
+                default_ms: settings.override_default_ttl_ms,
+            },
+        }
+    }
+
+    fn set_override(
+        &self,
+        scope: LogOverrideScope,
+        level: LogLevel,
+        ttl_ms: Option<u64>,
+    ) -> NGResult<()> {
+        let settings = self.settings();
+        let ttl_ms = ttl_ms.unwrap_or(settings.override_default_ttl_ms);
+        settings.validate_override_ttl_ms(ttl_ms)?;
+        self.overrides.set_temporary_override(scope, level, ttl_ms);
+        Ok(())
+    }
+
+    fn clear_override(&self, scope: LogOverrideScope) {
+        self.overrides.clear_scope(scope);
     }
 }

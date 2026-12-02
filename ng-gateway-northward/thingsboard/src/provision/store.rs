@@ -6,14 +6,13 @@ use crate::{
     mqtt::ScopeDigest,
     payload,
 };
-use ng_gateway_runtime::{
+use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     allocation::BackingOwner,
-};
-use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::extension::ExtensionStore,
 };
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -215,8 +214,10 @@ mod tests {
         identity::tests::MemoryStore,
         provision::ProvisionCredentials,
     };
-    use ng_gateway_runtime::admission::ByteBudget;
-    use ng_gateway_sdk::{error::NorthwardError, northward::extension::ExtensionStore};
+    use ng_gateway_sdk::{
+        admission::ByteBudget, error::NorthwardError, northward::extension::ExtensionStore,
+    };
+
     use serde_json::json;
     use std::{
         error::Error,

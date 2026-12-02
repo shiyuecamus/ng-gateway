@@ -6,16 +6,17 @@
 use super::projection::{Projection, Samples};
 use crate::config::{config_error, PathStep};
 use chrono::{DateTime, Utc};
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_models::sample::{Freshness, SampleOrigin};
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
-    sample::{Freshness, SampleOrigin},
     southward::{
         transport::ethernet::{EthernetCaptureRegistry, EthernetRuntimeLease},
         RuntimeDevice, RuntimePoint,
     },
 };
+
 use ng_proto_iec61850::{
     asn1::retention::Pool,
     error::ProtocolError,
@@ -267,8 +268,10 @@ impl Source {
             Arc::clone(&context.retained_frames),
         )
         .map_err(protocol_error)?;
-        let work =
-            ng_gateway_sdk::ingress::IngressWork::new(context.generation, &context.pending_samples);
+        let work = context
+            .ingress
+            .open_work(context.generation, &context.pending_samples)
+            .map_err(protocol_error)?;
         Ok(Self {
             guard,
             projection,
@@ -425,7 +428,8 @@ impl Source {
                             "GOOSE host receipt does not cover every projected point".into(),
                         ));
                     }
-                    let admitted = elapsed(self.context.clock_origin, receipt.admitted_at)?;
+                    let admitted =
+                        elapsed(self.context.clock_origin, receipt.admitted_no_later_than)?;
                     let completed = elapsed(self.context.clock_origin, Instant::now())?;
                     let commit = plan
                         .commit(

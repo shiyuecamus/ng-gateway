@@ -1,9 +1,9 @@
 //! Current AP file bytes retained in the original domain before parsing.
 
 use super::{FundedPath, AP_ENV_FILE, HOSTAPD_CONF_FILE};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::network::{ApMode, ApStatus, ConfigureApRequest, WifiBand, WifiSecurity},
+    error::{NGError, NGResult},
     web::input::RequestInput,
 };
 use ng_gateway_runtime::{admission::ByteLease, allocation::BackingOwner};
@@ -202,9 +202,9 @@ impl CurrentApFiles {
         Self::ensure_clear(context, directory)?;
         let original = context.origin().allocation_budget();
         let hostapd = FundedPath::new(original, directory, Some(HOSTAPD_CONF_FILE))
-            .map_err(crate::network::platform::input_failure)?;
+            .map_err(NGError::network_admission)?;
         let environment = FundedPath::new(original, directory, Some(AP_ENV_FILE))
-            .map_err(crate::network::platform::input_failure)?;
+            .map_err(NGError::network_admission)?;
         Ok(Self {
             hostapd: Self::read_file(context, &hostapd.value)?,
             environment: Self::read_file(context, &environment.value)?,
@@ -222,7 +222,7 @@ impl CurrentApFiles {
             directory,
             Some(AP_ENV_FILE),
         )
-        .map_err(crate::network::platform::input_failure)?;
+        .map_err(NGError::network_admission)?;
         Self::read_file(context, &path.value)
     }
 
@@ -235,26 +235,24 @@ impl CurrentApFiles {
 
     /// A fixed pending intent is not an invitation to replay or read a mixed generation.
     pub(super) fn ensure_clear(context: &RequestInput<()>, directory: &str) -> NGResult<()> {
-        context
-            .check()
-            .map_err(crate::network::platform::input_failure)?;
+        context.check().map_err(NGError::network_admission)?;
         let path = FundedPath::new(
             context.origin().allocation_budget(),
             directory,
             Some(".ap-config.intent"),
         )
-        .map_err(crate::network::platform::input_failure)?;
+        .map_err(NGError::network_admission)?;
         match fs::symlink_metadata(&path.value) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Ok(_) => Err(ng_gateway_error::network::ApFileFault::new(
+            Ok(_) => Err(ng_gateway_domain::error::network::ApFileFault::new(
                 3,
-                ng_gateway_error::network::ApFileStage::Pending,
+                ng_gateway_domain::error::network::ApFileStage::Pending,
                 &io::ErrorKind::AlreadyExists.into(),
             )
             .into()),
-            Err(error) => Err(ng_gateway_error::network::ApFileFault::new(
+            Err(error) => Err(ng_gateway_domain::error::network::ApFileFault::new(
                 3,
-                ng_gateway_error::network::ApFileStage::Prepare,
+                ng_gateway_domain::error::network::ApFileStage::Prepare,
                 &error,
             )
             .into()),
@@ -269,7 +267,7 @@ impl CurrentApFiles {
     ) -> NGResult<Option<BackingOwner<String, ByteLease>>> {
         Self::ensure_clear(context, directory)?;
         let path = FundedPath::new(context.origin().allocation_budget(), directory, Some(name))
-            .map_err(crate::network::platform::input_failure)?;
+            .map_err(NGError::network_admission)?;
         Self::read_optional(context, &path.value, None)
     }
 
@@ -291,11 +289,11 @@ impl CurrentApFiles {
     ) -> NGResult<BackingOwner<String, ByteLease>> {
         Self::ensure_clear(context, directory)?;
         let path = FundedPath::new(context.origin().allocation_budget(), directory, Some(name))
-            .map_err(crate::network::platform::input_failure)?;
+            .map_err(NGError::network_admission)?;
         Self::read_optional(context, &path.value, Some(role))?.ok_or_else(|| {
-            ng_gateway_error::network::ApFileFault::new(
+            ng_gateway_domain::error::network::ApFileFault::new(
                 role,
-                ng_gateway_error::network::ApFileStage::Prepare,
+                ng_gateway_domain::error::network::ApFileStage::Prepare,
                 &io::ErrorKind::NotFound.into(),
             )
             .into()
@@ -307,13 +305,11 @@ impl CurrentApFiles {
         path: &Path,
         required: Option<u8>,
     ) -> NGResult<Option<BackingOwner<String, ByteLease>>> {
-        context
-            .check()
-            .map_err(crate::network::platform::input_failure)?;
+        context.check().map_err(NGError::network_admission)?;
         let unavailable = |error: io::Error| match required {
-            Some(role) => Err(ng_gateway_error::network::ApFileFault::new(
+            Some(role) => Err(ng_gateway_domain::error::network::ApFileFault::new(
                 role,
-                ng_gateway_error::network::ApFileStage::Prepare,
+                ng_gateway_domain::error::network::ApFileStage::Prepare,
                 &error,
             )
             .into()),
@@ -366,9 +362,7 @@ impl CurrentApFiles {
         bytes.resize(length, 0);
         let mut filled = 0;
         while filled < length {
-            context
-                .check()
-                .map_err(crate::network::platform::input_failure)?;
+            context.check().map_err(NGError::network_admission)?;
             match file.read(&mut bytes[filled..]) {
                 Ok(0) => break,
                 Ok(count) => filled += count,
@@ -383,9 +377,7 @@ impl CurrentApFiles {
         if filled == length {
             let mut extra = [0u8; 1];
             loop {
-                context
-                    .check()
-                    .map_err(crate::network::platform::input_failure)?;
+                context.check().map_err(NGError::network_admission)?;
                 match file.read(&mut extra) {
                     Ok(0) => break,
                     Ok(_) => return Err(NGError::DataAdmission),

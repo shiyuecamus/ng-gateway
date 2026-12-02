@@ -14,17 +14,20 @@ use super::{
 };
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
+use ng_gateway_models::{
+    control::phase::ControlSendPhase,
+    sample::PointSample,
+    value::{text::BoundedText, NGValue},
+};
 use ng_gateway_sdk::{
     collection::output::CollectionOutput,
-    control::{ControlContext, ControlOutcome, ControlSendPhase},
+    control::{ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
-    sample::PointSample,
     southward::{
         supervised::SouthwardHandle, types::AccessMode, validation::downcast_parameters,
         CollectItem, CollectionGroupKey, RuntimeAction, RuntimeDevice, RuntimeParameter,
         RuntimePoint,
     },
-    value::{text::BoundedText, NGValue},
 };
 use ng_proto_s7::scalar::ScalarType;
 use std::sync::Arc;
@@ -46,7 +49,6 @@ impl S7Handle {
     const KIND_S7_CHANNEL: u32 = 0x5337_4348;
 
     /// Create a new handle for the given channel (no I/O).
-    #[inline]
     pub fn new(inner: Arc<S7Channel>) -> Self {
         Self {
             inner,
@@ -57,18 +59,15 @@ impl S7Handle {
     /// Attach a protocol session for this attempt.
     ///
     /// This is called exactly once per attempt, after the session becomes Active.
-    #[inline]
     pub(crate) fn attach_session(&self, session: Arc<Connection>) {
         self.session.store(Some(session));
     }
 
     /// Detach protocol session (best-effort).
-    #[inline]
     pub(crate) fn detach_session(&self) {
         self.session.store(None);
     }
 
-    #[inline]
     fn load_session(&self) -> DriverResult<Arc<Connection>> {
         self.session
             .load_full()
@@ -80,9 +79,9 @@ impl S7Handle {
 impl SouthwardHandle for S7Handle {
     fn resolve_control_binding(
         &self,
-        authority_id: ng_gateway_sdk::control_binding::PhysicalAuthorityId,
+        authority_id: ng_gateway_models::control::binding::PhysicalAuthorityId,
         request: ng_gateway_sdk::control::ControlBindingRequest<'_>,
-    ) -> DriverResult<ng_gateway_sdk::control_binding::ControlBinding> {
+    ) -> DriverResult<ng_gateway_models::control::binding::ControlBinding> {
         crate::control::resolve(authority_id, request)
     }
 
@@ -92,7 +91,6 @@ impl SouthwardHandle for S7Handle {
             .map(|d| CollectionGroupKey::from_u64(Self::KIND_S7_CHANNEL, d.channel_id as u64))
     }
 
-    #[inline]
     #[instrument(level = "debug", skip_all)]
     async fn collect_data(
         &self,
@@ -208,7 +206,6 @@ impl SouthwardHandle for S7Handle {
         output.finish(Utc::now())
     }
 
-    #[inline]
     #[instrument(level = "debug", skip_all)]
     async fn execute_action(
         &self,

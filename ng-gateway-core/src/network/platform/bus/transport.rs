@@ -3,7 +3,7 @@
 
 use super::frame::Frame;
 use async_trait::async_trait;
-use ng_gateway_models::settings::NetworkBusSettings;
+use ng_gateway_domain::settings::NetworkBusSettings;
 use ng_gateway_runtime::{admission::ByteLease, allocation::Shared};
 use rustix::net::{
     recvmsg, sendmsg, shutdown, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,

@@ -3,28 +3,23 @@
 use crate::{
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
-    AppState,
+    response::{error::WebError, WebResult},
+    ManagementServices,
 };
 use actix_web::{
     http::{header, Method},
     web, HttpRequest, HttpResponse,
 };
 use futures_util::StreamExt;
-use ng_gateway_common::permission::NGPermChecker;
-use ng_gateway_error::NGError;
-use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
-use ng_gateway_models::{
-    domain::{
-        capability::{CapabilityTarget, Observation},
-        configuration::ConfigurationRevision,
-    },
+use ng_gateway_domain::{
+    domain::{capability::CapabilityTarget, configuration::ConfigurationRevision},
     enums::common::{EntityType, Operation},
-    rbac::PermRule,
-    rbac::SYSTEM_ADMIN_ROLE_CODE,
+    error::{rbac::RBACError, NGError},
+    ports::capability::Observation,
+    rbac::{PermRule, SYSTEM_ADMIN_ROLE_CODE},
     PermChecker,
 };
 use serde::Deserialize;
-use std::sync::Arc;
 use tokio::time::timeout_at;
 
 /// This is the sole registered namespace under the installed channel owner.
@@ -36,7 +31,7 @@ pub(crate) fn configure_routes(config: &mut web::ServiceConfig) {
 /// Entry permission never substitutes for the exact operation's declared permission.
 pub(crate) async fn init_rbac_rules(
     prefix: &str,
-    permissions: &NGPermChecker,
+    permissions: &dyn PermChecker,
 ) -> WebResult<(), RBACError> {
     for (method, path) in [
         (Method::GET, "/{id}/capabilities"),
@@ -71,12 +66,11 @@ struct CapabilityPath {
 async fn inventory(
     path: web::Path<ChannelPath>,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<HttpResponse> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let result = state
-        .gateway
-        .capabilities()
+        .capabilities
         .inventory(
             CapabilityTarget::Channel(path.id),
             Observation {
@@ -107,7 +101,7 @@ async fn invoke(
     request: HttpRequest,
     mut payload: web::Payload,
     context: RequestContext,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
 ) -> WebResult<HttpResponse> {
     let principal = context.principal.ok_or(WebError::Unauthorized)?;
     let content_type = request
@@ -128,8 +122,7 @@ async fn invoke(
         .parse::<ConfigurationRevision>()
         .map_err(capability_error)?;
     let invocation = state
-        .gateway
-        .capabilities()
+        .capabilities
         .admit(
             CapabilityTarget::Channel(path.id),
             path.capability_id.clone(),

@@ -6,24 +6,22 @@ version = { workspace = true }
 rust-version = { workspace = true }
 
 [package.metadata.ng-plugin-build]
-inputs = ["embed_ui.rs"]
+inputs = ["embed_ui/mod.rs"]
 env = []
 
 # Local
+[dependencies.ng-gateway-models]
+workspace = true
 [dependencies.ng-gateway-common]
 workspace = true
-[dependencies.ng-gateway-core]
-workspace = true
-[dependencies.ng-gateway-error]
+[dependencies.ng-gateway-contracts]
 workspace = true
 [dependencies.ng-gateway-utils]
 workspace = true
-[dependencies.ng-gateway-models]
-workspace = true
-[dependencies.ng-gateway-repository]
+[dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.0.0-boot"
+version = "=0.2.0"
 
 # Actix
 [dependencies.actix-web]
@@ -43,12 +41,6 @@ workspace = true
 [dependencies.serde_json]
 workspace = true
 [dependencies.bytes]
-workspace = true
-
-# Casbin
-
-# ORM
-[dependencies.sea-orm]
 workspace = true
 
 # Async trait
@@ -107,8 +99,10 @@ version = "0.100.0"
 # - Single-binary distribution (Homebrew philosophy)
 # - Offline single-file deployments
 ui-embedded = ["dep:rust-embed"]
+phase01-observation = []
 
 [dev-dependencies]
+ng-gateway-native = { workspace = true }
 ng-gateway-ui-artifact = { workspace = true }
 calamine = "0.38.0"
 rcgen = "0.14.10"
@@ -151,6 +145,9 @@ workspace = true
 
 [dependencies.sha2]
 workspace = true
+
+[dependencies.hmac]
+version = "=0.13.0"
 
 [dependencies.thiserror]
 workspace = true
@@ -212,3 +209,16 @@ workspace = true
 [dev-dependencies.zip]
 version = "=9.0.5"
 default-features = false
+
+[dev-dependencies.ng-gateway-error]
+workspace = true
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../tests/support"
+features = ["sqlite"]
+
+[dev-dependencies.ng-gateway-repository]
+workspace = true
+
+[dev-dependencies.sea-orm]
+workspace = true

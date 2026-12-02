@@ -7,6 +7,10 @@ use super::{test_owner, OwnedSystem};
 use crate::{
     extractors::{validation_failure, ValidatedPath},
     ingress::{owner::Owner, RequestArrival},
+    response::{
+        error::{output_failure, WebError},
+        handler::RetainResponse,
+    },
 };
 use actix_web::{
     body::{BoxBody, MessageBody},
@@ -16,8 +20,7 @@ use actix_web::{
     test, web, App, Error, FromRequest, HttpMessage, HttpRequest, HttpResponse, Responder,
 };
 use bytes::Bytes;
-use ng_gateway_error::web::{output_failure, WebError};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::{common::PathId, driver::PathEntityId},
     web::input::RequestInput,
 };
@@ -124,7 +127,12 @@ where
             .app_data(owner.clone())
             .wrap(from_fn(crate::ingress::bind_output))
             .wrap(from_fn(crate::ingress::capture_arrival))
-            .route(pattern, web::get().to(bounded_route::<T>)),
+            .route(
+                pattern,
+                web::get().to(crate::response::handler::RetainedHandler(
+                    bounded_route::<T>,
+                )),
+            ),
     )
     .await;
     for (uri, status) in cases {
@@ -294,7 +302,7 @@ async fn path_success_keeps_actual_entity_capacity_through_final_body_alias() ->
     assert_eq!(input.storage_credit().bytes(), input.entity.capacity());
     assert!(input.storage_credit().bytes() < encoded.len());
     let reply = input.map(|value| Ok::<_, WebError>(DebugReply(value)));
-    let response = reply.respond_to(&request);
+    let response = reply.retain_response().respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     let body = into_bytes(response.into_body())?;
     drop(request);

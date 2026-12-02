@@ -1,9 +1,9 @@
 //! Exact native scalar projection; inverse transforms remain owned by Core.
+use ng_gateway_models::value::{binary::BinaryValue, data_type::DataType, NGValue};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
-    southward::{codec::ValueCodec, types::DataType},
+    southward::codec::ValueCodec,
     transform::Transform,
-    value::{binary::BinaryValue, NGValue},
 };
 use rust_ethernet_ip::PlcValue;
 use std::{alloc::Layout, sync::Arc};
@@ -145,13 +145,13 @@ mod tests {
         native::read_physical,
         wire::{data_request, reply},
     };
-    use ng_gateway_runtime::admission::ByteBudget;
-    use ng_gateway_sdk::collection::plan::CollectionPlan;
     use ng_gateway_sdk::{
-        collection::{CollectionContext, CollectionIdentity},
+        admission::ByteBudget,
+        collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
         ingress::IngressGeneration,
         southward::{supervised::SouthwardHandle, RuntimeDevice, RuntimePoint},
     };
+
     use rust_ethernet_ip::client::MessagingMode;
     use std::{
         sync::atomic::{AtomicUsize, Ordering},

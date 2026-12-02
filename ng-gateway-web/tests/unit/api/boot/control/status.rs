@@ -1,17 +1,20 @@
 //! Component-level arrival/status/Responder checks; no Gateway or control execution fixture.
-use crate::ingress::{
-    owner::{Origin, Owner},
-    RequestArrival,
+use crate::{
+    ingress::{
+        owner::{Origin, Owner},
+        RequestArrival,
+    },
+    response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
 };
 use actix_web::{
     body::MessageBody, dev::Payload, http::StatusCode, test, FromRequest, HttpMessage, HttpRequest,
     Responder,
 };
 use bytes::Bytes;
-use ng_gateway_error::{web::WebError, NGError, NGResult, WebResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::control_request::ControlServiceStatus,
-    web::{input::RequestInput, WebResponse},
+    error::{NGError, NGResult},
+    web::input::RequestInput,
 };
 use ng_gateway_runtime::{
     admission::ByteBudget,
@@ -86,6 +89,23 @@ fn bytes<B: MessageBody>(body: B) -> TestResult<Bytes> {
         .map_err(|_| io::Error::other("status body is not complete owned bytes").into())
 }
 
+/// Admit the pure readiness projection into the actual HTTP test input.
+fn receive_readiness(
+    status: &mut ControlServiceStatus,
+    ready: bool,
+    input: &RequestInput<()>,
+) -> NGResult<()> {
+    if let Some(message) = status.apply_credential_readiness(ready) {
+        status.fault = Some(
+            input
+                .storage_credit()
+                .format(format_args!("{message}"))
+                .map_err(|_| NGError::DataAdmission)?,
+        );
+    }
+    Ok(())
+}
+
 /// Compose only the real fixed input, admitted text, readiness projection and Responder.
 /// The coordinator's state and fault owner are independently tested in Core.
 fn received_status(arrival: &RequestArrival, ready: bool, fault: Option<&str>) -> WebResult<Reply> {
@@ -105,7 +125,7 @@ fn received_status(arrival: &RequestArrival, ready: bool, fault: Option<&str>) -
             active_operations: 3,
             maximum_active_operations: 64,
         };
-        status.apply_credential_readiness(ready, input.storage_credit())?;
+        receive_readiness(&mut status, ready, &input)?;
         Ok(status)
     })();
     Ok(input.map(|()| result.map(WebResponse::ok).map_err(WebError::from)))
@@ -178,7 +198,7 @@ async fn status_readiness_and_original_fault_wire_keep_last_body_alias() -> Test
         assert_eq!(status.fault.as_deref(), expected_fault);
         assert_eq!(status.available, ready);
         assert!(reply.storage_credit().bytes() >= expected_fault.map_or(0, str::len));
-        let response = reply.respond_to(&request);
+        let response = reply.retain_response().respond_to(&request);
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response
             .head()
@@ -224,11 +244,11 @@ async fn status_receiving_and_output_quota_refuse_then_recover_in_original_domai
     };
     let pressure = occupy(&original)?;
     assert!(matches!(
-        status.apply_credential_readiness(false, input.storage_credit()),
+        receive_readiness(&mut status, false, &input),
         Err(NGError::DataAdmission)
     ));
     drop(pressure);
-    status.apply_credential_readiness(false, input.storage_credit())?;
+    receive_readiness(&mut status, false, &input)?;
     let retained_text = input.storage_credit().bytes();
     let original_fault = status
         .fault
@@ -237,7 +257,7 @@ async fn status_receiving_and_output_quota_refuse_then_recover_in_original_domai
         .as_ptr();
     let pressure = occupy(&original)?;
     // A retained first fault never allocates or gets replaced by bootstrap projection.
-    status.apply_credential_readiness(false, input.storage_credit())?;
+    receive_readiness(&mut status, false, &input)?;
     assert_eq!(input.storage_credit().bytes(), retained_text);
     assert_eq!(
         status.fault.as_ref().map(|text| text.as_ptr()),
@@ -246,11 +266,13 @@ async fn status_receiving_and_output_quota_refuse_then_recover_in_original_domai
     drop(pressure);
     let reply = input.map(|()| Ok::<_, WebError>(WebResponse::ok(status)));
     let pressure = occupy(&original)?;
-    let refused = reply.respond_to(&request);
+    let refused = reply.retain_response().respond_to(&request);
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     drop(refused);
     drop(pressure);
-    let response = received_status(&arrival, false, None)?.respond_to(&request);
+    let response = received_status(&arrival, false, None)?
+        .retain_response()
+        .respond_to(&request);
     assert_eq!(response.status(), StatusCode::OK);
     drop(response);
     drop(arrival);

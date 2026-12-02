@@ -29,6 +29,7 @@ logs/
 */*/*.iml
 # The gateway executable and its native plugins must share the reviewed dependency graph.
 !/Cargo.lock
+!/ng-gateway-xtask/semantic/Cargo.lock
 # Reproduce the maintained DNP3 standalone build outside the gateway workspace.
 !/third-party/dnp3/Cargo.lock
 # Preserve the lock used by the maintained Tokio standalone tests.
@@ -60,6 +61,7 @@ ng-gateway-helm-offline-*.zip
 # Build artifacts
 /ng-gateway-web/ui-dist/
 dist/
+/ng-gateway-xtask/**/__pycache__/
 
 # Backup files
 *.bak

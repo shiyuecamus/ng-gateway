@@ -7,51 +7,37 @@ mod lifecycle;
 pub mod loader;
 mod manager;
 mod material_quota;
+pub(crate) mod native_driver;
+pub(crate) mod native_material;
+mod native_models;
 pub mod observer;
 mod queries;
 pub(crate) mod snapshot_cache;
 mod snapshot_gc;
+#[cfg(feature = "phase01-observation")]
+pub mod snapshot_observation;
 pub(crate) mod topology;
 
-use self::{index::RuntimeIndex, loader::SouthwardRegistry};
+use self::{
+    index::RuntimeIndex, loader::SouthwardRegistry, native_driver::RuntimeDriver,
+    snapshot_cache::SnapshotScope, snapshot_gc::SnapshotGcRuntime,
+};
+
+use crate::capability::InstalledDefinitions;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
-use ng_gateway_models::{
-    entities::{
-        action::Model as ActionModel, device::Model as DeviceModel, point::Model as PointModel,
-    },
-    settings::Southward,
-};
+use ng_gateway_models::sample::PointSample;
 use ng_gateway_sdk::{
-    sample::PointSample,
     southward::{
         types::{DeviceState, Status},
-        Driver, DriverFactory, RuntimeChannel, RuntimeDevice,
+        RuntimeDevice,
     },
     supervision::state::ConnectionState,
 };
-use std::{
-    collections::HashMap,
-    sync::{atomic::AtomicUsize, Arc},
-};
-use tokio_util::sync::CancellationToken;
+use std::{collections::HashMap, sync::Arc};
 
 // === Public aliases / data structures used across southward and other modules ===
-
-/// Device initialization tuple alias used during topology assembly.
-///
-/// Represents one device with its associated data points and actions.
-pub type DeviceInitTriple = (DeviceModel, Vec<PointModel>, Vec<ActionModel>);
-
-/// Device snapshot tuple containing device, driver, and channel id.
-///
-/// Used when snapshotting device runtime state along with its associated driver and channel.
-pub type DeviceDriverSnapshot = (
-    Arc<dyn RuntimeDevice>,
-    ng_gateway_runtime::allocation::Shared<dyn Driver>,
-    i32,
-);
 
 /// Filter used when resolving connected devices for subscription synchronization.
 #[derive(Debug, Clone)]
@@ -137,6 +123,42 @@ pub struct DeviceDataSnapshot {
     pub last_update: DateTime<Utc>,
 }
 
+impl DeviceDataSnapshot {
+    /// Look up the current sample in the original telemetry and attribute order.
+    fn entry(&self, point_id: i32) -> Option<&PointSnapshotEntry> {
+        self.telemetry
+            .get(&point_id)
+            .or_else(|| self.client_attributes.get(&point_id))
+            .or_else(|| self.shared_attributes.get(&point_id))
+            .or_else(|| self.server_attributes.get(&point_id))
+    }
+
+    /// Borrow the authoritative table for an incoming sample in this scope.
+    fn entries_mut(&mut self, scope: SnapshotScope) -> &mut HashMap<i32, PointSnapshotEntry> {
+        match scope {
+            SnapshotScope::Telemetry => &mut self.telemetry,
+            SnapshotScope::ClientAttribute => &mut self.client_attributes,
+            SnapshotScope::SharedAttribute => &mut self.shared_attributes,
+            SnapshotScope::ServerAttribute => &mut self.server_attributes,
+        }
+    }
+
+    /// Retire rows whose registered key no longer matches their original point identity.
+    fn retain_registered(&mut self, registered: &HashMap<i32, Arc<str>>) {
+        let retain = |point_id: &i32, entry: &mut PointSnapshotEntry| {
+            registered
+                .get(point_id)
+                .is_some_and(|key| key == &entry.sample.point_key)
+        };
+        self.telemetry.retain(retain);
+        self.client_attributes.retain(retain);
+        self.shared_attributes.retain(retain);
+        self.server_attributes.retain(retain);
+        self.point_key_by_id
+            .retain(|point_id, key| registered.get(point_id) == Some(key));
+    }
+}
+
 /// Active channel instance with driver and metadata.
 #[derive(Clone)]
 pub struct ChannelInstance {
@@ -145,13 +167,16 @@ pub struct ChannelInstance {
     /// Current host admission binding; replaced together with this instance.
     pub(crate) ingress: Arc<ingress::ChannelSampleIngress>,
     /// Driver instance (direct, aligned with AppActor::plugin).
-    pub driver: ng_gateway_runtime::allocation::Shared<dyn Driver>,
-    /// Driver factory for this channel.
-    pub driver_factory: Shared<dyn DriverFactory>,
+    pub(crate) driver: RuntimeDriver,
+    /// Immutable definitions accepted from the issuing factory.
+    pub(crate) definitions: InstalledDefinitions,
+    /// Public certificate captured from this exact configured driver before transport activation.
+    pub(crate) boot_certificate:
+        Option<ng_gateway_runtime::allocation::Shared<ng_gateway_runtime::allocation::Buffer<u8>>>,
     /// Immutable identity witnessed from the exact image that created this runtime.
-    pub driver_artifact: ng_gateway_models::domain::driver::DriverArtifactIdentity,
+    pub driver_artifact: ng_gateway_domain::domain::driver::DriverArtifactIdentity,
     /// Runtime channel (parsed and cached for driver init and updates).
-    pub config: Arc<dyn RuntimeChannel>,
+    pub(crate) config: Arc<native_models::RuntimeChannelView>,
     /// Connection state (snapshot stream value).
     pub state: Arc<ConnectionState>,
     /// Channel status (enabled/disabled).
@@ -167,52 +192,34 @@ pub struct ChannelInstance {
 }
 
 impl ChannelInstance {
-    /// Returns true when the channel is currently connected.
-    #[inline]
-    pub fn is_connected(&self) -> bool {
-        self.state.is_connected()
-    }
-
     /// Returns true when the channel is enabled.
-    #[inline]
     pub fn is_enabled(&self) -> bool {
         self.status == Status::Enabled
     }
 
     /// Returns true when the channel is configured as collectable (polling enabled + enabled).
-    #[inline]
     pub fn is_collectable_configured(&self) -> bool {
         self.is_enabled() && self.config.collectable()
     }
 
     /// Returns true when the channel is collectable at runtime (configured + connected).
-    #[inline]
     pub fn is_collectable_runtime(&self) -> bool {
-        self.is_collectable_configured() && self.is_connected()
+        self.is_collectable_configured() && self.state.phase.is_connected()
     }
 
     /// Update the channel connection state snapshot.
-    #[inline]
     pub fn set_state(&mut self, state: Arc<ConnectionState>) {
         self.state = state;
     }
 
     /// Update the channel last activity timestamp.
-    #[inline]
     pub fn touch_activity(&mut self, now: DateTime<Utc>) {
         self.last_activity = now;
     }
 
     /// Snapshot the cached driver label (low-cardinality).
-    #[inline]
     pub fn snapshot_driver_label(&self) -> Arc<str> {
         Arc::clone(&self.driver_label)
-    }
-
-    /// Snapshot the driver handle.
-    #[inline]
-    pub fn snapshot_driver(&self) -> ng_gateway_runtime::allocation::Shared<dyn Driver> {
-        self.driver.clone()
     }
 }
 
@@ -226,7 +233,7 @@ pub struct DeviceInstance {
     /// Device status.
     pub status: Status,
     /// Driver instance (direct, aligned with AppActor::plugin).
-    pub driver: ng_gateway_runtime::allocation::Shared<dyn Driver>,
+    pub(crate) driver: RuntimeDriver,
     /// Last data collection timestamp.
     pub last_collection: Option<DateTime<Utc>>,
     /// Last data change timestamp.
@@ -237,39 +244,19 @@ pub struct DeviceInstance {
 
 impl DeviceInstance {
     /// Update the device runtime status.
-    #[inline]
     pub fn set_status(&mut self, status: Status) {
         self.status = status;
     }
 
-    /// Update the device driver binding.
-    #[inline]
-    pub fn set_driver(&mut self, driver: ng_gateway_runtime::allocation::Shared<dyn Driver>) {
-        self.driver = driver;
-    }
-
     /// Update the last collection timestamp.
-    #[inline]
     pub fn touch_last_collection(&mut self, now: DateTime<Utc>) {
         self.last_collection = Some(now);
     }
 
     /// Update the last data change timestamp.
-    #[inline]
     pub fn touch_last_data_change(&mut self, now: DateTime<Utc>) {
         self.last_data_change = Some(now);
     }
-}
-
-// === Internal GC runtime state (kept here so child modules can access private fields) ===
-
-/// Snapshot GC runtime state.
-///
-/// This is a best-effort background memory control mechanism.
-pub(crate) struct SnapshotGcRuntime {
-    pub(crate) started: AtomicUsize, // 0 = not started, 1 = started
-    pub(crate) shutdown: CancellationToken,
-    pub(crate) cfg: Arc<Southward>,
 }
 
 /// Aggregated southward runtime state.
@@ -299,22 +286,13 @@ pub(crate) struct SouthwardRuntime {
     /// Policy and diagnostics on the same authoritative retained counters.
     pub(crate) retained_state_quota: Arc<ingress::capacity::RetainedStateQuotaOwner>,
     /// Poll results and report patch staging share this budget until disposition.
-    pub(crate) pending_ingress_budget: ng_gateway_runtime::admission::ByteBudget,
+    pub(crate) pending_ingress: ng_gateway_native::sample_batch::PendingIngress,
     /// Aggregated runtime index (channels, devices, points, actions, mappings).
     pub(crate) index: Arc<RuntimeIndex>,
     /// Device data snapshots: device_id -> DeviceDataSnapshot.
     pub(crate) device_snapshots: Arc<DashMap<i32, DeviceDataSnapshot>>,
-    /// Snapshot GC runtime (point-level TTL eviction).
+    /// Maintenance of snapshots whose configured point identity was removed.
     pub(crate) snapshot_gc: Arc<SnapshotGcRuntime>,
-}
-
-impl SouthwardRuntime {
-    /// Start background snapshot GC tasks (idempotent).
-    #[inline]
-    pub(crate) fn start_snapshot_gc(&self) {
-        self.snapshot_gc
-            .start(Arc::clone(&self.device_snapshots), Arc::clone(&self.index));
-    }
 }
 
 /// High-performance southward manager with connection pooling and health monitoring.
@@ -322,6 +300,7 @@ impl SouthwardRuntime {
 pub struct NGSouthwardManager {
     /// Exact process original retained for actual driver output construction.
     pub(crate) allocation_budget: ng_gateway_runtime::admission::ByteBudget,
+    pub(super) host_runtime: tokio::runtime::Handle,
     /// Aggregated runtime state (index + caches + maintenance runtimes).
     pub(crate) runtime: Arc<SouthwardRuntime>,
     /// Driver registry for creating new drivers.

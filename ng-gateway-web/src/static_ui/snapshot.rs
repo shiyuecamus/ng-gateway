@@ -20,9 +20,11 @@ use cap_std::{
 };
 use hashbrown::HashMap;
 use ng_gateway_compression::{Compression, CompressionFailure};
-use ng_gateway_models::settings::WebUiMode;
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
-use ng_gateway_runtime::allocation::BackingOwner;
+use ng_gateway_domain::settings::WebUiMode;
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    allocation::BackingOwner,
+};
 #[cfg(feature = "ui-embedded")]
 use ng_gateway_ui_manifest::UiTreeAccumulator;
 use ng_gateway_ui_manifest::{
@@ -46,7 +48,8 @@ use std::{borrow::Cow, mem::size_of};
 #[cfg(feature = "ui-embedded")]
 #[derive(rust_embed::RustEmbed)]
 #[folder = "$NG_EMBEDDED_UI_DIR"]
-struct EmbeddedUi;
+/// The verified UI tree embedded in this build.
+pub(super) struct EmbeddedUi;
 
 /// An independently validated complete HTTP representation.
 pub(super) struct Representation {

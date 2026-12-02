@@ -1,0 +1,894 @@
+//! Explicit engineering verification and global unresolved-control identity fences.
+
+/// Transactional configuration route snapshots and receiving ownership.
+pub(crate) mod configuration;
+mod fingerprint;
+mod read;
+
+use super::control_operation::{
+    begin_write, canonical_json, encoded_size, integer, invalid, native::AuditArguments,
+    nonnegative, validate_limits, validate_text, ControlError,
+};
+#[cfg(test)]
+use super::control_operation::{positive, statement};
+#[cfg(test)]
+use crate::persistence::control_verification;
+use async_trait::async_trait;
+use chrono::Utc;
+use ng_gateway_domain::{
+    domain::control::{
+        ControlAuthority, ControlAuthorityEvent, ControlCapacity, ControlRouteBinding,
+        ControlRouteProposal, ControlVerification, ControlVerificationState,
+    },
+    error::{NGError, NGResult},
+    json_copy::{self, Source},
+    ports::control_binding::{ControlAuthorityStore, ControlBindingReader},
+    web::input::InputRetention,
+};
+use ng_gateway_models::control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
+use ng_gateway_runtime::{
+    admission::{ByteLease, DataLease},
+    allocation::{BackingOwner, Shared},
+};
+#[cfg(test)]
+use sea_orm::{ConnectionTrait, QueryResult};
+use sea_orm::{DatabaseConnection, DatabaseTransaction};
+use serde_json::{json, Value};
+
+/// Retain the original installed SQLite pool for control authority and route operations.
+pub(super) struct SqliteControlBindings {
+    db: DatabaseConnection,
+}
+
+impl SqliteControlBindings {
+    pub(super) fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl ControlBindingReader for SqliteControlBindings {
+    async fn read_authority(
+        &self,
+        id: PhysicalAuthorityId,
+        retention: &InputRetention,
+    ) -> NGResult<Option<ControlAuthority>> {
+        let receiving = retention.storage_credit();
+        let result = ControlAuthorityRepository::read_authority(&self.db, id, receiving)
+            .await
+            .map_err(|error| error.into_received_error(receiving))?;
+        result
+            .map(|value| value.transfer(receiving))
+            .transpose()
+            .map_err(|_| NGError::DataAdmission)
+    }
+
+    async fn read_route(
+        &self,
+        device_id: i32,
+        retention: &InputRetention,
+    ) -> NGResult<Option<ControlRouteBinding>> {
+        let receiving = retention.storage_credit();
+        let result = ControlAuthorityRepository::read_route(&self.db, device_id, receiving)
+            .await
+            .map_err(|error| error.into_received_error(receiving))?;
+        result
+            .map(|value| value.transfer(receiving))
+            .transpose()
+            .map_err(|_| NGError::DataAdmission)
+    }
+}
+
+#[async_trait]
+impl ControlAuthorityStore for SqliteControlBindings {
+    async fn create(
+        &self,
+        id: PhysicalAuthorityId,
+        label: String,
+        principal: &str,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<ControlAuthority> {
+        ControlAuthorityRepository::create(&self.db, id, label, principal, limits, receiving)
+            .await
+            .map_err(|error| error.into_received_error(receiving))
+    }
+
+    async fn verify(
+        &self,
+        id: PhysicalAuthorityId,
+        revision: u64,
+        verification: ControlVerification,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<ControlAuthority> {
+        ControlAuthorityRepository::verify(&self.db, id, revision, verification, limits, receiving)
+            .await
+            .map_err(|error| error.into_received_error(receiving))
+    }
+
+    async fn invalidate(
+        &self,
+        id: PhysicalAuthorityId,
+        revision: u64,
+        verification: ControlVerification,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<ControlAuthority> {
+        ControlAuthorityRepository::invalidate(
+            &self.db,
+            id,
+            revision,
+            verification,
+            limits,
+            receiving,
+        )
+        .await
+        .map_err(|error| error.into_received_error(receiving))
+    }
+
+    async fn propose_route(
+        &self,
+        proposal: ControlRouteProposal,
+        principal: &str,
+        reason: &str,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<ControlRouteBinding> {
+        ControlAuthorityRepository::propose_route(
+            &self.db, proposal, principal, reason, limits, receiving,
+        )
+        .await
+        .map_err(|error| error.into_received_error(receiving))
+    }
+
+    async fn verify_route(
+        &self,
+        device_id: i32,
+        revision: u64,
+        verification: ControlVerification,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<ControlRouteBinding> {
+        ControlAuthorityRepository::verify_route(
+            &self.db,
+            device_id,
+            revision,
+            verification,
+            limits,
+            receiving,
+        )
+        .await
+        .map_err(|error| error.into_received_error(receiving))
+    }
+
+    async fn retained_route(
+        &self,
+        device_id: i32,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<Option<BackingOwner<ControlRouteBinding, ByteLease>>> {
+        Ok(ControlAuthorityRepository::read_route(&self.db, device_id, receiving).await?)
+    }
+
+    async fn requires_whole_authority(
+        &self,
+        id: PhysicalAuthorityId,
+        receiving: &Shared<DataLease>,
+    ) -> NGResult<bool> {
+        Ok(ControlAuthorityRepository::requires_whole_authority(&self.db, id, receiving).await?)
+    }
+}
+
+pub(crate) struct JsonLimits {
+    pub max_bytes: u64,
+    pub max_depth: usize,
+    pub max_nodes: usize,
+}
+
+impl JsonLimits {
+    /// Admit canonicalization before preserving the original validation and diagnostic order.
+    pub(crate) fn canonical(
+        &self,
+        value: &Value,
+        receiving: &Shared<DataLease>,
+    ) -> Result<BackingOwner<String, ByteLease>, ControlError> {
+        let mut work = json_copy::canonical_credit(receiving.budget(), value)?;
+        match canonical_json(value, self.max_bytes, self.max_depth, self.max_nodes) {
+            Ok(text) => {
+                if !work.shrink_to(text.capacity()) {
+                    drop(text);
+                    return Err(ControlError::ReceivingCapacity);
+                }
+                Ok(BackingOwner::new(text, work))
+            }
+            Err(error) => {
+                // Canonical work has retired; keep only the actual surviving project text.
+                if let ControlError::InvalidInput(text) = &error {
+                    if !work.shrink_to(text.capacity()) {
+                        drop(error);
+                        return Err(ControlError::ReceivingCapacity);
+                    }
+                }
+                receiving
+                    .merge(&mut work)
+                    .map_err(|_| ControlError::ReceivingCapacity)?;
+                Err(error)
+            }
+        }
+    }
+}
+
+impl From<&ControlCapacity> for JsonLimits {
+    fn from(value: &ControlCapacity) -> Self {
+        Self {
+            max_bytes: value.max_request_bytes,
+            max_depth: value.max_json_depth,
+            max_nodes: value.max_json_nodes,
+        }
+    }
+}
+
+/// Verification changes are transactional and freeze against every channel alias.
+pub(crate) struct ControlAuthorityRepository;
+
+impl ControlAuthorityRepository {
+    #[cfg(test)]
+    pub async fn get<C: ConnectionTrait>(
+        db: &C,
+        id: PhysicalAuthorityId,
+    ) -> Result<Option<ControlAuthority>, ControlError> {
+        db.query_one_raw(statement(
+            "SELECT * FROM control_authority WHERE authority_id=?",
+            vec![id.to_string().into()],
+        ))
+        .await?
+        .map(authority_from_row)
+        .transpose()
+    }
+
+    #[cfg(test)]
+    pub async fn get_route<C: ConnectionTrait>(
+        db: &C,
+        device_id: i32,
+    ) -> Result<Option<ControlRouteBinding>, ControlError> {
+        db.query_one_raw(statement(
+            "SELECT * FROM control_authority_route_binding WHERE device_id=?",
+            vec![device_id.into()],
+        ))
+        .await?
+        .map(route_from_row)
+        .transpose()
+    }
+
+    /// Engineering identity creation is unverified even when a network address is known.
+    pub(crate) async fn create(
+        db: &DatabaseConnection,
+        id: PhysicalAuthorityId,
+        label: String,
+        principal: &str,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> Result<ControlAuthority, ControlError> {
+        validate_limits(limits)?;
+        validate_text(&label, 512, "authority label")?;
+        validate_text(principal, 512, "engineering principal")?;
+        let transaction = begin_write(db).await?;
+        if let Some(existing) =
+            Self::read_authority_transaction(&transaction, id, receiving).await?
+        {
+            let mut args = AuditArguments::new(receiving)?;
+            args.display(format_args!("{id}"))?;
+            let creator = args.one(&transaction,
+                "SELECT principal FROM control_authority_event WHERE authority_id=? AND kind='authorityCreated' ORDER BY id LIMIT 1"
+            ).await?.ok_or_else(|| invalid("physical authority creation evidence is missing"))?;
+            let same_intent =
+                same_creation_intent(&existing.label, &label, &creator, principal, receiving)?;
+            transaction.rollback().await?;
+            if same_intent {
+                return existing
+                    .transfer(receiving)
+                    .map_err(|_| ControlError::ReceivingCapacity);
+            }
+            return Err(ControlError::EngineeringConflict {
+                expected: 0,
+                actual: existing.revision,
+            });
+        }
+        let now = Utc::now();
+        let authority = ControlAuthority {
+            authority_id: id,
+            label,
+            state: ControlVerificationState::Unverified,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut args = AuditArguments::new(receiving)?;
+        args.display(format_args!("{id}"))?;
+        args.text(&authority.label)?;
+        args.timestamp(now)?;
+        args.timestamp(now)?;
+        args.execute(&transaction,"INSERT INTO control_authority(authority_id,label,state,revision,created_at,updated_at) VALUES(?,?,'unverified',1,?,?)").await?;
+        json_copy::to_value(receiving, Source::Authority(&authority))?
+            .consume(|received_snapshot| async {
+                let event = ControlAuthorityEvent {
+                    id: 0,
+                    authority_id: id,
+                    device_id: None,
+                    kind: "authorityCreated".into(),
+                    principal: receiving
+                        .format(format_args!("{principal}"))
+                        .map_err(|_| ControlError::ReceivingCapacity)?,
+                    reason: "Engineering physical authority created without verification".into(),
+                    snapshot: received_snapshot,
+                    evidence: None,
+                    recorded_at: now,
+                };
+                append_event(&transaction, event, limits, receiving).await
+            })
+            .await?;
+        transaction.commit().await?;
+        Ok(authority)
+    }
+
+    /// Verify an engineering identity using authenticated, retained evidence.
+    pub(crate) async fn verify(
+        db: &DatabaseConnection,
+        id: PhysicalAuthorityId,
+        expected_revision: u64,
+        verification: ControlVerification,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> Result<ControlAuthority, ControlError> {
+        change_authority(
+            db,
+            id,
+            expected_revision,
+            ControlVerificationState::Verified,
+            verification,
+            limits,
+            receiving,
+        )
+        .await
+    }
+
+    /// Revoke engineering verification without changing the immutable physical identity.
+    async fn invalidate(
+        db: &DatabaseConnection,
+        id: PhysicalAuthorityId,
+        expected_revision: u64,
+        verification: ControlVerification,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> Result<ControlAuthority, ControlError> {
+        change_authority(
+            db,
+            id,
+            expected_revision,
+            ControlVerificationState::Unverified,
+            verification,
+            limits,
+            receiving,
+        )
+        .await
+    }
+
+    /// Proposing or editing a route always requires explicit verification again.
+    pub(crate) async fn propose_route(
+        db: &DatabaseConnection,
+        proposal: ControlRouteProposal,
+        principal: &str,
+        reason: &str,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> Result<ControlRouteBinding, ControlError> {
+        validate_limits(limits)?;
+        validate_text(principal, 512, "engineering principal")?;
+        validate_reason(reason, limits)?;
+        if !proposal.route_snapshot.is_object() {
+            return Err(invalid("engineering route snapshot must be an object"));
+        }
+        let snapshot = JsonLimits {
+            max_bytes: limits.max_binding_bytes,
+            max_depth: limits.max_json_depth,
+            max_nodes: limits.max_json_nodes,
+        }
+        .canonical(&proposal.route_snapshot, receiving)?;
+        let transaction = begin_write(db).await?;
+        required_authority(&transaction, proposal.authority_id, receiving).await?;
+        configuration::ensure_unoccupied(&transaction, proposal.authority_id, receiving).await?;
+        let previous =
+            Self::read_route_transaction(&transaction, proposal.device_id, receiving).await?;
+        let revision = match &previous {
+            Some(previous) => {
+                configuration::ensure_unoccupied(&transaction, previous.authority_id, receiving)
+                    .await?;
+                if proposal.expected_revision != Some(previous.revision) {
+                    return Err(ControlError::EngineeringConflict {
+                        expected: proposal.expected_revision.unwrap_or(0),
+                        actual: previous.revision,
+                    });
+                }
+                next_revision(previous.revision)?
+            }
+            None if proposal.expected_revision.is_none() => {
+                let mut args = AuditArguments::new(receiving)?;
+                args.int(proposal.device_id)?;
+                let row = args.one(&transaction,
+                    "SELECT COALESCE(MAX(CAST(json_extract(snapshot,'$.revision') AS INTEGER)),0) AS revision FROM control_authority_event WHERE device_id=?"
+                ).await?.ok_or_else(|| invalid("route revision history is unavailable"))?;
+                next_revision(nonnegative(row.try_get("", "revision")?)?)?
+            }
+            None => return Err(ControlError::RouteBindingMissing(proposal.device_id)),
+        };
+        let fingerprint = fingerprint::configuration_fingerprint(
+            &transaction,
+            proposal.channel_id,
+            proposal.device_id,
+            &JsonLimits::from(limits),
+            receiving,
+        )
+        .await?;
+        let binding = ControlRouteBinding {
+            authority_id: proposal.authority_id,
+            channel_id: proposal.channel_id,
+            device_id: proposal.device_id,
+            revision,
+            authority_revision: None,
+            state: ControlVerificationState::Unverified,
+            route_snapshot: json_copy::parse(receiving, &snapshot)?
+                .transfer(receiving)
+                .map_err(|_| ControlError::ReceivingCapacity)?,
+            configuration_fingerprint: fingerprint
+                .transfer(receiving)
+                .map_err(|_| ControlError::ReceivingCapacity)?,
+            verified_by: None,
+            verified_at: None,
+            verification_evidence: None,
+            updated_at: Utc::now(),
+        };
+        if let Some(previous) = &previous {
+            if previous.authority_id != binding.authority_id {
+                json_copy::to_value(receiving, Source::Route(previous))?
+                    .consume(|received_snapshot| async {
+                        let event = ControlAuthorityEvent {
+                            id: 0,
+                            authority_id: previous.authority_id,
+                            device_id: Some(previous.device_id),
+                            kind: "routeRemoved".into(),
+                            principal: receiving
+                                .format(format_args!("{principal}"))
+                                .map_err(|_| ControlError::ReceivingCapacity)?,
+                            reason: receiving
+                                .format(format_args!("{}", reason.trim()))
+                                .map_err(|_| ControlError::ReceivingCapacity)?,
+                            snapshot: received_snapshot,
+                            evidence: Some(json!({"reassignedToAuthority": binding.authority_id})),
+                            recorded_at: binding.updated_at,
+                        };
+                        append_event(&transaction, event, limits, receiving).await
+                    })
+                    .await?;
+            }
+        }
+        json_copy::to_value(receiving, Source::Route(&binding))?
+            .consume(|received_snapshot| async {
+                let event = ControlAuthorityEvent {
+                    id: 0,
+                    authority_id: binding.authority_id,
+                    device_id: Some(binding.device_id),
+                    kind: "routeProposed".into(),
+                    principal: receiving
+                        .format(format_args!("{principal}"))
+                        .map_err(|_| ControlError::ReceivingCapacity)?,
+                    reason: receiving
+                        .format(format_args!("{}", reason.trim()))
+                        .map_err(|_| ControlError::ReceivingCapacity)?,
+                    snapshot: received_snapshot,
+                    evidence: None,
+                    recorded_at: binding.updated_at,
+                };
+                append_event(&transaction, event, limits, receiving).await
+            })
+            .await?;
+        match previous {
+            Some(_) => {
+                let mut args = AuditArguments::new(receiving)?;
+                args.int(binding.channel_id)?;
+                args.display(format_args!("{}", binding.authority_id))?;
+                args.long(integer(binding.revision)?)?;
+                args.retained(snapshot)?;
+                args.text(&binding.configuration_fingerprint)?;
+                args.timestamp(binding.updated_at)?;
+                args.int(binding.device_id)?;
+                args.execute(&transaction, "UPDATE control_authority_route_binding SET channel_id=?,authority_id=?,revision=?,authority_revision=NULL,state='unverified',route_snapshot=?,configuration_fingerprint=?,verified_by=NULL,verified_at=NULL,verification_evidence=NULL,updated_at=? WHERE device_id=?").await?;
+            }
+            None => {
+                let mut args = AuditArguments::new(receiving)?;
+                args.int(binding.device_id)?;
+                args.int(binding.channel_id)?;
+                args.display(format_args!("{}", binding.authority_id))?;
+                args.long(integer(binding.revision)?)?;
+                args.retained(snapshot)?;
+                args.text(&binding.configuration_fingerprint)?;
+                args.timestamp(binding.updated_at)?;
+                args.execute(&transaction, "INSERT INTO control_authority_route_binding(device_id,channel_id,authority_id,revision,state,route_snapshot,configuration_fingerprint,updated_at) VALUES(?,?,?,?,'unverified',?,?,?)").await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(binding)
+    }
+
+    /// Verify the exact candidate and the current channel/device configuration fingerprint.
+    pub(crate) async fn verify_route(
+        db: &DatabaseConnection,
+        device_id: i32,
+        expected_revision: u64,
+        verification: ControlVerification,
+        limits: &ControlCapacity,
+        receiving: &Shared<DataLease>,
+    ) -> Result<ControlRouteBinding, ControlError> {
+        validate_verification(&verification, limits, receiving)?;
+        let transaction = begin_write(db).await?;
+        let binding = Self::read_route_transaction(&transaction, device_id, receiving)
+            .await?
+            .ok_or(ControlError::RouteBindingMissing(device_id))?;
+        if binding.revision != expected_revision {
+            return Err(ControlError::EngineeringConflict {
+                expected: expected_revision,
+                actual: binding.revision,
+            });
+        }
+        configuration::ensure_unoccupied(&transaction, binding.authority_id, receiving).await?;
+        let authority = required_authority(&transaction, binding.authority_id, receiving).await?;
+        if authority.state != ControlVerificationState::Verified {
+            return Err(ControlError::AuthorityUnverified(binding.authority_id));
+        }
+        let fingerprint = fingerprint::configuration_fingerprint(
+            &transaction,
+            binding.channel_id,
+            binding.device_id,
+            &JsonLimits::from(limits),
+            receiving,
+        )
+        .await?;
+        if *fingerprint != binding.configuration_fingerprint {
+            return Err(ControlError::RouteBindingUnverified(device_id));
+        }
+        drop(fingerprint);
+        let mut binding = binding
+            .transfer(receiving)
+            .map_err(|_| ControlError::ReceivingCapacity)?;
+        binding.revision = next_revision(binding.revision)?;
+        binding.state = ControlVerificationState::Verified;
+        binding.authority_revision = Some(authority.revision);
+        binding.verified_by = Some(
+            receiving
+                .format(format_args!("{}", verification.principal))
+                .map_err(|_| ControlError::ReceivingCapacity)?,
+        );
+        binding.verified_at = Some(Utc::now());
+        binding.verification_evidence = Some(
+            json_copy::copy_value(receiving, &verification.evidence)?
+                .transfer(receiving)
+                .map_err(|_| ControlError::ReceivingCapacity)?,
+        );
+        binding.updated_at = Utc::now();
+        json_copy::copy_value(receiving, &verification.evidence)?
+            .consume(|received_evidence| async {
+                json_copy::to_value(receiving, Source::Route(&binding))?
+                    .consume(|received_snapshot| async {
+                        let event = ControlAuthorityEvent {
+                            id: 0,
+                            authority_id: binding.authority_id,
+                            device_id: Some(device_id),
+                            kind: "routeVerified".into(),
+                            principal: receiving
+                                .format(format_args!("{}", verification.principal))
+                                .map_err(|_| ControlError::ReceivingCapacity)?,
+                            reason: receiving
+                                .format(format_args!("{}", verification.reason.trim()))
+                                .map_err(|_| ControlError::ReceivingCapacity)?,
+                            snapshot: received_snapshot,
+                            evidence: Some(received_evidence),
+                            recorded_at: binding.updated_at,
+                        };
+                        append_event(&transaction, event, limits, receiving).await
+                    })
+                    .await?;
+                Ok::<_, ControlError>(())
+            })
+            .await?;
+        let mut args = AuditArguments::new(receiving)?;
+        args.long(integer(binding.revision)?)?;
+        args.long(integer(authority.revision)?)?;
+        args.text(&verification.principal)?;
+        match binding.verified_at {
+            Some(time) => args.timestamp(time)?,
+            None => args.nullable_text(None)?,
+        }
+        args.retained(json_copy::to_string(receiving, &verification.evidence)?)?;
+        args.timestamp(binding.updated_at)?;
+        args.int(device_id)?;
+        args.execute(&transaction,"UPDATE control_authority_route_binding SET revision=?,authority_revision=?,state='verified',verified_by=?,verified_at=?,verification_evidence=?,updated_at=? WHERE device_id=?").await?;
+        transaction.commit().await?;
+        Ok(binding)
+    }
+
+    /// Validate the original writer snapshot while complete temporary results own their backing.
+    /// All three callers discard the result; no route DTO escapes this validation boundary.
+    pub(crate) async fn validate_for_operation(
+        db: &DatabaseTransaction,
+        channel_id: i32,
+        device_id: i32,
+        physical: &ControlBinding,
+        expected_revision: u64,
+        limits: &JsonLimits,
+        receiving: &Shared<DataLease>,
+    ) -> Result<(), ControlError> {
+        let binding = Self::read_route_transaction(db, device_id, receiving)
+            .await?
+            .ok_or(ControlError::RouteBindingMissing(device_id))?;
+        if binding.revision != expected_revision {
+            return Err(ControlError::EngineeringConflict {
+                expected: expected_revision,
+                actual: binding.revision,
+            });
+        }
+        let authority = Self::read_authority_transaction(db, physical.authority_id, receiving)
+            .await?
+            .ok_or(ControlError::AuthorityMissing(physical.authority_id))?;
+        if authority.state != ControlVerificationState::Verified {
+            return Err(ControlError::AuthorityUnverified(physical.authority_id));
+        }
+        if binding.channel_id != channel_id
+            || binding.authority_id != physical.authority_id
+            || binding.state != ControlVerificationState::Verified
+            || binding.authority_revision != Some(authority.revision)
+        {
+            return Err(ControlError::RouteBindingUnverified(device_id));
+        }
+        drop(authority);
+        let current =
+            fingerprint::configuration_fingerprint(db, channel_id, device_id, limits, receiving)
+                .await?;
+        if *current != binding.configuration_fingerprint {
+            return Err(ControlError::RouteBindingUnverified(device_id));
+        }
+        drop(current);
+        drop(binding);
+        let mut arguments = AuditArguments::new(receiving)?;
+        arguments.display(format_args!("{}", physical.authority_id))?;
+        let row = arguments.one(db,
+            "SELECT COUNT(DISTINCT c.driver_id) AS driver_count FROM control_authority_route_binding r JOIN channel c ON c.id=r.channel_id WHERE r.authority_id=?"
+        ).await?.ok_or_else(|| invalid("physical authority route query returned no aggregate"))?;
+        let whole = nonnegative(row.try_get("", "driver_count")?)? > 1;
+        if whole
+            && !matches!(
+                physical.footprints.as_slice(),
+                [ControlFootprint::WholeAuthority]
+            )
+        {
+            return Err(ControlError::MixedProtocolScopeRequired(
+                physical.authority_id,
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn change_authority(
+    db: &DatabaseConnection,
+    id: PhysicalAuthorityId,
+    expected_revision: u64,
+    state: ControlVerificationState,
+    verification: ControlVerification,
+    limits: &ControlCapacity,
+    receiving: &Shared<DataLease>,
+) -> Result<ControlAuthority, ControlError> {
+    validate_verification(&verification, limits, receiving)?;
+    let transaction = begin_write(db).await?;
+    let authority = required_authority(&transaction, id, receiving).await?;
+    if authority.revision != expected_revision {
+        return Err(ControlError::EngineeringConflict {
+            expected: expected_revision,
+            actual: authority.revision,
+        });
+    }
+    configuration::ensure_unoccupied(&transaction, id, receiving).await?;
+    let mut authority = authority
+        .transfer(receiving)
+        .map_err(|_| ControlError::ReceivingCapacity)?;
+    authority.revision = next_revision(authority.revision)?;
+    authority.state = state;
+    authority.updated_at = Utc::now();
+    json_copy::to_value(receiving, Source::Authority(&authority))?
+        .consume(|received_snapshot| async {
+            let event = ControlAuthorityEvent {
+                id: 0,
+                authority_id: id,
+                device_id: None,
+                kind: if state == ControlVerificationState::Verified {
+                    "authorityVerified"
+                } else {
+                    "authorityUnverified"
+                }
+                .into(),
+                principal: verification.principal,
+                reason: receiving
+                    .format(format_args!("{}", verification.reason.trim()))
+                    .map_err(|_| ControlError::ReceivingCapacity)?,
+                snapshot: received_snapshot,
+                evidence: Some(verification.evidence),
+                recorded_at: authority.updated_at,
+            };
+            append_event(&transaction, event, limits, receiving).await
+        })
+        .await?;
+    let mut args = AuditArguments::new(receiving)?;
+    args.long(integer(authority.revision)?)?;
+    args.text(match state {
+        ControlVerificationState::Unverified => "unverified",
+        ControlVerificationState::Verified => "verified",
+    })?;
+    args.timestamp(authority.updated_at)?;
+    args.display(format_args!("{id}"))?;
+    args.execute(
+        &transaction,
+        "UPDATE control_authority SET revision=?,state=?,updated_at=? WHERE authority_id=?",
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(authority)
+}
+
+/// Preserve creator validation only on the original equal-label branch.
+fn same_creation_intent(
+    existing: &str,
+    label: &str,
+    creator: &sea_orm::QueryResult,
+    principal: &str,
+    receiving: &Shared<DataLease>,
+) -> Result<bool, ControlError> {
+    let mut borrowed = ByteLease::new(receiving.budget().clone());
+    Ok(existing == label
+        && read::decode::Receiving::new(&mut borrowed, receiving).text(creator, "principal")?
+            == principal)
+}
+
+/// Read every authority field on the original locked writer before requiring its presence.
+async fn required_authority(
+    db: &DatabaseTransaction,
+    id: PhysicalAuthorityId,
+    receiving: &Shared<DataLease>,
+) -> Result<BackingOwner<ControlAuthority, ByteLease>, ControlError> {
+    ControlAuthorityRepository::read_authority_transaction(db, id, receiving)
+        .await?
+        .ok_or(ControlError::AuthorityMissing(id))
+}
+
+fn next_revision(revision: u64) -> Result<u64, ControlError> {
+    revision
+        .checked_add(1)
+        .filter(|revision| *revision <= i64::MAX as u64)
+        .ok_or_else(|| invalid("engineering control revision exhausted"))
+}
+
+fn validate_reason(reason: &str, limits: &ControlCapacity) -> Result<(), ControlError> {
+    if reason.trim().is_empty() {
+        return Err(invalid("engineering verification reason is required"));
+    }
+    encoded_size(&reason, limits.max_event_bytes)?;
+    Ok(())
+}
+
+fn validate_verification(
+    value: &ControlVerification,
+    limits: &ControlCapacity,
+    receiving: &Shared<DataLease>,
+) -> Result<(), ControlError> {
+    validate_limits(limits)?;
+    validate_text(&value.principal, 512, "engineering principal")?;
+    validate_reason(&value.reason, limits)?;
+    if value.evidence.is_null() {
+        return Err(invalid("engineering verification evidence is required"));
+    }
+    drop(
+        JsonLimits {
+            max_bytes: limits.max_binding_bytes,
+            max_depth: limits.max_json_depth,
+            max_nodes: limits.max_json_nodes,
+        }
+        .canonical(&value.evidence, receiving)?,
+    );
+    Ok(())
+}
+
+async fn append_event(
+    db: &DatabaseTransaction,
+    event: ControlAuthorityEvent,
+    limits: &ControlCapacity,
+    receiving: &Shared<DataLease>,
+) -> Result<(), ControlError> {
+    let size = encoded_size(&event, limits.max_event_bytes)?;
+    let used = AuditArguments::new(receiving)?
+        .one(
+            db,
+            "SELECT used_bytes FROM control_operation_capacity WHERE singleton=1",
+        )
+        .await?
+        .ok_or_else(|| invalid("durable control capacity row is missing"))?;
+    if nonnegative(used.try_get("", "used_bytes")?)?
+        .checked_add(size)
+        .is_none_or(|next| next > limits.max_bytes)
+    {
+        return Err(ControlError::CapacityExhausted);
+    }
+    let mut args = AuditArguments::new(receiving)?;
+    args.display(format_args!("{}", event.authority_id))?;
+    args.nullable_int(event.device_id)?;
+    args.text(&event.kind)?;
+    args.text(&event.principal)?;
+    args.text(&event.reason)?;
+    args.retained(json_copy::to_string(receiving, &event.snapshot)?)?;
+    match event.evidence {
+        Some(value) => args.retained(json_copy::to_string(receiving, &value)?)?,
+        None => args.nullable_text(None)?,
+    }
+    args.timestamp(event.recorded_at)?;
+    args.long(integer(size)?)?;
+    args.execute(db, "INSERT INTO control_authority_event(authority_id,device_id,kind,principal,reason,snapshot,evidence,recorded_at,encoded_bytes) VALUES(?,?,?,?,?,?,?,?,?)").await?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn authority_from_row(row: QueryResult) -> Result<ControlAuthority, ControlError> {
+    Ok(ControlAuthority {
+        authority_id: row.try_get::<String>("", "authority_id")?.parse()?,
+        label: row.try_get("", "label")?,
+        state: row
+            .try_get::<control_verification::ControlVerificationState>("", "state")?
+            .into(),
+        revision: positive(row.try_get("", "revision")?)?,
+        created_at: row.try_get("", "created_at")?,
+        updated_at: row.try_get("", "updated_at")?,
+    })
+}
+
+#[cfg(test)]
+fn route_from_row(row: QueryResult) -> Result<ControlRouteBinding, ControlError> {
+    Ok(ControlRouteBinding {
+        authority_id: row.try_get::<String>("", "authority_id")?.parse()?,
+        device_id: row.try_get("", "device_id")?,
+        channel_id: row.try_get("", "channel_id")?,
+        revision: positive(row.try_get("", "revision")?)?,
+        authority_revision: row
+            .try_get::<Option<i64>>("", "authority_revision")?
+            .map(positive)
+            .transpose()?,
+        state: row
+            .try_get::<control_verification::ControlVerificationState>("", "state")?
+            .into(),
+        route_snapshot: serde_json::from_str(&row.try_get::<String>("", "route_snapshot")?)?,
+        configuration_fingerprint: row.try_get("", "configuration_fingerprint")?,
+        verified_by: row.try_get("", "verified_by")?,
+        verified_at: row.try_get("", "verified_at")?,
+        verification_evidence: row
+            .try_get::<Option<String>>("", "verification_evidence")?
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?,
+        updated_at: row.try_get("", "updated_at")?,
+    })
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/control_authority/fingerprint/mod.rs"]
+mod fingerprint_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/control_authority/event_baseline.rs"]
+mod event_baseline;
+
+#[cfg(test)]
+#[path = "../../tests/unit/control_authority/route_transactions.rs"]
+mod route_transactions;

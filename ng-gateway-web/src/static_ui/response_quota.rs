@@ -1,6 +1,6 @@
 //! Count only the existing static response decisions.
 
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::resource_quota::{web_ui_response::WebUiResponseQuotaSnapshot, QuotaAmount},
     settings::WebUiLimits,
 };

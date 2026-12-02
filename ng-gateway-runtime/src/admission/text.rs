@@ -35,38 +35,33 @@ impl fmt::Write for ExactText {
     }
 }
 
-/// Build exact backing while its original lease remains a separate, earlier local.
-fn formatted(
-    original: &ByteBudget,
-    arguments: fmt::Arguments<'_>,
-) -> io::Result<(String, ByteLease)> {
-    let mut length = Length(0);
-    fmt::write(&mut length, arguments).map_err(|_| io::ErrorKind::InvalidData)?;
-    let credit = original
-        .reserve(length.0)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
-    let mut text = ExactText {
-        value: String::new(),
-        limit: length.0,
-    };
-    text.value
-        .try_reserve_exact(length.0)
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
-    if text.value.capacity() != length.0 {
-        return Err(io::ErrorKind::OutOfMemory.into());
-    }
-    fmt::write(&mut text, arguments).map_err(|_| io::ErrorKind::InvalidData)?;
-    Ok((text.value, credit))
-}
-
 impl ByteBudget {
+    /// Build exact backing while its original lease remains a separate, earlier local.
+    fn format_parts(&self, arguments: fmt::Arguments<'_>) -> io::Result<(String, ByteLease)> {
+        let mut length = Length(0);
+        fmt::write(&mut length, arguments).map_err(|_| io::ErrorKind::InvalidData)?;
+        let credit = self.reserve(length.0).ok_or(io::ErrorKind::OutOfMemory)?;
+        let mut text = ExactText {
+            value: String::new(),
+            limit: length.0,
+        };
+        text.value
+            .try_reserve_exact(length.0)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        if text.value.capacity() != length.0 {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        fmt::write(&mut text, arguments).map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok((text.value, credit))
+    }
+
     /// Format a separately owned result whose lease follows that result's final consumer.
     /// This uses the same original counter; it never constructs a replacement budget.
     pub fn format(
         &self,
         arguments: fmt::Arguments<'_>,
     ) -> io::Result<BackingOwner<String, ByteLease>> {
-        let (value, credit) = formatted(self, arguments)?;
+        let (value, credit) = self.format_parts(arguments)?;
         Ok(BackingOwner::new(value, credit))
     }
 }
@@ -79,7 +74,7 @@ impl DataLease {
     /// size. The caller retains this same receipt through the returned String's
     /// final consumer, or transfers the data to an already admitted receiver.
     pub fn format(&self, arguments: fmt::Arguments<'_>) -> io::Result<String> {
-        let (value, mut credit) = formatted(self.budget(), arguments)?;
+        let (value, mut credit) = self.budget().format_parts(arguments)?;
         if let Err(error) = self.merge(&mut credit) {
             drop(value);
             return Err(error);
@@ -92,7 +87,16 @@ impl DataLease {
 mod tests {
     use super::*;
     use crate::allocation::Shared;
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        future::Future,
+        pin::Pin,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        task::{Context, Poll, Waker},
+    };
 
     /// Refusal creates no receiving copy; recovery and aliases keep the exact same receipt.
     #[test]
@@ -192,15 +196,6 @@ mod tests {
     /// Cancelling either adapter retires captured data before its original receipt.
     #[test]
     fn asynchronous_receiving_adapters_keep_credit_through_payload_drop() -> io::Result<()> {
-        use std::{
-            future::Future,
-            pin::Pin,
-            sync::{
-                atomic::{AtomicBool, Ordering},
-                Arc,
-            },
-            task::{Context, Poll, Waker},
-        };
         struct Payload {
             bytes: Vec<u8>,
             original: ByteBudget,

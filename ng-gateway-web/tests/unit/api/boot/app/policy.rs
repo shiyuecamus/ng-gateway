@@ -1,36 +1,38 @@
 //! Real SQLite policy projections preserve the former Value-to-typed boundary.
 //! These tests do not activate providers or qualify a certificate/Session path.
 
-use super::super::receiver;
 use super::{
+    super::receiver,
     baseline,
     fixture::{receiving, web_owner, Fixture, OwnedSystem, Seed, TestResult, VALID_QUEUE_JSON},
 };
-use crate::ingress::{input_error, owner::Owner};
-use actix_web::{body::MessageBody, http::StatusCode, test, Responder, ResponseError};
-use ng_gateway_error::{storage::StorageError, web::WebError, WebResult};
-use ng_gateway_models::{
-    domain::app::AppInfo,
-    web::{input::RequestInput, WebResponse},
+use crate::{
+    ingress::{input_error, owner::Owner},
+    response::{error::WebError, handler::RetainResponse, WebResponse, WebResult},
 };
-use ng_gateway_repository::app::read::AppSnapshot;
+use actix_web::{body::MessageBody, http::StatusCode, test, Responder, ResponseError};
+use ng_gateway_domain::{domain::app::AppInfo, ports::app_read::AppRead, web::input::RequestInput};
 use ng_gateway_runtime::{
     admission::ByteBudget,
     allocation::{Buffer, Shared},
 };
-use sea_orm::{DatabaseConnection, DbErr};
+use ng_gateway_test_support::sqlite::database_cause;
+use sea_orm::DbErr;
 use serde_json::Value;
 use std::{io, mem::discriminant};
 
 type Received = RequestInput<WebResult<AppInfo>>;
 
-async fn receive(db: &DatabaseConnection, owner: &Shared<Owner>) -> WebResult<Received> {
+async fn receive(fixture: &Fixture, owner: &Shared<Owner>) -> WebResult<Received> {
     let input = receiving(owner).map_err(input_error)?;
-    let snapshot = AppSnapshot::detail(db.clone(), 1, input.storage_credit())
+    let received = fixture
+        .read_rows(AppRead::Detail(1), &input, |rows| {
+            receiver::Received::from_snapshot(rows, input.context(), false)
+        })
         .await
         .map_err(receiver::failure)?
         .ok_or_else(|| WebError::NotFound("NORTHWARD_APP".into()))?;
-    Ok(receiver::receive_metadata(snapshot, input))
+    Ok(receiver::receive_metadata(received))
 }
 
 fn error(reply: &Received) -> TestResult<&WebError> {
@@ -42,7 +44,9 @@ fn error(reply: &Received) -> TestResult<&WebError> {
 
 fn database_error(reply: &Received) -> TestResult<&DbErr> {
     match error(reply)? {
-        WebError::StorageError(StorageError::DBError(error)) => Ok(error),
+        WebError::StorageError(error) => database_cause(error).ok_or_else(|| {
+            io::Error::other(format!("wrong native database cause: {error}")).into()
+        }),
         other => Err(io::Error::other(format!("wrong policy error class: {other}")).into()),
     }
 }
@@ -177,7 +181,7 @@ async fn policy_value_roundtrip_keeps_duplicates_unknown_fields_arrays_and_error
     for case in cases {
         fixture.policies(&case.retry, &case.queue).await?;
         let expected = baseline::one(&fixture.db).await?;
-        let received = receive(&fixture.db, &owner).await?;
+        let received = receive(&fixture, &owner).await?;
         match expected {
             Ok(expected) => {
                 assert!(matches!(case.expected, Outcome::Success), "{}", case.label);
@@ -281,18 +285,23 @@ async fn long_native_policy_diagnostics_refuse_recover_and_keep_the_final_error_
         // Capture the actual native rows first, then exhaust the original Web
         // domain. This refuses receiving allocation, not the independent SQL row quota.
         let input = receiving(&owner)?;
-        let snapshot = AppSnapshot::detail(fixture.db.clone(), 1, input.storage_credit())
+        fixture
+            .read_rows(AppRead::Detail(1), &input, |rows| -> TestResult {
+                let pressure = occupy(&original)?;
+                let received = receiver::Received::from_snapshot(rows, input.context(), false);
+                let refused = receiver::receive_metadata(received);
+                assert!(matches!(&*refused, Err(WebError::TooManyRequests)));
+                drop(refused);
+                drop(pressure);
+                Ok(())
+            })
             .await?
-            .ok_or("policy fixture row missing")?;
-        let pressure = occupy(&original)?;
-        let refused = receiver::receive_metadata(snapshot, input);
-        assert!(matches!(&*refused, Err(WebError::TooManyRequests)));
-        drop(refused);
-        drop(pressure);
+            .ok_or("policy fixture row missing")??;
+        drop(input);
         assert_eq!(fixture.rows.used_bytes(), row_baseline);
         assert_eq!(original.used_bytes(), owner_baseline);
 
-        let received = receive(&fixture.db, &owner).await?;
+        let received = receive(&fixture, &owner).await?;
         let DbErr::Json(actual_text) = database_error(&received)? else {
             return Err(io::Error::other("policy error lost the native Json category").into());
         };
@@ -310,7 +319,7 @@ async fn long_native_policy_diagnostics_refuse_recover_and_keep_the_final_error_
         let request = test::TestRequest::get()
             .uri("/api/northward-app/detail/1")
             .to_http_request();
-        let response = reply.respond_to(&request);
+        let response = reply.retain_response().respond_to(&request);
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let wire = response
             .into_body()

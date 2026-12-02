@@ -1,0 +1,10 @@
+[package]
+name = "fixture-helper"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+storage = ["dep:database"]
+
+[dependencies]
+database = { package = "sea-orm", path = "../orm", optional = true }

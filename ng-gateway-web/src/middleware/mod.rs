@@ -4,7 +4,7 @@ pub(crate) mod cors;
 
 use crate::ingress::RequestArrival;
 use actix_web::{dev::Payload, Error, FromRequest, HttpMessage, HttpRequest};
-use ng_gateway_models::authentication::AuthenticatedPrincipal;
+use ng_gateway_domain::authentication::AuthenticatedPrincipal;
 use std::{
     future::{ready, Ready},
     time::Instant,

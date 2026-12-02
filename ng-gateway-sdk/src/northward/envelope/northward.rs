@@ -1,10 +1,12 @@
 use crate::northward::{
-    envelope::wire::{EnvelopeEvent, EnvelopeKind, EnvelopeMeta, WireEnvelope},
     model::{
         AlarmData, AttributeData, ClientRpcResponse, Command, DeviceConnectedData,
         DeviceDisconnectedData, ServerRpcResponse, TelemetryData, WritePoint, WritePointResponse,
     },
     NorthwardData, NorthwardEvent,
+};
+use ng_gateway_plugin_wire::envelope::{
+    EnvelopeEvent, EnvelopeKind, EnvelopeMeta, WireEnvelope, WireEnvelopeRef, WirePayload,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -33,7 +35,6 @@ pub struct NorthwardEnvelope {
 
 impl NorthwardEnvelope {
     /// Create the boot envelope.
-    #[inline]
     pub fn boot(payload: NorthwardEnvelopePayload) -> Self {
         Self {
             boot_contract: crate::sdk::SDK_BOOT_CONTRACT.into(),
@@ -43,22 +44,16 @@ impl NorthwardEnvelope {
     }
 
     /// Attach envelope metadata.
-    #[inline]
     pub fn with_meta(mut self, meta: EnvelopeMeta) -> Self {
         self.envelope = Some(meta);
         self
     }
 
-    /// Return the derived `EnvelopeKind` for routing.
-    #[inline]
-    pub fn kind(&self) -> EnvelopeKind {
-        self.payload.envelope_kind()
-    }
-
     /// Return the derived `EnvelopeEvent` for wire encoding.
-    #[inline]
     pub fn event(&self) -> EnvelopeEvent {
-        EnvelopeEvent { kind: self.kind() }
+        EnvelopeEvent {
+            kind: self.payload.envelope_kind(),
+        }
     }
 }
 
@@ -80,7 +75,6 @@ pub struct NorthwardEnvelopeRef<'a> {
 
 impl<'a> NorthwardEnvelopeRef<'a> {
     /// Create the boot envelope.
-    #[inline]
     pub fn boot(payload: NorthwardEnvelopePayloadRef<'a>) -> Self {
         Self {
             boot_contract: crate::sdk::SDK_BOOT_CONTRACT,
@@ -90,22 +84,16 @@ impl<'a> NorthwardEnvelopeRef<'a> {
     }
 
     /// Attach envelope metadata.
-    #[inline]
     pub fn with_meta(mut self, meta: EnvelopeMeta) -> Self {
         self.envelope = Some(meta);
         self
     }
 
-    /// Return the derived `EnvelopeKind` for routing.
-    #[inline]
-    pub fn kind(&self) -> EnvelopeKind {
-        self.payload.envelope_kind()
-    }
-
     /// Return the derived `EnvelopeEvent` for wire encoding.
-    #[inline]
     pub fn event(&self) -> EnvelopeEvent {
-        EnvelopeEvent { kind: self.kind() }
+        EnvelopeEvent {
+            kind: self.payload.envelope_kind(),
+        }
     }
 }
 
@@ -129,7 +117,6 @@ pub enum NorthwardEnvelopePayloadRef<'a> {
 
 impl NorthwardEnvelopePayloadRef<'_> {
     /// Return the authoritative discriminator for this payload.
-    #[inline]
     pub fn envelope_kind(&self) -> EnvelopeKind {
         match self {
             NorthwardEnvelopePayloadRef::Data(d) => d.envelope_kind(),
@@ -140,7 +127,6 @@ impl NorthwardEnvelopePayloadRef<'_> {
 
 impl NorthwardEnvelopePayload {
     /// Return the authoritative discriminator for this payload.
-    #[inline]
     pub fn envelope_kind(&self) -> EnvelopeKind {
         match self {
             NorthwardEnvelopePayload::Data(d) => d.envelope_kind(),
@@ -150,14 +136,12 @@ impl NorthwardEnvelopePayload {
 }
 
 impl From<NorthwardData> for NorthwardEnvelopePayload {
-    #[inline]
     fn from(value: NorthwardData) -> Self {
         Self::Data(value)
     }
 }
 
 impl From<NorthwardEvent> for NorthwardEnvelopePayload {
-    #[inline]
     fn from(value: NorthwardEvent) -> Self {
         Self::Event(value)
     }
@@ -234,20 +218,6 @@ impl Serialize for NorthwardPayloadNoTag<'_> {
     }
 }
 
-#[derive(Serialize)]
-struct WirePayloadView<'a> {
-    data: NorthwardPayloadNoTag<'a>,
-}
-
-#[derive(Serialize)]
-struct WireEnvelopeView<'a> {
-    boot_contract: &'a str,
-    event: EnvelopeEvent,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    envelope: &'a Option<EnvelopeMeta>,
-    payload: WirePayloadView<'a>,
-}
-
 impl Serialize for NorthwardEnvelope {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -258,11 +228,11 @@ impl Serialize for NorthwardEnvelope {
                 "only the northward boot contract can be encoded",
             ));
         }
-        let wire = WireEnvelopeView {
+        let wire = WireEnvelopeRef {
             boot_contract: &self.boot_contract,
             event: self.event(),
-            envelope: &self.envelope,
-            payload: WirePayloadView {
+            envelope: self.envelope.as_ref(),
+            payload: WirePayload {
                 data: NorthwardPayloadNoTag(&self.payload),
             },
         };
@@ -284,20 +254,6 @@ impl Serialize for NorthwardPayloadRefNoTag<'_> {
     }
 }
 
-#[derive(Serialize)]
-struct WirePayloadRefView<'a> {
-    data: NorthwardPayloadRefNoTag<'a>,
-}
-
-#[derive(Serialize)]
-struct WireEnvelopeRefView<'a> {
-    boot_contract: &'a str,
-    event: EnvelopeEvent,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    envelope: &'a Option<EnvelopeMeta>,
-    payload: WirePayloadRefView<'a>,
-}
-
 impl Serialize for NorthwardEnvelopeRef<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -308,11 +264,11 @@ impl Serialize for NorthwardEnvelopeRef<'_> {
                 "only the northward boot contract can be encoded",
             ));
         }
-        let wire = WireEnvelopeRefView {
+        let wire = WireEnvelopeRef {
             boot_contract: self.boot_contract,
             event: self.event(),
-            envelope: &self.envelope,
-            payload: WirePayloadRefView {
+            envelope: self.envelope.as_ref(),
+            payload: WirePayload {
                 data: NorthwardPayloadRefNoTag(&self.payload),
             },
         };

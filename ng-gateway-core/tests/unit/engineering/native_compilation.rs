@@ -1,20 +1,23 @@
 //! The actual host engineering owner admits and joins native source CPU jobs.
 
 use super::EngineeringService;
-use ng_gateway_models::{
-    authentication::AuthenticationAuthority, domain::engineering::Engineering,
+use ng_gateway_domain::{
+    authentication::AuthenticationAuthority, ports::engineering::Engineering,
     settings::EngineeringSettings,
 };
-use ng_gateway_sdk::{
-    engineering::{
-        Compilation, CompilationOutput, CompilationValue, CompileContext, Originals, ReadContext,
-    },
-    error::{DriverError, DriverResult},
+use ng_gateway_native::{
+    budget::HostBudgetProvider, engineering_compilation::EngineeringCompilerProvider,
 };
-use sea_orm::ConnectionTrait;
+use ng_gateway_sdk::{
+    engineering::{Compilation, CompilationValue, CompileContext, Originals, ReadContext},
+    error::{DriverError, DriverResult},
+    ffi::{budget::HostBudget, engineering_compilation::NativeEngineeringCompiler},
+};
+use sea_orm::{sqlx, ConnectionTrait, DbErr, RuntimeErr};
 use std::{
     error::Error,
     mem::size_of,
+    num::NonZeroU64,
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
@@ -51,7 +54,7 @@ impl Compilation for Job {
     fn max_work(&self) -> usize {
         self.work
     }
-    fn execute(self: Box<Self>, context: CompileContext) -> DriverResult<CompilationValue> {
+    fn execute(self: Box<Self>, context: CompileContext<'_>) -> DriverResult<CompilationValue> {
         context.check()?;
         assert_eq!(context.max_bytes, self.bytes);
         assert_eq!(context.max_work, self.work);
@@ -86,6 +89,156 @@ async fn joined(service: &EngineeringService) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+struct AbandonedNativeJob {
+    deadline: Instant,
+    entered: oneshot::Sender<()>,
+    cancelled: oneshot::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl Compilation for AbandonedNativeJob {
+    fn max_bytes(&self) -> usize {
+        4096
+    }
+
+    fn max_work(&self) -> usize {
+        8
+    }
+
+    fn execute(self: Box<Self>, context: CompileContext<'_>) -> DriverResult<CompilationValue> {
+        context.check()?;
+        assert!(context.deadline <= self.deadline);
+        assert_eq!((context.max_bytes, context.max_work), (4096, 8));
+        let Self {
+            entered,
+            cancelled,
+            release,
+            ..
+        } = *self;
+        let _ = entered.send(());
+        while !context.is_cancelled() {
+            context.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = cancelled.send(());
+        release
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| DriverError::ExecutionError(error.to_string()))?;
+        context.check()?;
+        Err(DriverError::ServiceUnavailable)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_c_compilation_keeps_original_worker_and_result_reservation(
+) -> Result<(), Box<dyn Error>> {
+    let auth = crate::auth::tests::Fixture::new().await?;
+    let directory = tempfile::tempdir()?;
+    let settings = EngineeringSettings {
+        validator_path: crate::engineering::tests::Validator::from_environment()?.path,
+        asset_dir: directory.path().join("assets"),
+        max_jobs: 1,
+        ..EngineeringSettings::default()
+    };
+    let service = EngineeringService::new(
+        settings,
+        auth.asset_reader(),
+        auth.capture_store(),
+        Handle::current(),
+        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
+    )
+    .await?;
+    let original = &auth.original_runtime;
+    let provider = EngineeringCompilerProvider::new(
+        original,
+        Handle::current(),
+        NonZeroU64::MIN,
+        Arc::clone(&service) as Arc<dyn Originals>,
+        None,
+    )?;
+    let general = HostBudgetProvider::new(original)?;
+    // SAFETY: The installed original budget remains published through the exact retain.
+    let native_budget = ng_gateway_sdk::admission::ByteBudget::from_host(unsafe {
+        HostBudget::from_abi(general.callbacks())
+    }?)?;
+    // SAFETY: The original host compiler is published through its exact retain.
+    let native =
+        unsafe { NativeEngineeringCompiler::from_abi(provider.callbacks(), &native_budget) }
+            .map_err(|code| format!("native compiler refused host status {code}"))?;
+    let native = Arc::new(native);
+    let available = service.models.available_permits();
+    let deadline = || Instant::now() + Duration::from_secs(6);
+    let result = native
+        .compile(
+            Box::new(Job::default()),
+            deadline(),
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(
+        result
+            .value::<Vec<u8>>()
+            .ok_or("wrong original artifact type")?,
+        &[7; 16]
+    );
+    let reserved = result.reserved_bytes;
+    assert_eq!(service.models.available_permits(), available - reserved);
+    let alias = Arc::clone(&result);
+    drop(result);
+    assert_eq!(service.models.available_permits(), available - reserved);
+    drop(alias);
+    assert_eq!(service.models.available_permits(), available);
+
+    let (notify, entered) = oneshot::channel();
+    let (observed, cancelled) = oneshot::channel();
+    let (retire, release) = mpsc::sync_channel(1);
+    let original_deadline = deadline();
+    let resolver = Arc::clone(&native);
+    let task = tokio::spawn(async move {
+        resolver
+            .compile(
+                Box::new(AbandonedNativeJob {
+                    deadline: original_deadline,
+                    entered: notify,
+                    cancelled: observed,
+                    release,
+                }),
+                original_deadline,
+                CancellationToken::new(),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered).await??;
+    let held = service.models.available_permits();
+    assert_eq!(service.jobs.available_permits(), 0);
+    assert!(held <= available - 4096);
+    task.abort();
+    assert!(task.await.is_err());
+    tokio::time::timeout(Duration::from_secs(3), cancelled).await??;
+    assert_eq!(service.jobs.available_permits(), 0);
+    assert_eq!(service.models.available_permits(), held);
+    retire.send(())?;
+    joined(&service).await?;
+    assert_eq!(service.jobs.available_permits(), 1);
+    assert_eq!(service.models.available_permits(), available);
+    provider.close();
+    assert!(matches!(
+        native
+            .compile(
+                Box::new(Job::default()),
+                deadline(),
+                CancellationToken::new()
+            )
+            .await,
+        Err(DriverError::ServiceUnavailable)
+    ));
+    service.shutdown().await?;
+    auth.service.stop().await?;
+    println!("OBSERVED_NATIVE_ENGINEERING_COMPILATION\t{reserved}\tactual-host-worker\tone-original-artifact\tlast-result-owner-released\tcancelled-job-joined-before-original-return");
+    Ok(())
+}
+
 #[tokio::test]
 async fn native_compilation_retains_host_count_and_bytes_after_lost_observer_and_shutdown_waiter(
 ) -> Result<(), Box<dyn Error>> {
@@ -99,7 +252,8 @@ async fn native_compilation_retains_host_count_and_bytes_after_lost_observer_and
     };
     let service = EngineeringService::new(
         settings,
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -180,7 +334,8 @@ async fn native_compilation_absolute_deadline_does_not_release_running_cpu_admis
     };
     let service = EngineeringService::new(
         settings,
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -243,7 +398,8 @@ async fn native_compilation_foreign_thread_enters_the_host_owner_and_cancellatio
     };
     let service = EngineeringService::new(
         settings,
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -295,7 +451,8 @@ async fn native_compilation_reserves_before_cpu_and_keeps_result_bytes_through_l
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -345,7 +502,7 @@ async fn native_compilation_reserves_before_cpu_and_keeps_result_bytes_through_l
     )
     .await?;
     assert_eq!(output.value::<Vec<u8>>(), Some(&vec![7u8; 16]));
-    assert!(output.reserved_bytes >= 16 + size_of::<Vec<u8>>() + size_of::<CompilationOutput>());
+    assert_eq!(output.reserved_bytes, 16 + size_of::<Vec<u8>>());
     let retained = Arc::clone(&output);
     drop(output);
     joined(&service).await?;
@@ -404,7 +561,8 @@ async fn native_compilation_reclaims_cached_models_without_releasing_live_graph_
     };
     let service = EngineeringService::new(
         settings.clone(),
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -440,17 +598,17 @@ async fn native_compilation_reclaims_cached_models_without_releasing_live_graph_
     assert_eq!(reclaimed.cached_models.peak.0, 1);
     assert_eq!(reclaimed.cache_evictions.0, 1);
     drop(output);
-    let held = Originals::model(
-        service.as_ref(),
-        source.digest,
-        ReadContext {
-            deadline: Instant::now() + Duration::from_secs(2),
-            cancel: CancellationToken::new(),
-            max_bytes: settings.max_input_bytes,
-            max_model_bytes: settings.max_model_bytes,
-        },
-    )
-    .await?;
+    let held = service
+        .inspect_model(
+            source.digest,
+            ReadContext {
+                deadline: Instant::now() + Duration::from_secs(2),
+                cancel: CancellationToken::new(),
+                max_bytes: settings.max_input_bytes,
+                max_model_bytes: settings.max_model_bytes,
+            },
+        )
+        .await?;
     assert!(matches!(
         compile().await,
         Err(DriverError::ResourceExhausted { .. })
@@ -502,7 +660,7 @@ impl Compilation for HttpPayloadJob {
     fn max_work(&self) -> usize {
         1
     }
-    fn execute(mut self: Box<Self>, context: CompileContext) -> DriverResult<CompilationValue> {
+    fn execute(mut self: Box<Self>, context: CompileContext<'_>) -> DriverResult<CompilationValue> {
         context.check()?;
         assert_eq!(self.bytes.len(), 1024 * 1024);
         let _ = self
@@ -533,7 +691,8 @@ async fn typed_http_receipt_survives_lost_observer_and_cancelled_stop_until_actu
             validator_path: crate::engineering::tests::Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -603,7 +762,8 @@ fn native_input_and_model_survive_engineering_supervisor_teardown() -> Result<()
             validator_path: crate::engineering::tests::Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         native.handle().clone(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         original.clone(),
@@ -682,7 +842,8 @@ async fn native_publication_guard_and_authority_survive_waiter_abort() -> Result
             validator_path: crate::engineering::tests::Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -731,7 +892,8 @@ async fn native_error_returns_authority_for_cleanup_and_panic_retires_it(
             validator_path: crate::engineering::tests::Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -784,7 +946,7 @@ async fn native_error_returns_authority_for_cleanup_and_panic_retires_it(
         .await;
     assert!(matches!(
         failure,
-        Err(ng_gateway_error::engineering::EngineeringError::Task(_))
+        Err(ng_gateway_domain::error::engineering::EngineeringError::Task(_))
     ));
     assert_eq!(service.jobs.available_permits(), 1);
     assert_eq!(service.models.available_permits(), models_before);
@@ -820,7 +982,8 @@ async fn native_asset_insert_failure_removes_orphan_and_recovers_original_admiss
             validator_path: crate::engineering::tests::Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
-        auth.db.clone(),
+        auth.asset_reader(),
+        auth.capture_store(),
         Handle::current(),
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
         auth.original_runtime.clone(),
@@ -836,18 +999,27 @@ async fn native_asset_insert_failure_removes_orphan_and_recovers_original_admiss
         .await
         .err()
         .ok_or("catalog insert unexpectedly succeeded")?;
-    assert!(matches!(failure, ng_gateway_error::NGError::Engineering(
-        ng_gateway_error::engineering::EngineeringError::Storage(ref message)
-    ) if message.contains("test asset insert failure")));
+    assert!(matches!(
+        &failure,
+        ng_gateway_domain::error::NGError::Engineering(
+            ng_gateway_domain::error::engineering::EngineeringError::Storage(_)
+        )
+    ));
+    let source = failure
+        .source()
+        .and_then(Error::source)
+        .and_then(|source| source.downcast_ref::<DbErr>())
+        .ok_or("the original catalog database failure was lost")?;
+    assert!(matches!(source,
+        DbErr::Exec(RuntimeErr::SqlxError(error)) | DbErr::Query(RuntimeErr::SqlxError(error))
+            if matches!(error.as_ref(), sqlx::Error::Database(cause)
+                if cause.message() == "test asset insert failure")
+    ));
     joined(&service).await?;
     assert_eq!(service.jobs.available_permits(), 1);
     assert_eq!(service.models.available_permits(), models_before);
     assert!(service.publication.try_lock().is_ok());
-    assert_eq!(
-        ng_gateway_repository::engineering_asset::EngineeringAssetRepository::usage(&auth.db)
-            .await?,
-        (0, 0)
-    );
+    assert_eq!(auth.asset_reader().usage().await?, (0, 0));
     for entry in std::fs::read_dir(&assets)? {
         let name = entry?.file_name();
         let name = name.to_string_lossy();

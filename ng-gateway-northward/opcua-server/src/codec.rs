@@ -1,11 +1,11 @@
 //! Gateway samples become native values only after original-domain admission.
 
 use chrono::{TimeZone, Utc};
-use ng_gateway_runtime::admission::ByteBudget;
-use ng_gateway_sdk::{
+use ng_gateway_models::{
     sample::{Freshness, PointSample, QualityValidity},
     value::NGValue,
 };
+use ng_gateway_runtime::admission::ByteBudget;
 use opcua_types::{
     admission::{buffer::ByteBuffer, DecodeScope, Decoded},
     ByteString, DataValue, DateTime, EncodingResult, Error, StatusCode, UAString, Variant,
@@ -120,11 +120,11 @@ pub fn sample_to_data_value(
 mod tests {
     use super::sample_to_data_value;
     use chrono::Utc;
-    use ng_gateway_runtime::admission::ByteBudget;
-    use ng_gateway_sdk::{
+    use ng_gateway_models::{
         sample::{Freshness, PointSample, QualityValidity},
         value::NGValue,
     };
+    use ng_gateway_runtime::admission::ByteBudget;
     use opcua_types::StatusCode;
     use std::sync::Arc;
 

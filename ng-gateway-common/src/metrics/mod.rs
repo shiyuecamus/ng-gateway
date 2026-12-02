@@ -12,6 +12,7 @@ pub mod channel;
 pub mod collector;
 pub mod control;
 mod extension_store;
+mod native_log;
 pub mod northward;
 pub mod queue;
 mod resource_quotas;
@@ -22,13 +23,13 @@ use self::{
     collector::{CollectorMetricsHub, CollectorResult},
     control::{ControlChannelMetricHandles, ControlMetricsHub},
     extension_store::QuotaAlarmMetrics,
+    native_log::NativeLogRefusals,
     northward::{NorthwardAppMetricHandles, NorthwardMetricsHub},
     queue::QueueMetricsHub,
     southward::{SouthwardChannelMetricHandles, SouthwardMetricsHub},
     system::SystemMetrics,
 };
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     core::metrics::{
         AppActorState, ChannelMetricsSnapshot, ChannelStatsSnapshot, CollectorMetricsSnapshot,
         ControlMetricsSnapshot, GatewayMetricsSnapshot, GatewayStatusSnapshot,
@@ -36,6 +37,7 @@ use ng_gateway_models::{
         SouthwardManagerMetricsSnapshot,
     },
     enums::core::GatewayState,
+    error::{NGError, NGResult},
     web::PrometheusTextPayload,
 };
 use ng_gateway_sdk::supervision::state::ConnectionState;
@@ -74,6 +76,7 @@ pub struct NGMetricsHub {
     collector: CollectorMetricsHub,
     control: ControlMetricsHub,
     quota_alarms: QuotaAlarmMetrics,
+    native_log_refusals: NativeLogRefusals,
 
     // Snapshot-only: gateway-level derived error rate state (best-effort).
     last_error_rate_total_errors: AtomicU64,
@@ -110,13 +113,13 @@ impl NGMetricsHub {
             collector,
             control,
             quota_alarms,
+            native_log_refusals: NativeLogRefusals::default(),
             last_error_rate_total_errors: AtomicU64::new(0),
             last_error_rate_ts_ms: AtomicU64::new(0),
         })
     }
 
     /// Expose the Prometheus registry so other crates can register their metrics.
-    #[inline]
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
@@ -128,7 +131,7 @@ impl NGMetricsHub {
         source_available: bool,
         history_saturated: bool,
         sampled_at: std::time::Instant,
-        notifications: Vec<ng_gateway_models::domain::resource_alarm::QuotaAlarmNotification>,
+        notifications: Vec<ng_gateway_domain::domain::resource_alarm::QuotaAlarmNotification>,
     ) {
         self.quota_alarms.committed(
             at_seconds,
@@ -140,11 +143,7 @@ impl NGMetricsHub {
     }
 
     /// Update the last durable refusal-rate observation for independent management.
-    pub fn record_quota_management_alarm_observation(
-        &self,
-        at_seconds: i64,
-        history_saturated: bool,
-    ) {
+    pub fn record_management_alarm(&self, at_seconds: i64, history_saturated: bool) {
         self.quota_alarms
             .management_committed(at_seconds, history_saturated);
     }
@@ -155,22 +154,21 @@ impl NGMetricsHub {
     }
 
     /// Publish bounded application alarm signals only after their transaction commits.
-    pub fn record_app_quota_alarm_observation(
+    pub fn record_app_quota_alarm(
         &self,
         observed_seconds: i64,
-        notifications: Vec<ng_gateway_models::domain::resource_alarm::AppQuotaAlarmNotification>,
+        notifications: Vec<ng_gateway_domain::domain::resource_alarm::AppQuotaAlarmNotification>,
     ) {
         self.quota_alarms
             .apps_committed(observed_seconds, notifications);
     }
 
     /// Record independent application alarm persistence failure.
-    pub fn record_app_quota_alarm_fault(&self) {
+    pub fn record_app_alarm_fault(&self) {
         self.quota_alarms.apps_failed();
     }
 
     /// Access queue metrics hub (instrumented queues backend).
-    #[inline]
     pub(crate) fn queue(&self) -> &QueueMetricsHub {
         &self.queue
     }
@@ -181,7 +179,6 @@ impl NGMetricsHub {
     }
 
     /// Refresh scrape-time metrics to keep the exposition accurate.
-    #[inline]
     pub fn refresh_for_scrape(&self) {
         self.system.refresh();
         self.queue.refresh_all_queue_depths();
@@ -190,7 +187,7 @@ impl NGMetricsHub {
     /// Whole-process RSS from the last original operating-system probe.
     pub fn process_rss_observation(
         &self,
-    ) -> Option<ng_gateway_models::domain::resource_quota::ProcessRssObservation> {
+    ) -> Option<ng_gateway_domain::domain::resource_quota::ProcessRssObservation> {
         self.system.process_rss_observation()
     }
 
@@ -209,61 +206,51 @@ impl NGMetricsHub {
     /// Unregister northward app metrics and remove labeled Prometheus series (best-effort).
     ///
     /// This should be called when an app is removed at runtime to avoid "zombie" series.
-    #[inline]
     pub fn unregister_northward_app_metrics(&self, app_id: i32, plugin_id: i32) {
         self.northward.unregister_app(app_id, plugin_id);
     }
 
     /// Set total apps count for northward manager (scrape-time gauge).
-    #[inline]
     pub fn set_northward_apps_total(&self, value: u64) {
         self.northward.set_apps_total(value);
     }
 
     /// Set active apps count for northward manager (scrape-time gauge).
-    #[inline]
     pub fn set_northward_apps_active(&self, value: u64) {
         self.northward.set_apps_active(value);
     }
 
     /// Increment collector retries counter (timeout-triggered).
-    #[inline]
     pub fn inc_collector_retries_timeout(&self) {
         self.collector.inc_retries_timeout();
     }
 
     /// Increment collector retries counter (error-triggered).
-    #[inline]
     pub fn inc_collector_retries_error(&self) {
         self.collector.inc_retries_error();
     }
 
     /// Increment events received counter for northward manager.
-    #[inline]
     pub fn inc_northward_events_received(&self) {
         self.northward.inc_events_received();
     }
 
     /// Increment data routed counter for northward manager.
-    #[inline]
     pub fn inc_northward_data_routed(&self) {
         self.northward.inc_data_routed();
     }
 
     /// Increment routing errors counter for northward manager.
-    #[inline]
     pub fn inc_northward_routing_errors(&self) {
         self.northward.inc_routing_errors();
     }
 
     /// Snapshot northward manager metrics for REST/WS consumers.
-    #[inline]
     pub fn snapshot_northward_manager(&self) -> NorthwardManagerMetricsSnapshot {
         self.northward.snapshot_manager()
     }
 
     /// Snapshot northward app metrics for REST/WS consumers.
-    #[inline]
     pub fn snapshot_northward_app_metrics(
         &self,
         app_id: i32,
@@ -273,7 +260,6 @@ impl NGMetricsHub {
     }
 
     /// Build a northward app stats snapshot, sourcing metrics from the hub (single source of truth).
-    #[inline]
     pub fn build_northward_app_snapshot(
         &self,
         app_id: i32,
@@ -319,7 +305,6 @@ impl NGMetricsHub {
     /// Unregister southward channel metrics and remove labeled Prometheus series (best-effort).
     ///
     /// This should be called when a channel is removed at runtime to avoid "zombie" series.
-    #[inline]
     pub fn unregister_southward_channel_metrics(&self, channel_id: i32, driver: &str) {
         self.southward.unregister_channel(channel_id, driver);
     }
@@ -339,13 +324,11 @@ impl NGMetricsHub {
     /// Unregister control-plane channel metrics and remove labeled Prometheus series (best-effort).
     ///
     /// This should be called when a channel is removed at runtime to avoid "zombie" series.
-    #[inline]
     pub fn unregister_control_channel_metrics(&self, channel_id: i32, driver: &str) {
         self.control.unregister_channel(channel_id, driver);
     }
 
     /// Snapshot control-plane metrics for a channel (if registered).
-    #[inline]
     pub fn snapshot_control_channel_metrics(
         &self,
         channel_id: i32,
@@ -355,25 +338,21 @@ impl NGMetricsHub {
     }
 
     /// Set total channels gauge for southward subsystem.
-    #[inline]
     pub fn set_southward_total_channels(&self, value: u64) {
         self.southward.set_total_channels(value);
     }
 
     /// Increment connected channels for southward subsystem (transition-based).
-    #[inline]
     pub fn inc_southward_connected_channels(&self) {
         self.southward.inc_connected_channels();
     }
 
     /// Decrement connected channels for southward subsystem (transition-based).
-    #[inline]
     pub fn dec_southward_connected_channels(&self) {
         self.southward.dec_connected_channels();
     }
 
     /// Set southward total devices for manager snapshot.
-    #[inline]
     pub fn set_southward_total_devices(&self, value: u64) {
         self.southward.set_total_devices(value);
     }
@@ -385,25 +364,21 @@ impl NGMetricsHub {
     }
 
     /// Set southward total data points for manager snapshot.
-    #[inline]
-    pub fn set_southward_total_data_points(&self, value: u64) {
+    pub fn set_southward_point_total(&self, value: u64) {
         self.southward.set_total_data_points(value);
     }
 
     /// Set southward total actions for manager snapshot.
-    #[inline]
     pub fn set_southward_total_actions(&self, value: u64) {
         self.southward.set_total_actions(value);
     }
 
     /// Snapshot southward manager metrics for REST/WS consumers.
-    #[inline]
     pub fn snapshot_southward_manager(&self) -> SouthwardManagerMetricsSnapshot {
         self.southward.snapshot_manager()
     }
 
     /// Snapshot southward channel metrics for REST/WS consumers.
-    #[inline]
     pub fn snapshot_southward_channel_metrics(
         &self,
         channel_id: i32,
@@ -413,7 +388,6 @@ impl NGMetricsHub {
     }
 
     /// Build a southward channel stats snapshot, sourcing metrics from the hub (single source of truth).
-    #[inline]
     pub fn build_southward_channel_snapshot(
         &self,
         params: SouthwardChannelSnapshotParams,
@@ -436,40 +410,34 @@ impl NGMetricsHub {
     }
 
     /// Record one collector cycle (per group call).
-    #[inline]
     pub fn record_collector_cycle_success(&self, elapsed_ns: u64, elapsed_seconds: f64) {
         self.collector
             .record_cycle(CollectorResult::Success, elapsed_ns, elapsed_seconds);
     }
 
     /// Record one failed collector cycle (per group call).
-    #[inline]
     pub fn record_collector_cycle_fail(&self, elapsed_ns: u64, elapsed_seconds: f64) {
         self.collector
             .record_cycle(CollectorResult::Fail, elapsed_ns, elapsed_seconds);
     }
 
     /// Record one timed-out collector cycle (per group call).
-    #[inline]
     pub fn record_collector_cycle_timeout(&self, elapsed_ns: u64, elapsed_seconds: f64) {
         self.collector
             .record_cycle(CollectorResult::Timeout, elapsed_ns, elapsed_seconds);
     }
 
     /// Set active channel collection tasks gauge (collector).
-    #[inline]
     pub fn set_collector_active_tasks(&self, value: u64) {
         self.collector.set_active_tasks(value);
     }
 
     /// Set collector concurrency permits gauges.
-    #[inline]
     pub fn set_collector_concurrency_permits(&self, current: u64, available: u64) {
         self.collector.set_concurrency_permits(current, available);
     }
 
     /// Snapshot collector metrics for REST/WS consumers.
-    #[inline]
     pub fn snapshot_collector(&self) -> CollectorMetricsSnapshot {
         self.collector.snapshot()
     }
@@ -479,7 +447,6 @@ impl NGMetricsHub {
     /// # Notes
     /// - `system_info` is sourced from `SystemMetrics` (sysinfo-backed).
     /// - Gateway-level `metrics` is derived from hub-owned subsystem snapshots to avoid drift.
-    #[inline]
     pub fn build_gateway_snapshot(
         &self,
         state: GatewayState,
@@ -563,23 +530,21 @@ impl NGMetricsHub {
     /// - System metrics are refreshed right before encoding.
     /// - Queue depth gauges are refreshed right before encoding.
     /// - The caller is expected to expose the returned payload at `GET /metrics`.
-    #[inline]
     pub fn gather_prometheus_text(&self) -> NGResult<PrometheusTextPayload> {
         self.encode_prometheus_text(None)
     }
 
     /// Include the quota sample of the actual Gateway with its ordinary process metrics.
-    #[inline]
-    pub fn gather_prometheus_text_with_quotas(
+    pub fn gather_prometheus_with_quotas(
         &self,
-        quotas: &ng_gateway_models::domain::resource_quota::GatewayQuotaSnapshot,
+        quotas: &ng_gateway_domain::domain::resource_quota::GatewayQuotaSnapshot,
     ) -> NGResult<PrometheusTextPayload> {
         self.encode_prometheus_text(Some(quotas))
     }
 
     fn encode_prometheus_text(
         &self,
-        quotas: Option<&ng_gateway_models::domain::resource_quota::GatewayQuotaSnapshot>,
+        quotas: Option<&ng_gateway_domain::domain::resource_quota::GatewayQuotaSnapshot>,
     ) -> NGResult<PrometheusTextPayload> {
         self.refresh_for_scrape();
 
@@ -588,6 +553,16 @@ impl NGMetricsHub {
             metric_families.extend(resource_quotas::collect(quotas));
         }
         metric_families.extend(self.quota_alarms.notification_metrics());
+        metric_families.extend(self.native_log_refusals.snapshot(
+            [
+                crate::log::driver::payload_refused_total(),
+                crate::log::plugin::payload_refused_total(),
+            ],
+            [
+                crate::log::driver::queue_refused_total(),
+                crate::log::plugin::queue_refused_total(),
+            ],
+        ));
 
         let encoder = TextEncoder::new();
         let mut buffer = Vec::with_capacity(8 * 1024);

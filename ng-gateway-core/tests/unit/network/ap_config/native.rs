@@ -2,7 +2,7 @@
 
 use super::*;
 use futures::FutureExt;
-use ng_gateway_error::{network::ApFileStage, NGError};
+use ng_gateway_domain::error::{network::ApFileStage, NGError};
 use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -378,8 +378,8 @@ fn missing_original_native_authority_refuses_before_directory_creation(
         .ok_or("unregistered native work queued")?;
     assert!(matches!(
         result,
-        Err(NGError::WebError(
-            ng_gateway_error::web::WebError::ServiceUnavailable
+        Err(NGError::NetworkAdmission(
+            ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
         ))
     ));
     assert!(!path.exists());
@@ -456,13 +456,17 @@ fn cancellation_before_and_after_first_publication_never_leaves_partial_files(
             let evidence = error.evidence().ok_or("evidence absent")?;
             assert!(matches!(
                 evidence.primary,
-                NGError::WebError(ng_gateway_error::web::WebError::ServiceUnavailable)
+                NGError::NetworkAdmission(
+                    ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
+                )
             ));
             assert!(!evidence.recovery_pending);
         } else {
             assert!(matches!(
                 error,
-                NGError::WebError(ng_gateway_error::web::WebError::ServiceUnavailable)
+                NGError::NetworkAdmission(
+                    ng_gateway_domain::error::network::NetworkAdmissionError::Unavailable(_)
+                )
             ));
         }
         for file in &prepared.files {

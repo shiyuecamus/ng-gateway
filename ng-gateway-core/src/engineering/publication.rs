@@ -3,18 +3,16 @@
 use super::service::EngineeringService;
 use crate::configuration::ConfigurationCoordinator;
 use async_trait::async_trait;
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::domain::{
-    engineering::EngineeringOutput,
-    engineering_publication::{
-        EngineeringPublication, IedContractRecord, PublicationPreview, PublicationReceipt,
-        PublicationRequest, PublishRequest,
-    },
-};
-use ng_gateway_models::web::input::RequestInput;
-use ng_gateway_models::{
+use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, Permission},
+    domain::engineering_publication::{
+        IedContractRecord, PublicationPreview, PublicationReceipt, PublicationRequest,
+        PublishRequest,
+    },
+    error::{NGError, NGResult},
+    ports::{engineering::EngineeringOutput, engineering_publication::EngineeringPublication},
     rbac::SYSTEM_ADMIN_ROLE_CODE,
+    web::input::RequestInput,
 };
 use ng_gateway_sdk::engineering::AssetDigest;
 use std::sync::Arc;

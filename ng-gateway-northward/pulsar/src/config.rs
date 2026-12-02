@@ -1,9 +1,10 @@
+use ng_gateway_northward_codec::{
+    downlink::EventDownlink, payload::UplinkPayloadConfig,
+    template::validate_stream_routing_template,
+};
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
-    northward::{
-        downlink::EventDownlink, payload::UplinkPayloadConfig,
-        template::validate_stream_routing_template, PluginConfig,
-    },
+    northward::PluginConfig,
 };
 use pulsar::{ConsumerMessageLimits, RequestLimits};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -235,7 +236,7 @@ pub struct PulsarProducerConfig {
     #[serde(default = "PulsarProducerConfig::default_max_physical_producers")]
     pub max_physical_producers: usize,
     /// Combined route-key and physical-topic UTF-8 bytes, including native copies.
-    #[serde(default = "PulsarProducerConfig::default_max_cached_topic_bytes")]
+    #[serde(default = "PulsarProducerConfig::default_topic_cache_bytes")]
     pub max_cached_topic_bytes: usize,
     /// Total deadline for closing the producer cache; failure remains unconfirmed.
     #[serde(default = "PulsarProducerConfig::default_close_timeout_ms")]
@@ -249,7 +250,7 @@ impl PulsarProducerConfig {
     fn default_max_physical_producers() -> usize {
         256
     }
-    fn default_max_cached_topic_bytes() -> usize {
+    fn default_topic_cache_bytes() -> usize {
         256 * 1024
     }
     fn default_close_timeout_ms() -> u64 {
@@ -277,7 +278,7 @@ impl Default for PulsarProducerConfig {
             compression: PulsarCompression::default(),
             max_cached_topics: Self::default_max_cached_topics(),
             max_physical_producers: Self::default_max_physical_producers(),
-            max_cached_topic_bytes: Self::default_max_cached_topic_bytes(),
+            max_cached_topic_bytes: Self::default_topic_cache_bytes(),
             close_timeout_ms: Self::default_close_timeout_ms(),
         }
     }
@@ -295,7 +296,6 @@ pub enum PulsarCompression {
 }
 
 /// Default `true` helper for config toggles.
-#[inline]
 fn default_enabled_true() -> bool {
     true
 }
@@ -315,13 +315,13 @@ pub struct UplinkConfig {
     /// This config block always exists. Leave individual fields unset (null) to use plugin defaults.
     #[serde(default)]
     pub producer: PulsarProducerConfig,
-    #[serde(default = "EventUplink::default_device_connected")]
+    #[serde(default)]
     pub device_connected: EventUplink,
-    #[serde(default = "EventUplink::default_device_disconnected")]
+    #[serde(default)]
     pub device_disconnected: EventUplink,
-    #[serde(default = "EventUplink::default_telemetry")]
+    #[serde(default)]
     pub telemetry: EventUplink,
-    #[serde(default = "EventUplink::default_attributes")]
+    #[serde(default)]
     pub attributes: EventUplink,
 }
 
@@ -330,10 +330,10 @@ impl Default for UplinkConfig {
         Self {
             enabled: true,
             producer: PulsarProducerConfig::default(),
-            device_connected: EventUplink::default_device_connected(),
-            device_disconnected: EventUplink::default_device_disconnected(),
-            telemetry: EventUplink::default_telemetry(),
-            attributes: EventUplink::default_attributes(),
+            device_connected: EventUplink::default(),
+            device_disconnected: EventUplink::default(),
+            telemetry: EventUplink::default(),
+            attributes: EventUplink::default(),
         }
     }
 }
@@ -373,22 +373,6 @@ impl EventUplink {
     fn default_uplink_key() -> String {
         "{{device_id}}".to_string()
     }
-
-    fn default_device_connected() -> Self {
-        Self::default()
-    }
-
-    fn default_device_disconnected() -> Self {
-        Self::default()
-    }
-
-    fn default_telemetry() -> Self {
-        Self::default()
-    }
-
-    fn default_attributes() -> Self {
-        Self::default()
-    }
 }
 
 /// Phase 2: Downlink (Pulsar -> Gateway)
@@ -401,28 +385,28 @@ pub struct DownlinkConfig {
     #[serde(default = "default_enabled_true")]
     pub enabled: bool,
     /// Whole decoded native payload, including every member of one batch.
-    #[serde(default = "DownlinkConfig::default_max_decoded_payload_bytes")]
+    #[serde(default = "DownlinkConfig::default_decoded_payload_bytes")]
     pub max_decoded_payload_bytes: usize,
     /// Maximum declared entries expanded from one native batch.
     #[serde(default = "DownlinkConfig::default_max_batch_messages")]
     pub max_batch_messages: usize,
     /// Maximum Zstd back-reference window, rounded down to a power of two.
-    #[serde(default = "DownlinkConfig::default_max_zstd_window_bytes")]
+    #[serde(default = "DownlinkConfig::default_zstd_window_bytes")]
     pub max_zstd_window_bytes: usize,
     /// Maximum frozen physical consumers across all enabled logical routes.
     #[serde(default = "DownlinkConfig::default_max_physical_consumers")]
     pub max_physical_consumers: usize,
     /// UTF-8 bytes in the complete frozen physical subscription topic set.
-    #[serde(default = "DownlinkConfig::default_max_subscription_topic_bytes")]
+    #[serde(default = "DownlinkConfig::default_subscription_topic_bytes")]
     pub max_subscription_topic_bytes: usize,
     /// Existing native raw/event/decoded receive queue and flow window policy.
     #[serde(default = "DownlinkConfig::default_receiver_queue_size")]
     pub receiver_queue_size: usize,
     /// Deadline for queueing and durable Core control registration; expiry is unconfirmed.
-    #[serde(default = "DownlinkConfig::default_control_registration_timeout_ms")]
+    #[serde(default = "DownlinkConfig::default_control_register_ms")]
     pub control_registration_timeout_ms: u64,
     /// Delay before requesting redelivery of a rejected message on this ordered loop.
-    #[serde(default = "DownlinkConfig::default_negative_ack_redelivery_delay_ms")]
+    #[serde(default = "DownlinkConfig::default_nack_redelivery_ms")]
     pub negative_ack_redelivery_delay_ms: u64,
     /// Downlink mappings (Pulsar -> Gateway), by `NorthwardEvent` kind.
     #[serde(default = "default_write_point")]
@@ -485,29 +469,29 @@ impl TryFrom<&DownlinkConfig> for SubscriptionLimits {
 }
 
 impl DownlinkConfig {
-    fn default_control_registration_timeout_ms() -> u64 {
+    fn default_control_register_ms() -> u64 {
         120_000
     }
-    fn default_negative_ack_redelivery_delay_ms() -> u64 {
+    fn default_nack_redelivery_ms() -> u64 {
         1000
     }
     fn default_max_physical_consumers() -> usize {
         256
     }
-    fn default_max_subscription_topic_bytes() -> usize {
+    fn default_subscription_topic_bytes() -> usize {
         256 * 1024
     }
     fn default_receiver_queue_size() -> usize {
         128
     }
 
-    fn default_max_decoded_payload_bytes() -> usize {
+    fn default_decoded_payload_bytes() -> usize {
         8 * 1024 * 1024
     }
     fn default_max_batch_messages() -> usize {
         4096
     }
-    fn default_max_zstd_window_bytes() -> usize {
+    fn default_zstd_window_bytes() -> usize {
         8 * 1024 * 1024
     }
 }
@@ -530,14 +514,14 @@ impl Default for DownlinkConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_decoded_payload_bytes: Self::default_max_decoded_payload_bytes(),
+            max_decoded_payload_bytes: Self::default_decoded_payload_bytes(),
             max_batch_messages: Self::default_max_batch_messages(),
-            max_zstd_window_bytes: Self::default_max_zstd_window_bytes(),
+            max_zstd_window_bytes: Self::default_zstd_window_bytes(),
             max_physical_consumers: Self::default_max_physical_consumers(),
-            max_subscription_topic_bytes: Self::default_max_subscription_topic_bytes(),
+            max_subscription_topic_bytes: Self::default_subscription_topic_bytes(),
             receiver_queue_size: Self::default_receiver_queue_size(),
-            control_registration_timeout_ms: Self::default_control_registration_timeout_ms(),
-            negative_ack_redelivery_delay_ms: Self::default_negative_ack_redelivery_delay_ms(),
+            control_registration_timeout_ms: Self::default_control_register_ms(),
+            negative_ack_redelivery_delay_ms: Self::default_nack_redelivery_ms(),
             write_point: default_write_point(),
             command_received: default_command_received(),
             rpc_response_received: default_rpc_response_received(),

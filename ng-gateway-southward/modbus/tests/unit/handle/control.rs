@@ -1,19 +1,19 @@
 use super::ModbusHandle;
 #[cfg(unix)]
 use super::NorthwardReadResult;
-use crate::types::{ModbusChannel, ModbusDevice};
 use crate::{
     connection::Connection,
+    types::{ModbusChannel, ModbusDevice},
     write::{Data, Write},
 };
+use ng_gateway_models::control::{binding::ControlBinding, phase::ControlSendPhase};
 #[cfg(unix)]
 use ng_gateway_sdk::southward::transport::{
     noop::NoopSouthwardTransportMeter, stream::MeteredStream,
 };
 use ng_gateway_sdk::{
     collection::{CollectionContext, CollectionIdentity},
-    control::{ControlOutcome, ControlSendPhase},
-    control_binding::ControlBinding,
+    control::ControlOutcome,
     error::DriverError,
     ingress::IngressGeneration,
     southward::{
@@ -144,7 +144,7 @@ fn binding() -> Result<ControlBinding, Box<dyn Error>> {
 
 #[cfg(unix)]
 async fn read_rtu_word(handle: &ModbusHandle, attempt: u64) -> Result<u16, Box<dyn Error>> {
-    let budget = ng_gateway_runtime::admission::ByteBudget::try_new(64 * 1024)?;
+    let budget = ng_gateway_sdk::admission::ByteBudget::try_new(64 * 1024)?;
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
@@ -376,8 +376,7 @@ async fn timed_out_rtu_write_is_indeterminate_after_exactly_one_wire_request(
 }
 
 #[tokio::test]
-async fn expired_partial_write_drops_the_native_buffer_before_releasing_lease(
-) -> Result<(), Box<dyn Error>> {
+async fn write_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
     let (handle, device, probe) = fixture()?;
     let journal = Arc::new(control_context::JournalProbe::default());
     let context = control_context::Input::new()
@@ -431,8 +430,7 @@ async fn expired_partial_write_drops_the_native_buffer_before_releasing_lease(
 }
 
 #[tokio::test]
-async fn invalid_later_parameter_prevents_the_entire_batch_from_being_dispatched(
-) -> Result<(), Box<dyn Error>> {
+async fn validates_batch_before_dispatch() -> Result<(), Box<dyn Error>> {
     let (handle, device, probe) = fixture()?;
     let journal = Arc::new(control_context::JournalProbe::default());
     let context = control_context::Input::new()
@@ -527,8 +525,7 @@ async fn accepted_prefix_survives_rejection_or_transport_loss_without_sending_th
 }
 
 #[tokio::test]
-async fn interrupted_poll_destroys_the_partial_transport_before_any_reuse(
-) -> Result<(), Box<dyn Error>> {
+async fn read_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
     let (handle, _, probe) = fixture()?;
     let context = CollectionContext::new(
         CollectionIdentity {
@@ -539,9 +536,9 @@ async fn interrupted_poll_destroys_the_partial_transport_before_any_reuse(
             attempt: 1,
         },
         ng_gateway_sdk::collection::plan::CollectionPlan::new(std::iter::empty(), {
-            let root = ng_gateway_runtime::admission::ByteBudget::control_bytes()
-                .expect("test root layout");
-            ng_gateway_runtime::admission::ByteBudget::try_new(
+            let root =
+                ng_gateway_sdk::admission::ByteBudget::control_bytes().expect("test root layout");
+            ng_gateway_sdk::admission::ByteBudget::try_new(
                 root.checked_add(16 * 1024 * 1024)
                     .expect("test quota total"),
             )
@@ -581,8 +578,7 @@ async fn interrupted_poll_destroys_the_partial_transport_before_any_reuse(
 }
 
 #[tokio::test]
-async fn wrong_native_echo_never_becomes_service_acceptance_in_release_builds(
-) -> Result<(), Box<dyn Error>> {
+async fn mismatched_echo_is_indeterminate() -> Result<(), Box<dyn Error>> {
     for mode in 0..3 {
         let (handle, device, _) = fixture()?;
         let (transport, mut peer) = tokio::io::duplex(1024);

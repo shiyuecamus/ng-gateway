@@ -1,25 +1,32 @@
 //! Independent OpenDNP3 peer: functional reports, aliases and governed native control only.
+#[path = "support/common.rs"]
 mod common;
+#[path = "common/control.rs"]
+mod control;
 #[path = "support/journal.rs"]
 mod journal;
-use common::{build_init_context, build_test_actions, build_test_topology, CapturingIngress};
+use common::{build_init_context, build_test_topology, CapturingIngress};
+use control::build_test_actions;
 use ng_driver_dnp3::{
     connector::Dnp3Connector,
     types::{
         ControlCode, Dnp3Action, Dnp3CommandType, Dnp3ControlMode, Dnp3Parameter, Dnp3PointGroup,
     },
 };
+use ng_gateway_models::{
+    control::{binding::PhysicalAuthorityId, phase::ControlSendPhase},
+    sample::QualityValidity,
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
-    control::{ControlBindingRequest, ControlOutcome, ControlSendPhase},
-    control_binding::PhysicalAuthorityId,
+    control::{ControlBindingRequest, ControlOutcome},
     error::DriverResult,
     northward::NorthwardData,
-    sample::QualityValidity,
     southward::{
         codec::ValueCodec,
         supervised::SupervisedDriver,
         transport::SouthwardTransportMeter,
-        types::{AccessMode, DataPointType, DataType},
+        types::{AccessMode, DataPointType},
         validation::{ActionInputLimits, ActionInputs},
         Driver, RuntimeAction, RuntimePoint,
     },
@@ -27,7 +34,6 @@ use ng_gateway_sdk::{
         protocol::Connector,
         r#loop::{SupervisorLoop, SupervisorParams},
     },
-    value::NGValue,
 };
 use std::{
     error::Error,
@@ -54,7 +60,7 @@ impl SouthwardTransportMeter for Meter {
         self.transmitted.fetch_add(bytes, Ordering::Relaxed);
     }
 }
-fn latest(ingress: &CapturingIngress, key: &str) -> Option<ng_gateway_sdk::sample::PointSample> {
+fn latest(ingress: &CapturingIngress, key: &str) -> Option<ng_gateway_models::sample::PointSample> {
     ingress.get_data().iter().rev().find_map(|data| {
         let values = match data {
             NorthwardData::Telemetry(data) => &data.values,
@@ -71,7 +77,7 @@ fn latest(ingress: &CapturingIngress, key: &str) -> Option<ng_gateway_sdk::sampl
 fn normalized_inputs(
     action: &Dnp3Action,
     value: serde_json::Value,
-    receiving: &ng_gateway_runtime::admission::DataLease,
+    receiving: &ng_gateway_sdk::admission::DataLease,
 ) -> DriverResult<ng_gateway_sdk::southward::validation::ResolvedActionInputs> {
     let logical = ActionInputs::new(
         action.input_parameters(),
@@ -183,7 +189,7 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     driver.start().await?;
     let mut state = driver.subscribe_connection_state();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !state.borrow().is_connected() {
+        while !state.borrow().phase.is_connected() {
             state.changed().await?;
         }
         Ok::<_, Box<dyn Error + Send + Sync>>(())
@@ -504,7 +510,11 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         "joined native physical bytes: received={} transmitted={}",
         bytes.0, bytes.1
     );
-    assert!(!driver.subscribe_connection_state().borrow().is_connected());
+    assert!(!driver
+        .subscribe_connection_state()
+        .borrow()
+        .phase
+        .is_connected());
     peer.stdin
         .take()
         .ok_or("missing native peer input")?

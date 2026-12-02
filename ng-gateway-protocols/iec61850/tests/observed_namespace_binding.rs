@@ -2,11 +2,13 @@
 
 use ng_proto_iec61850::{
     engineering::{
+        directory::{Page, Stream},
         namespace::{
             observation::{Evidence, ReadEvidence, SelectionEvidence, State, TypeEvidence},
             Limits as DeclarationLimits, Selection,
         },
-        observation::{Fcd, Input, Limits as ObservationLimits},
+        observation::{Fcd, Input, Limits as ObservationLimits, Variables},
+        work::Work,
         FunctionalConstraint, Model, PathComponent,
     },
     mms::{
@@ -14,7 +16,9 @@ use ng_proto_iec61850::{
         data::{AccessError, AccessResult, Data},
     },
     nsd::{
-        namespace::effective::{Context, Origin as EffectiveOrigin, State as Effective},
+        namespace::effective::{
+            Context, Origin as EffectiveOrigin, State as Effective, Unknown as EffectiveUnknown,
+        },
         namespace::observed::{Comparison, ComparisonUnknown, Conflict, Reference, Unknown},
         namespace::{Level, Rules},
         set::{Limits as SetLimits, NamespaceSet},
@@ -32,11 +36,6 @@ fn original() -> Result<Document, Error> {
 #[test]
 fn complete_directory_absence_inherits_only_with_explicit_rules_and_concrete_scope(
 ) -> Result<(), Box<dyn StdError>> {
-    use ng_proto_iec61850::engineering::{
-        directory::{Page, Stream},
-        observation::Variables,
-        work::Work,
-    };
     let original = original()?;
     let set = NamespaceSet::resolve([&original], [], SetLimits::default(), &mut || Ok(()))?;
     let declared = declaration("Core:2007B")?;
@@ -646,10 +645,6 @@ fn empty_pin_selection_keeps_actual_values_and_lexical_agreement_without_origina
 #[test]
 fn applicable_rules_inherit_only_complete_absent_actual_fields_and_preserve_the_source_owner(
 ) -> Result<(), Box<dyn StdError>> {
-    use ng_proto_iec61850::nsd::namespace::{
-        effective::{State as Effective, Unknown as EffectiveUnknown},
-        Level, Rules,
-    };
     let original = original()?;
     let set = NamespaceSet::resolve([&original], [], SetLimits::default(), &mut || Ok(()))?;
     let declared = declaration("Core:2007B")?;
@@ -766,7 +761,6 @@ fn applicable_rules_inherit_only_complete_absent_actual_fields_and_preserve_the_
 #[test]
 fn effective_rule_budget_and_final_cancellation_never_return_partial_hierarchy(
 ) -> Result<(), Box<dyn StdError>> {
-    use ng_proto_iec61850::nsd::namespace::Rules;
     let original = original()?;
     let set = NamespaceSet::resolve([&original], [], SetLimits::default(), &mut || Ok(()))?;
     let declared = declaration("Core:2007B")?;

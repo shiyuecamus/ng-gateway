@@ -1,6 +1,5 @@
 use crate::log::control::{self as log_control, LogControlSettings};
-use ng_gateway_error::{NGError, NGResult};
-use ng_gateway_models::{
+use ng_gateway_domain::{
     domain::system_settings::{
         ApplySystemSettingsResult, CollectorSettingsView, EventLimitsView, IngressLimitsView,
         LoggingCleanupSettingsView, LoggingControlSettingsView, LoggingFileOutputSettingsView,
@@ -12,13 +11,12 @@ use ng_gateway_models::{
         RuntimeSettingKey, SettingField, SettingValueSource, SouthwardSettingsView,
         SystemSettingsDomain, SystemSettingsImpact,
     },
-    settings::Settings,
-    settings::{DEFAULT_CONFIG_FILE_NAME, ENV_PREFIX, ENV_SEPARATOR},
+    error::{NGError, NGResult},
+    settings::{Settings, DEFAULT_CONFIG_FILE_NAME, ENV_PREFIX, ENV_SEPARATOR},
 };
 use std::{env, fs, io, path::Path};
 use toml_edit::{value as toml_value, DocumentMut, Item};
 
-#[inline]
 fn key_path_segments(key: RuntimeSettingKey) -> &'static [&'static str] {
     match key {
         RuntimeSettingKey::GeneralCollectorCollectionTimeoutMs => {
@@ -120,7 +118,6 @@ fn key_path_segments(key: RuntimeSettingKey) -> &'static [&'static str] {
     }
 }
 
-#[inline]
 fn derive_env_key(key: RuntimeSettingKey) -> String {
     let segs = key_path_segments(key);
     let mut s = String::with_capacity(64);
@@ -132,12 +129,10 @@ fn derive_env_key(key: RuntimeSettingKey) -> String {
     s
 }
 
-#[inline]
 fn env_overridden(key: RuntimeSettingKey) -> bool {
     env::var_os(derive_env_key(key)).is_some()
 }
 
-#[inline]
 fn read_gateway_toml_doc(path: &Path) -> NGResult<DocumentMut> {
     match fs::read_to_string(path) {
         Ok(s) => s
@@ -152,7 +147,6 @@ fn read_gateway_toml_doc(path: &Path) -> NGResult<DocumentMut> {
 }
 
 /// Returns true if the TOML document contains a value at the given segmented key path.
-#[inline]
 fn toml_contains_path(doc: &DocumentMut, path: &[&str]) -> bool {
     if path.is_empty() {
         return false;
@@ -173,7 +167,6 @@ fn toml_contains_path(doc: &DocumentMut, path: &[&str]) -> bool {
 }
 
 /// Set an integer value at the given segmented key path, creating intermediate tables as needed.
-#[inline]
 fn toml_set_int(doc: &mut DocumentMut, path: &[&str], v: i64) {
     if path.is_empty() {
         return;
@@ -202,7 +195,6 @@ fn toml_set_int(doc: &mut DocumentMut, path: &[&str], v: i64) {
 }
 
 /// Set a float value at the given segmented key path, creating intermediate tables as needed.
-#[inline]
 fn toml_set_float(doc: &mut DocumentMut, path: &[&str], v: f64) {
     if path.is_empty() {
         return;
@@ -229,7 +221,6 @@ fn toml_set_float(doc: &mut DocumentMut, path: &[&str], v: f64) {
 }
 
 /// Set a bool value at the given segmented key path, creating intermediate tables as needed.
-#[inline]
 fn toml_set_bool(doc: &mut DocumentMut, path: &[&str], v: bool) {
     if path.is_empty() {
         return;
@@ -256,7 +247,6 @@ fn toml_set_bool(doc: &mut DocumentMut, path: &[&str], v: bool) {
 }
 
 /// Set a string value at the given segmented key path, creating intermediate tables as needed.
-#[inline]
 fn toml_set_string(doc: &mut DocumentMut, path: &[&str], v: &str) {
     if path.is_empty() {
         return;
@@ -283,7 +273,6 @@ fn toml_set_string(doc: &mut DocumentMut, path: &[&str], v: &str) {
 }
 
 /// Remove a key at the given segmented path (best-effort).
-#[inline]
 fn toml_remove(doc: &mut DocumentMut, path: &[&str]) {
     if path.is_empty() {
         return;
@@ -306,136 +295,8 @@ fn toml_remove(doc: &mut DocumentMut, path: &[&str]) {
     }
 }
 
-#[inline]
-fn setting_field_u64(doc: &DocumentMut, key: RuntimeSettingKey, value: u64) -> SettingField<u64> {
-    let overridden = env_overridden(key);
-    let source = if overridden {
-        SettingValueSource::Env
-    } else if toml_contains_path(doc, key_path_segments(key)) {
-        SettingValueSource::File
-    } else {
-        SettingValueSource::Default
-    };
-    SettingField {
-        value,
-        source,
-        env_overridden: overridden,
-        env_key: overridden.then(|| derive_env_key(key)),
-    }
-}
-
-#[inline]
-fn setting_field_f64(doc: &DocumentMut, key: RuntimeSettingKey, value: f64) -> SettingField<f64> {
-    let overridden = env_overridden(key);
-    let source = if overridden {
-        SettingValueSource::Env
-    } else if toml_contains_path(doc, key_path_segments(key)) {
-        SettingValueSource::File
-    } else {
-        SettingValueSource::Default
-    };
-    SettingField {
-        value,
-        source,
-        env_overridden: overridden,
-        env_key: overridden.then(|| derive_env_key(key)),
-    }
-}
-
-#[inline]
-fn setting_field_opt_u32(
-    doc: &DocumentMut,
-    key: RuntimeSettingKey,
-    value: Option<u32>,
-) -> SettingField<Option<u32>> {
-    let overridden = env_overridden(key);
-    let source = if overridden {
-        SettingValueSource::Env
-    } else if toml_contains_path(doc, key_path_segments(key)) {
-        SettingValueSource::File
-    } else {
-        SettingValueSource::Default
-    };
-    SettingField {
-        value,
-        source,
-        env_overridden: overridden,
-        env_key: overridden.then(|| derive_env_key(key)),
-    }
-}
-
-#[inline]
-fn setting_field_opt_u64(
-    doc: &DocumentMut,
-    key: RuntimeSettingKey,
-    value: Option<u64>,
-) -> SettingField<Option<u64>> {
-    let overridden = env_overridden(key);
-    let source = if overridden {
-        SettingValueSource::Env
-    } else if toml_contains_path(doc, key_path_segments(key)) {
-        SettingValueSource::File
-    } else {
-        SettingValueSource::Default
-    };
-    SettingField {
-        value,
-        source,
-        env_overridden: overridden,
-        env_key: overridden.then(|| derive_env_key(key)),
-    }
-}
-
-#[inline]
-fn setting_field_bool(
-    doc: &DocumentMut,
-    key: RuntimeSettingKey,
-    value: bool,
-) -> SettingField<bool> {
-    let overridden = env_overridden(key);
-    let source = if overridden {
-        SettingValueSource::Env
-    } else if toml_contains_path(doc, key_path_segments(key)) {
-        SettingValueSource::File
-    } else {
-        SettingValueSource::Default
-    };
-    SettingField {
-        value,
-        source,
-        env_overridden: overridden,
-        env_key: overridden.then(|| derive_env_key(key)),
-    }
-}
-
-#[inline]
-fn setting_field_string(
-    doc: &DocumentMut,
-    key: RuntimeSettingKey,
-    value: String,
-) -> SettingField<String> {
-    let overridden = env_overridden(key);
-    let source = if overridden {
-        SettingValueSource::Env
-    } else if toml_contains_path(doc, key_path_segments(key)) {
-        SettingValueSource::File
-    } else {
-        SettingValueSource::Default
-    };
-    SettingField {
-        value,
-        source,
-        env_overridden: overridden,
-        env_key: overridden.then(|| derive_env_key(key)),
-    }
-}
-
-#[inline]
-fn setting_field_copy<T: Copy>(
-    doc: &DocumentMut,
-    key: RuntimeSettingKey,
-    value: T,
-) -> SettingField<T> {
+/// Resolve the displayed source using the same environment and document precedence for every setting.
+fn setting_field<T>(doc: &DocumentMut, key: RuntimeSettingKey, value: T) -> SettingField<T> {
     let overridden = env_overridden(key);
     let source = if overridden {
         SettingValueSource::Env
@@ -494,43 +355,43 @@ pub fn build_collector_view(settings: &Settings) -> NGResult<CollectorSettingsVi
     let retry_policy = settings.general.collector.retry_policy();
 
     Ok(CollectorSettingsView {
-        collection_timeout_ms: setting_field_u64(
+        collection_timeout_ms: setting_field(
             &doc,
             RuntimeSettingKey::GeneralCollectorCollectionTimeoutMs,
             settings.general.collector.collection_timeout_ms(),
         ),
-        max_concurrent_collections: setting_field_u64(
+        max_concurrent_collections: setting_field(
             &doc,
             RuntimeSettingKey::GeneralCollectorMaxConcurrentCollections,
             settings.general.collector.max_concurrent_collections() as u64,
         ),
         retry_policy: RetryPolicySettingsView {
-            max_attempts: setting_field_opt_u32(
+            max_attempts: setting_field(
                 &doc,
                 RuntimeSettingKey::GeneralCollectorRetryPolicyMaxAttempts,
                 retry_policy.max_attempts,
             ),
-            initial_interval_ms: setting_field_u64(
+            initial_interval_ms: setting_field(
                 &doc,
                 RuntimeSettingKey::GeneralCollectorRetryPolicyInitialIntervalMs,
                 retry_policy.initial_interval_ms,
             ),
-            max_interval_ms: setting_field_u64(
+            max_interval_ms: setting_field(
                 &doc,
                 RuntimeSettingKey::GeneralCollectorRetryPolicyMaxIntervalMs,
                 retry_policy.max_interval_ms,
             ),
-            randomization_factor: setting_field_f64(
+            randomization_factor: setting_field(
                 &doc,
                 RuntimeSettingKey::GeneralCollectorRetryPolicyRandomizationFactor,
                 retry_policy.randomization_factor,
             ),
-            multiplier: setting_field_f64(
+            multiplier: setting_field(
                 &doc,
                 RuntimeSettingKey::GeneralCollectorRetryPolicyMultiplier,
                 retry_policy.multiplier,
             ),
-            max_elapsed_time_ms: setting_field_opt_u64(
+            max_elapsed_time_ms: setting_field(
                 &doc,
                 RuntimeSettingKey::GeneralCollectorRetryPolicyMaxElapsedTimeMs,
                 retry_policy.max_elapsed_time_ms,
@@ -548,12 +409,12 @@ pub fn build_northward_view(
     let doc = read_gateway_toml_doc(settings.config_path())?;
     Ok(NorthwardSettingsView {
         event_limits,
-        queue_capacity: setting_field_u64(
+        queue_capacity: setting_field(
             &doc,
             RuntimeSettingKey::GeneralNorthwardQueueCapacity,
             effective_queue_capacity,
         ),
-        start_timeout_ms: setting_field_u64(
+        start_timeout_ms: setting_field(
             &doc,
             RuntimeSettingKey::GeneralNorthwardStartTimeoutMs,
             settings.general.northward.start_timeout_ms(),
@@ -569,22 +430,22 @@ pub fn build_southward_view(
     let doc = read_gateway_toml_doc(settings.config_path())?;
     Ok(SouthwardSettingsView {
         ingress_limits,
-        start_timeout_ms: setting_field_u64(
+        start_timeout_ms: setting_field(
             &doc,
             RuntimeSettingKey::GeneralSouthwardStartTimeoutMs,
             settings.general.southward.start_timeout_ms(),
         ),
-        snapshot_gc_interval_ms: setting_field_u64(
+        snapshot_gc_interval_ms: setting_field(
             &doc,
             RuntimeSettingKey::GeneralSouthwardSnapshotGcIntervalMs,
             settings.general.southward.snapshot_gc_interval_ms(),
         ),
-        snapshot_gc_workers: setting_field_u64(
+        snapshot_gc_workers: setting_field(
             &doc,
             RuntimeSettingKey::GeneralSouthwardSnapshotGcWorkers,
             settings.general.southward.snapshot_gc_workers() as u64,
         ),
-        max_devices_per_snapshot_tick: setting_field_u64(
+        max_devices_per_snapshot_tick: setting_field(
             &doc,
             RuntimeSettingKey::GeneralSouthwardMaxDevicesPerSnapshotTick,
             settings.general.southward.max_devices_per_snapshot_tick() as u64,
@@ -602,52 +463,52 @@ pub fn build_logging_output_view(settings: &Settings) -> NGResult<LoggingOutputS
     let rotation_time: LoggingTimeRotation = output.file.rotation.time.into();
 
     Ok(LoggingOutputSettingsView {
-        format: setting_field_copy(&doc, RuntimeSettingKey::LoggingOutputFormat, format),
-        include_span_fields: setting_field_bool(
+        format: setting_field(&doc, RuntimeSettingKey::LoggingOutputFormat, format),
+        include_span_fields: setting_field(
             &doc,
             RuntimeSettingKey::LoggingOutputIncludeSpanFields,
             output.include_span_fields,
         ),
         file: LoggingFileOutputSettingsView {
-            enabled: setting_field_bool(
+            enabled: setting_field(
                 &doc,
                 RuntimeSettingKey::LoggingOutputFileEnabled,
                 output.file.enabled,
             ),
-            dir: setting_field_string(
+            dir: setting_field(
                 &doc,
                 RuntimeSettingKey::LoggingOutputFileDir,
                 output.file.dir.clone(),
             ),
             rotation: LoggingFileRotationSettingsView {
-                mode: setting_field_copy(
+                mode: setting_field(
                     &doc,
                     RuntimeSettingKey::LoggingOutputFileRotationMode,
                     rotation_mode,
                 ),
-                time: setting_field_copy(
+                time: setting_field(
                     &doc,
                     RuntimeSettingKey::LoggingOutputFileRotationTime,
                     rotation_time,
                 ),
-                size_mb: setting_field_u64(
+                size_mb: setting_field(
                     &doc,
                     RuntimeSettingKey::LoggingOutputFileRotationSizeMb,
                     output.file.rotation.size_mb,
                 ),
-                max_files: setting_field_u64(
+                max_files: setting_field(
                     &doc,
                     RuntimeSettingKey::LoggingOutputFileRotationMaxFiles,
                     output.file.rotation.max_files as u64,
                 ),
             },
             retention: LoggingFileRetentionSettingsView {
-                max_days: setting_field_u64(
+                max_days: setting_field(
                     &doc,
                     RuntimeSettingKey::LoggingOutputFileRetentionMaxDays,
                     output.file.retention.max_days as u64,
                 ),
-                max_total_size_mb: setting_field_u64(
+                max_total_size_mb: setting_field(
                     &doc,
                     RuntimeSettingKey::LoggingOutputFileRetentionMaxTotalSizeMb,
                     output.file.retention.max_total_size_mb,
@@ -662,12 +523,12 @@ pub fn build_logging_cleanup_view(settings: &Settings) -> NGResult<LoggingCleanu
     let doc = read_gateway_toml_doc(settings.config_path())?;
     let cleanup = settings.logging.cleanup.get();
     Ok(LoggingCleanupSettingsView {
-        enabled: setting_field_bool(
+        enabled: setting_field(
             &doc,
             RuntimeSettingKey::LoggingCleanupEnabled,
             cleanup.enabled,
         ),
-        interval_ms: setting_field_u64(
+        interval_ms: setting_field(
             &doc,
             RuntimeSettingKey::LoggingCleanupIntervalMs,
             cleanup.interval_ms,
@@ -686,27 +547,27 @@ pub fn build_logging_control_view(
 ) -> NGResult<LoggingControlSettingsView> {
     let doc = read_gateway_toml_doc(settings.config_path())?;
     Ok(LoggingControlSettingsView {
-        override_default_ttl_ms: setting_field_u64(
+        override_default_ttl_ms: setting_field(
             &doc,
             RuntimeSettingKey::LoggingControlOverrideDefaultTtlMs,
             current.override_default_ttl_ms,
         ),
-        override_min_ttl_ms: setting_field_u64(
+        override_min_ttl_ms: setting_field(
             &doc,
             RuntimeSettingKey::LoggingControlOverrideMinTtlMs,
             current.override_min_ttl_ms,
         ),
-        override_max_ttl_ms: setting_field_u64(
+        override_max_ttl_ms: setting_field(
             &doc,
             RuntimeSettingKey::LoggingControlOverrideMaxTtlMs,
             current.override_max_ttl_ms,
         ),
-        override_cleanup_interval_ms: setting_field_u64(
+        override_cleanup_interval_ms: setting_field(
             &doc,
             RuntimeSettingKey::LoggingControlOverrideCleanupIntervalMs,
             current.override_cleanup_interval_ms,
         ),
-        ingest_queue_capacity: setting_field_u64(
+        ingest_queue_capacity: setting_field(
             &doc,
             RuntimeSettingKey::LoggingControlIngestQueueCapacity,
             current.ingest_queue_capacity as u64,
@@ -1488,7 +1349,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_key_derivation_is_stable() {
+    fn stable_environment_key() {
         assert_eq!(
             derive_env_key(RuntimeSettingKey::GeneralCollectorCollectionTimeoutMs),
             "NG__GENERAL__COLLECTOR__COLLECTION_TIMEOUT_MS"
@@ -1496,7 +1357,7 @@ mod tests {
     }
 
     #[test]
-    fn toml_set_int_creates_nested_tables() {
+    fn toml_integer_creates_tables() {
         let mut doc = DocumentMut::new();
         toml_set_int(
             &mut doc,

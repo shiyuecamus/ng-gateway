@@ -4,7 +4,16 @@
 //! acquiring. A capture owner retains its lease through confirmed stop/join;
 //! dropping an HTTP waiter or a connector facade does not release the interface.
 
-use crate::error::{DriverError, DriverResult};
+use crate::{
+    error::{DriverError, DriverResult},
+    ffi::{
+        abi::{
+            NgEthernetLeaseRequest, NgHostEthernetCapture, NG_ETHERNET_CAPTURE_LEASE,
+            NG_ETHERNET_RUNTIME_LEASE,
+        },
+        ethernet_capture::{NativeEthernetCapture, NativeEthernetLease},
+    },
+};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -16,6 +25,15 @@ use uuid::Uuid;
 
 /// One bounded registry injected by the host, never duplicated inside a dylib.
 pub struct EthernetCaptureRegistry {
+    backing: RegistryBacking,
+}
+
+enum RegistryBacking {
+    Local(LocalRegistry),
+    Native(NativeEthernetCapture),
+}
+
+struct LocalRegistry {
     owner_id: Uuid,
     state: Mutex<RegistryState>,
     max_interfaces: usize,
@@ -67,14 +85,98 @@ pub struct EthernetCaptureObservation {
 }
 
 impl EthernetCaptureRegistry {
-    /// Validate the startup count limit before any capture can open.
+    /// Validate and install the original process-wide registry.
     pub fn new(max_interfaces: usize, max_bytes: usize) -> DriverResult<Arc<Self>> {
+        let local = LocalRegistry::new(max_interfaces, max_bytes)?;
+        Ok(Arc::new(Self {
+            backing: RegistryBacking::Local(local),
+        }))
+    }
+
+    /// Retain the exact original host registry for a native connector.
+    ///
+    /// # Safety
+    /// The installing host provides and retains this original scoped table through the call.
+    pub unsafe fn from_abi(raw: NgHostEthernetCapture) -> Result<Self, u32> {
+        // SAFETY: The installing host keeps its original registry published until retained.
+        let registry = unsafe { NativeEthernetCapture::from_abi(raw) }?;
+        Ok(Self {
+            backing: RegistryBacking::Native(registry),
+        })
+    }
+
+    /// Reserve one real interface index.
+    pub fn acquire(
+        self: &Arc<Self>,
+        interface_index: u32,
+        retained_bytes: usize,
+    ) -> DriverResult<EthernetCaptureLease> {
+        let owner = match &self.backing {
+            RegistryBacking::Local(local) => {
+                local.acquire(interface_index, retained_bytes)?;
+                LeaseOwner::Local(Arc::clone(self))
+            }
+            RegistryBacking::Native(native) => {
+                LeaseOwner::Native(native.acquire(NgEthernetLeaseRequest {
+                    interface_index,
+                    kind: NG_ETHERNET_CAPTURE_LEASE,
+                    bytes: retained_bytes as u64,
+                })?)
+            }
+        };
+        Ok(EthernetCaptureLease {
+            interface_index,
+            owner: Some(owner),
+        })
+    }
+
+    /// Reserve model, source and staging capacity independent of interface liveness.
+    pub fn reserve_runtime(self: &Arc<Self>, bytes: usize) -> DriverResult<EthernetRuntimeLease> {
+        let owner = match &self.backing {
+            RegistryBacking::Local(local) => {
+                local.reserve_runtime(bytes)?;
+                LeaseOwner::Local(Arc::clone(self))
+            }
+            RegistryBacking::Native(native) => {
+                LeaseOwner::Native(native.acquire(NgEthernetLeaseRequest {
+                    interface_index: 0,
+                    kind: NG_ETHERNET_RUNTIME_LEASE,
+                    bytes: bytes as u64,
+                })?)
+            }
+        };
+        Ok(EthernetRuntimeLease {
+            bytes,
+            owner: Some(owner),
+        })
+    }
+
+    /// Current conservative byte admission across all original owners.
+    pub fn reserved_bytes(&self) -> DriverResult<usize> {
+        match &self.backing {
+            RegistryBacking::Local(local) => local.reserved_bytes(),
+            RegistryBacking::Native(native) => native.observation().map(|value| value.total_bytes),
+        }
+    }
+
+    /// Observe the original registry and its accrued refusal counters.
+    pub fn observation(&self) -> DriverResult<EthernetCaptureObservation> {
+        match &self.backing {
+            RegistryBacking::Local(local) => local.observation(),
+            RegistryBacking::Native(native) => native.observation(),
+        }
+    }
+}
+
+impl LocalRegistry {
+    /// Validate the startup count limit before any capture can open.
+    fn new(max_interfaces: usize, max_bytes: usize) -> DriverResult<Self> {
         if !(1..=1024).contains(&max_interfaces) || max_bytes == 0 {
             return Err(DriverError::ConfigurationError(
                 "Ethernet capture interface limit must be within 1..=1024".into(),
             ));
         }
-        Ok(Arc::new(Self {
+        Ok(Self {
             owner_id: Uuid::new_v4(),
             state: Mutex::new(RegistryState {
                 interfaces: BTreeMap::new(),
@@ -90,15 +192,11 @@ impl EthernetCaptureRegistry {
             max_interfaces,
             max_bytes,
             faulted: AtomicBool::new(false),
-        }))
+        })
     }
 
     /// Reserve one real interface index; aliases cannot create a second owner.
-    pub fn acquire(
-        self: &Arc<Self>,
-        interface_index: u32,
-        retained_bytes: usize,
-    ) -> DriverResult<EthernetCaptureLease> {
+    fn acquire(&self, interface_index: u32, retained_bytes: usize) -> DriverResult<()> {
         if interface_index == 0 || retained_bytes == 0 {
             return Err(DriverError::ConfigurationError(
                 "Ethernet interface index must be nonzero".into(),
@@ -141,16 +239,13 @@ impl EthernetCaptureRegistry {
         state.retained_bytes = capture_bytes;
         state.peak_interfaces = state.peak_interfaces.max(state.interfaces.len());
         state.peak_bytes = state.peak_bytes.max(capture_bytes + state.runtime_bytes);
-        Ok(EthernetCaptureLease {
-            interface_index,
-            registry: Some(Arc::clone(self)),
-        })
+        Ok(())
     }
 
     /// Reserve model/source/staging capacity before constructing its bounded owner.
     /// The lease is independent of interface liveness: a retained model stays charged
     /// through reconnects, and session storage remains charged until all sources stop.
-    pub fn reserve_runtime(self: &Arc<Self>, bytes: usize) -> DriverResult<EthernetRuntimeLease> {
+    fn reserve_runtime(&self, bytes: usize) -> DriverResult<()> {
         if bytes == 0 {
             return Err(DriverError::ConfigurationError(
                 "Ethernet runtime byte reservation must be nonzero".into(),
@@ -176,14 +271,11 @@ impl EthernetCaptureRegistry {
         };
         state.runtime_bytes = runtime_bytes;
         state.peak_bytes = state.peak_bytes.max(runtime_bytes + state.retained_bytes);
-        Ok(EthernetRuntimeLease {
-            bytes,
-            registry: Some(Arc::clone(self)),
-        })
+        Ok(())
     }
 
     /// Current conservative byte admission across all native and runtime owners.
-    pub fn reserved_bytes(&self) -> DriverResult<usize> {
+    fn reserved_bytes(&self) -> DriverResult<usize> {
         let state = self.state.lock().map_err(|_| {
             self.faulted.store(true, Ordering::Release);
             DriverError::ServiceUnavailable
@@ -200,7 +292,7 @@ impl EthernetCaptureRegistry {
     }
 
     /// Observe the original leases and refusal reasons without opening a capture handle.
-    pub fn observation(&self) -> DriverResult<EthernetCaptureObservation> {
+    fn observation(&self) -> DriverResult<EthernetCaptureObservation> {
         let state = self.state.lock().map_err(|_| {
             self.faulted.store(true, Ordering::Release);
             DriverError::ServiceUnavailable
@@ -259,10 +351,30 @@ impl EthernetCaptureRegistry {
     }
 }
 
+enum LeaseOwner {
+    Local(Arc<EthernetCaptureRegistry>),
+    Native(NativeEthernetLease),
+}
+
+impl LeaseOwner {
+    fn retire(
+        self,
+        release_local: impl FnOnce(&LocalRegistry) -> DriverResult<()>,
+    ) -> DriverResult<()> {
+        match self {
+            Self::Native(lease) => lease.release(),
+            Self::Local(registry) => match &registry.backing {
+                RegistryBacking::Local(local) => release_local(local),
+                RegistryBacking::Native(_) => Err(DriverError::ServiceUnavailable),
+            },
+        }
+    }
+}
+
 /// One model/session's host-wide logical admission, retained by the actual owner.
 pub struct EthernetRuntimeLease {
     bytes: usize,
-    registry: Option<Arc<EthernetCaptureRegistry>>,
+    owner: Option<LeaseOwner>,
 }
 
 impl EthernetRuntimeLease {
@@ -273,19 +385,19 @@ impl EthernetRuntimeLease {
 
     /// Confirm return after model/source/sample owners and their work have ended.
     pub fn release(mut self) -> DriverResult<()> {
-        self.registry
+        self.owner
             .take()
             .ok_or_else(|| {
                 DriverError::InvalidStateError("Ethernet runtime lease was already released".into())
             })?
-            .release_runtime(self.bytes)
+            .retire(|registry| registry.release_runtime(self.bytes))
     }
 }
 
 impl Drop for EthernetRuntimeLease {
     fn drop(&mut self) {
-        if let Some(registry) = self.registry.take() {
-            if let Err(error) = registry.release_runtime(self.bytes) {
+        if let Some(owner) = self.owner.take() {
+            if let Err(error) = owner.retire(|registry| registry.release_runtime(self.bytes)) {
                 tracing::error!(bytes=self.bytes, %error, "Ethernet registry remains faulted after runtime release failure");
             }
         }
@@ -295,14 +407,14 @@ impl Drop for EthernetRuntimeLease {
 /// A retained capture owner's exclusive physical-interface reservation.
 pub struct EthernetCaptureLease {
     interface_index: u32,
-    registry: Option<Arc<EthernetCaptureRegistry>>,
+    owner: Option<LeaseOwner>,
 }
 
 impl EthernetCaptureLease {
     /// Confirm release after the actual capture handle and worker have ended.
     pub fn release(mut self) -> DriverResult<()> {
-        match self.registry.take() {
-            Some(registry) => registry.release(self.interface_index),
+        match self.owner.take() {
+            Some(owner) => owner.retire(|registry| registry.release(self.interface_index)),
             None => Err(DriverError::InvalidStateError(
                 "Ethernet capture lease was already released".into(),
             )),
@@ -312,8 +424,8 @@ impl EthernetCaptureLease {
 
 impl Drop for EthernetCaptureLease {
     fn drop(&mut self) {
-        if let Some(registry) = self.registry.take() {
-            if let Err(error) = registry.release(self.interface_index) {
+        if let Some(owner) = self.owner.take() {
+            if let Err(error) = owner.retire(|registry| registry.release(self.interface_index)) {
                 tracing::error!(interface_index=self.interface_index, error=%error, "Ethernet capture registry remains faulted after lease release failure");
             }
         }

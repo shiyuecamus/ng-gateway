@@ -1,19 +1,16 @@
-pub mod codec;
-pub mod downlink;
 pub mod envelope;
+pub mod event_ingress;
 pub mod extension;
 pub mod log;
-pub mod mapping;
 pub mod model;
 pub mod opcua_server;
-pub mod payload;
-pub mod probe;
 pub mod runtime_api;
 pub mod supervised;
-pub mod template;
 pub mod types;
 
 use crate::{
+    admission::DataLease,
+    allocation::Shared,
     error::{NorthwardError, NorthwardResult},
     northward::extension::ExtensionStore,
     supervision::{
@@ -21,18 +18,18 @@ use crate::{
         state::ConnectionState,
     },
 };
+
 use async_trait::async_trait;
 use downcast_rs::{impl_downcast, DowncastSync};
-use envelope::wire::EnvelopeKind;
 use model::{
     AlarmData, AttributeData, ClientRpcResponse, Command, DeviceConnectedData,
     DeviceDisconnectedData, ServerRpcResponse, TelemetryData, WritePoint, WritePointResponse,
 };
-use ng_gateway_runtime::allocation::Shared;
+use ng_gateway_plugin_wire::envelope::EnvelopeKind;
 use runtime_api::NorthwardRuntimeApi;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Debug, sync::Arc};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use uuid::Uuid;
 
 /// Initialization context for northward plugins
@@ -74,7 +71,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct NorthwardInitContext {
     /// Exact original process domain for actual actor output and runtime storage.
-    pub allocation_budget: ng_gateway_runtime::admission::ByteBudget,
+    pub allocation_budget: crate::admission::ByteBudget,
     /// Extension store for plugin-specific persistent data (host-owned storage).
     pub extension_store: Arc<dyn ExtensionStore>,
     /// App ID for logging and metrics
@@ -84,7 +81,7 @@ pub struct NorthwardInitContext {
     /// Plugin-specific configuration
     pub config: Arc<dyn PluginConfig>,
     /// In-process ingress for business events and optional durable control receipts.
-    pub events_tx: mpsc::Sender<NorthwardIngress>,
+    pub events_tx: event_ingress::NorthwardEventSender,
     /// Read-only runtime API for high-throughput encoding paths.
     ///
     /// Plugins should treat this as a stable interface and avoid depending on
@@ -100,7 +97,6 @@ impl NorthwardInitContext {
     /// Attach a disabled/no-op observer configuration.
     ///
     /// This is intended for tests and offline tools that do not run inside the gateway host.
-    #[inline]
     pub fn with_noop_observer(mut self) -> Self {
         self.observer_factory = Arc::new(NoopObserverFactory);
         self
@@ -168,8 +164,8 @@ macro_rules! ng_plugin_factory {
             async fn create_plugin(
                 &self,
                 ctx: $crate::northward::NorthwardInitContext,
-            ) -> $crate::error::NorthwardResult<::ng_gateway_runtime::allocation::Shared<dyn $crate::northward::Plugin>> {
-                let output = ::ng_gateway_runtime::allocation::PreparedShared::<$crate::northward::supervised::SupervisedPlugin<$component>>::try_new(&ctx.allocation_budget)
+            ) -> $crate::error::NorthwardResult<$crate::allocation::Shared<dyn $crate::northward::Plugin>> {
+                let output = $crate::allocation::PreparedShared::<$crate::northward::supervised::SupervisedPlugin<$component>>::try_new(&ctx.allocation_budget)
                     .map_err(|error| $crate::error::NorthwardError::RuntimeError { reason: format!("plugin output admission refused: {error}") })?;
                 // Compile-time contract checks (clear error messages for implementers).
                 fn __assert_handle_is_northward_handle<H: $crate::northward::supervised::NorthwardHandle>() {}
@@ -277,8 +273,8 @@ macro_rules! ng_plugin_factory {
             async fn create_plugin(
                 &self,
                 ctx: $crate::northward::NorthwardInitContext,
-            ) -> $crate::error::NorthwardResult<::ng_gateway_runtime::allocation::Shared<dyn $crate::northward::Plugin>> {
-                let output = ::ng_gateway_runtime::allocation::PreparedShared::<$crate::northward::supervised::SupervisedPlugin<$component>>::try_new(&ctx.allocation_budget)
+            ) -> $crate::error::NorthwardResult<$crate::allocation::Shared<dyn $crate::northward::Plugin>> {
+                let output = $crate::allocation::PreparedShared::<$crate::northward::supervised::SupervisedPlugin<$component>>::try_new(&ctx.allocation_budget)
                     .map_err(|error| $crate::error::NorthwardError::RuntimeError { reason: format!("plugin output admission refused: {error}") })?;
                 fn __assert_handle_is_northward_handle<H: $crate::northward::supervised::NorthwardHandle>() {}
                 __assert_handle_is_northward_handle::<<$component as $crate::supervision::protocol::Connector>::Handle>();
@@ -361,52 +357,6 @@ macro_rules! ng_plugin_factory {
 
     // Core implementation with optional description and explicit factory ctor
     (@core name = $name:expr, description = $desc_opt:expr, plugin_type = $plugin_type:expr, factory_ty = $factory:ty, metadata_fn = $metadata_fn:path, channel_capacity = $cap:expr) => {
-        #[no_mangle]
-        pub extern "C" fn ng_plugin_boot_contract() -> *const ::std::os::raw::c_char {
-            $crate::sdk::SDK_BOOT_CONTRACT_CSTR.as_ptr().cast()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_plugin_sdk_version() -> *const ::std::os::raw::c_char {
-            $crate::sdk::SDK_VERSION_CSTR.as_ptr().cast()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_plugin_build_id() -> *const ::std::os::raw::c_char {
-            $crate::sdk::SDK_BUILD_ID_CSTR.as_ptr().cast()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_plugin_version() -> *const ::std::os::raw::c_char {
-            static VER: ::std::sync::LazyLock<::std::ffi::CString> =
-                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized(env!("CARGO_PKG_VERSION")));
-            VER.as_ptr()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_plugin_type() -> *const ::std::os::raw::c_char {
-            static TYPE_STR: ::std::sync::LazyLock<::std::ffi::CString> =
-                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized($plugin_type));
-            TYPE_STR.as_ptr()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_plugin_name() -> *const ::std::os::raw::c_char {
-            static NAME_STR: ::std::sync::LazyLock<::std::ffi::CString> =
-                ::std::sync::LazyLock::new(|| $crate::ffi::util::cstring_sanitized($name));
-            NAME_STR.as_ptr()
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ng_plugin_description() -> *const ::std::os::raw::c_char {
-            static DESC_STR: ::std::sync::LazyLock<Option<::std::ffi::CString>> =
-                ::std::sync::LazyLock::new(|| $desc_opt.map($crate::ffi::util::cstring_sanitized));
-            match DESC_STR.as_ref() {
-                Some(c) => c.as_ptr(),
-                None => ::std::ptr::null(),
-            }
-        }
-
         // Lazily materialize metadata JSON bytes inside the plugin to avoid
         // allocations across the FFI boundary. Host copies immediately.
         #[doc(hidden)]
@@ -417,73 +367,66 @@ macro_rules! ng_plugin_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        /// Expose pointer and length to metadata JSON bytes. Ownership stays in plugin.
-        #[no_mangle]
-        pub unsafe extern "C" fn ng_plugin_metadata_json_ptr(
-            out_ptr: *mut *const u8,
-            out_len: *mut usize,
-        ) {
-            $crate::ffi::util::write_slice_ptr_len(out_ptr, out_len, &NG_PLUGIN_METADATA_JSON);
-        }
-
-        /// Register host log sink into this plugin library.
-        ///
-        /// # Returns
-        /// - 0: ok
-        /// - 1: abi mismatch
-        #[no_mangle]
-        pub extern "C" fn ng_plugin_set_log_sink(sink: $crate::log::LogSink) {
-            $crate::northward::log::set_log_sink(sink)
-        }
-
-        /// Best-effort dynamic max log level control for this plugin library.
-        ///
-        /// Level mapping:
-        /// - 0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE
-        #[no_mangle]
-        pub extern "C" fn ng_plugin_set_max_level(level: u8) -> u32 {
-            $crate::northward::log::set_max_level(level)
-        }
+        $crate::ng_native_artifact_entry_v1!(
+            $crate::ffi::abi::NG_PLUGIN_NORTHWARD,
+            $plugin_type,
+            $name,
+            $desc_opt,
+            NG_PLUGIN_METADATA_JSON,
+            $crate::northward::log::set_log_sink,
+            $crate::northward::log::set_max_level,
+            ng_gateway_create_factory_v1,
+            $crate::ffi::factory::release::<
+                $crate::allocation::Shared<dyn $crate::northward::PluginFactory>,
+            >,
+            ::core::option::Option::Some($crate::ffi::factory::start_plugin),
+            ::core::option::Option::Some($crate::ffi::northward_instance::create),
+            ::core::option::Option::Some($crate::ffi::northward_instance::start_operation),
+            $crate::ffi::factory::visit_plugin_capabilities,
+            ::core::option::Option::None,
+            ::core::option::Option::None,
+            ::core::option::Option::None,
+            ::core::option::Option::None,
+            ::core::option::Option::None,
+            ::core::option::Option::None,
+            ::core::option::Option::None,
+            ::core::option::Option::None
+        );
 
         /// One process-resident runtime is bound before any concrete factory storage.
         #[doc(hidden)]
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        /// Initialize the runtime and concrete factory in the host's original domain.
-        ///
-        /// # Safety
-        /// After exact SDK/build/export validation, `original` must point to a live
-        /// Bootstrap and `out` to an initialized empty Option<io::Result<Shared<dyn PluginFactory>>>.
-        /// Both peers must use this exact source/toolchain cohort. The result moves
-        /// into the caller's slot; no raw Box or replacement Arc control is created.
-        #[no_mangle]
-        pub unsafe extern "C" fn ng_plugin_initialize_factory(
-            original: *const ::core::ffi::c_void,
-            debug: bool,
-            out: *mut ::core::ffi::c_void,
-        ) {
-            // SAFETY: The verified host supplies this exact initialized stack slot.
-            let Some(output) = (unsafe {
-                (out as *mut Option<::std::io::Result<::ng_gateway_runtime::allocation::Shared<dyn $crate::northward::PluginFactory>>>).as_mut()
-            }) else { return; };
-            if output.is_some() { return; }
-            let result = (|| {
-                // SAFETY: The host retains its Bootstrap through this synchronous call.
-                let original = unsafe {
-                    (original as *const $crate::ffi::runtime::Bootstrap).as_ref()
-                }.ok_or(::std::io::ErrorKind::InvalidInput)?;
-                let binding = LIBRARY_RUNTIME.initialize(original, concat!($plugin_type, "-plugin"))?;
-                let handle = binding.handle().clone();
-                let factory = $crate::ffi::runtime_aware::RuntimeAwarePluginFactory::try_new::<$factory>(
-                    binding, $cap, <$factory as ::core::default::Default>::default,
-                )?;
-                // Logging begins only after runtime and concrete factory admission succeed.
-                $crate::northward::log::init_plugin_tracing(handle, debug);
-                Ok(factory)
-            })();
-            *output = Some(result);
+        unsafe extern "C" fn ng_gateway_create_factory_v1(
+            bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
+            output: *mut $crate::ffi::abi::NgFactoryResult,
+        ) -> u32 {
+            // SAFETY: The installed host supplies an exclusively borrowed C result and budget table.
+            unsafe {
+                $crate::ffi::factory::create(
+                    &LIBRARY_RUNTIME,
+                    bootstrap,
+                    output,
+                    concat!($plugin_type, "-plugin"),
+                    make_native_factory,
+                )
+            }
         }
+
+        fn make_native_factory(
+            binding: $crate::ffi::runtime::LibraryBinding,
+            debug: bool,
+        ) -> ::std::io::Result<$crate::allocation::Shared<dyn $crate::northward::PluginFactory>> {
+            let handle = binding.handle().clone();
+            let factory = $crate::ffi::runtime_aware::RuntimeAwarePluginFactory::try_new::<$factory>(
+                binding, $cap, <$factory as ::core::default::Default>::default,
+            )?;
+            // Logging begins only after runtime and concrete factory admission succeed.
+            $crate::northward::log::init_plugin_tracing(handle, debug);
+            Ok(factory)
+        }
+
 
     };
 }
@@ -497,7 +440,7 @@ impl_downcast!(sync PluginConfig);
 /// # Async runtime semantics
 ///
 /// `create_plugin` is asynchronous. When the host loads a `cdylib` plugin,
-/// the macro-generated entrypoint (`ng_plugin_initialize_factory`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v1`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwarePluginFactory`], which:
 ///
 /// - spawns the inner construction future onto the plugin's own
@@ -689,7 +632,6 @@ impl NorthwardData {
     /// Return the stable `EnvelopeKind` discriminator for this data variant.
     ///
     /// This mapping is **authoritative** across all northward plugins.
-    #[inline]
     pub fn envelope_kind(&self) -> EnvelopeKind {
         match self {
             NorthwardData::DeviceConnected(_) => EnvelopeKind::DeviceConnected,
@@ -776,6 +718,7 @@ pub enum NorthwardEvent {
 pub struct NorthwardIngress {
     event: NorthwardEvent,
     receipt: Option<oneshot::Sender<Uuid>>,
+    transport: Option<Shared<DataLease>>,
 }
 
 impl NorthwardIngress {
@@ -798,6 +741,7 @@ impl NorthwardIngress {
                 Self {
                     event,
                     receipt: Some(receipt),
+                    transport: None,
                 },
                 Some(waiter),
             )
@@ -806,9 +750,24 @@ impl NorthwardIngress {
         }
     }
 
-    /// Transfer the decoded event and its local receipt to the host ingress owner.
-    pub fn into_parts(self) -> (NorthwardEvent, Option<oneshot::Sender<Uuid>>) {
-        (self.event, self.receipt)
+    /// Attach the receiving domain before handing the decoded native event to a queue.
+    pub fn with_transport(mut self, transport: Shared<DataLease>) -> Self {
+        if let NorthwardEvent::CommandReceived(command) = &mut self.event {
+            command.receiving = Some(transport.clone());
+        }
+        self.transport = Some(transport);
+        self
+    }
+
+    /// Transfer the event, durable receipt and receiving domain to the host owner.
+    pub fn into_parts(
+        self,
+    ) -> (
+        NorthwardEvent,
+        Option<oneshot::Sender<Uuid>>,
+        Option<Shared<DataLease>>,
+    ) {
+        (self.event, self.receipt, self.transport)
     }
 }
 
@@ -817,6 +776,7 @@ impl From<NorthwardEvent> for NorthwardIngress {
         Self {
             event,
             receipt: None,
+            transport: None,
         }
     }
 }
@@ -825,7 +785,6 @@ impl NorthwardEvent {
     /// Return the stable `EnvelopeKind` discriminator for this event variant.
     ///
     /// This mapping is **authoritative** across all northward plugins.
-    #[inline]
     pub fn envelope_kind(&self) -> EnvelopeKind {
         match self {
             NorthwardEvent::RpcResponseReceived(_) => EnvelopeKind::RpcResponseReceived,

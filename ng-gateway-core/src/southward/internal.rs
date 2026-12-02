@@ -23,7 +23,6 @@ static SNAPSHOT_TICK_BASE: OnceLock<Instant> = OnceLock::new();
 /// # Notes
 /// - This is a fast helper intended for hot paths (change detection, TTL refresh).
 /// - The returned value is relative time; it MUST NOT be used as wall-clock timestamp.
-#[inline]
 pub(crate) fn snapshot_now_ms() -> u64 {
     let base = SNAPSHOT_TICK_BASE.get_or_init(Instant::now);
     // Saturating cast is safe for practical uptimes.
@@ -34,7 +33,6 @@ pub(crate) fn snapshot_now_ms() -> u64 {
 ///
 /// # Notes
 /// This is NOT a hot-path function. Telemetry encoding should prefer `point_id -> PointMeta`.
-#[inline]
 pub(crate) fn make_point_path_key(
     channel_name: &str,
     device_name: &str,
@@ -67,7 +65,6 @@ thread_local! {
 /// # Safety & usage
 /// - The `&str` passed to `f` is only valid for the duration of the call.
 /// - `f` MUST NOT `.await` or store the reference.
-#[inline]
 pub(crate) fn with_point_path_key<R>(
     channel_name: &str,
     device_name: &str,
@@ -93,7 +90,6 @@ pub(crate) fn with_point_path_key<R>(
 /// # Performance
 /// This avoids allocating a new empty `Vec`/`Arc<[..]>` on repeated "no points" lookups,
 /// which can become a hot path in read-heavy scenarios.
-#[inline]
 pub(crate) fn empty_runtime_points() -> Arc<[Arc<dyn RuntimePoint>]> {
     static EMPTY: OnceLock<Arc<[Arc<dyn RuntimePoint>]>> = OnceLock::new();
     Arc::clone(
@@ -105,7 +101,6 @@ pub(crate) fn empty_runtime_points() -> Arc<[Arc<dyn RuntimePoint>]> {
 ///
 /// # Performance
 /// This avoids allocating a new empty `Vec`/`Arc<[..]>` on repeated "no actions" lookups.
-#[inline]
 pub(crate) fn empty_runtime_actions() -> Arc<[Arc<dyn RuntimeAction>]> {
     static EMPTY: OnceLock<Arc<[Arc<dyn RuntimeAction>]>> = OnceLock::new();
     Arc::clone(

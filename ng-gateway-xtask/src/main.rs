@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use build_artifacts::{BuildManifest, BuildOutput};
-use build_cohort::{BuildPublication, PublishedBuild};
+use build_cohort::{BuildPublication, CohortKind, PublishedBuild};
 use build_inputs::BuildInputs;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use std::{
     collections::BTreeSet,
@@ -11,6 +11,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
+mod architecture;
 mod build_artifacts;
 mod build_cohort;
 #[path = "../../ng-gateway-sdk/build_environment.rs"]
@@ -30,12 +31,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Verify that protocol kernels are plain libraries with approved infrastructure dependencies.
-    CheckProtocolBoundaries,
-    /// Require original definition paths throughout the first-party Rust workspace.
-    CheckPublicPaths,
-    /// Verify the first-party Cargo integration targets and test fixture layout.
-    CheckTestLayout,
+    /// Evaluate the Phase-01 engineering policy against the workspace inputs.
+    Architecture {
+        #[command(subcommand)]
+        command: ArchitectureCommand,
+    },
+    /// Validate deployed configuration with the Gateway startup parser.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Verify the management and plugin wire contracts.
+    Contracts {
+        #[command(subcommand)]
+        command: ContractsCommand,
+    },
+    /// Verify SQLite boot and repository schema behavior.
+    Schema {
+        #[command(subcommand)]
+        command: SchemaCommand,
+    },
+    /// Execute the required system scenarios for an implementation phase.
+    System {
+        #[command(subcommand)]
+        command: SystemCommand,
+    },
+    /// Execute the performance workloads for an implementation phase.
+    Performance {
+        #[command(subcommand)]
+        command: PerformanceCommand,
+    },
     /// Publish an existing public UI dist as an immutable build input.
     StageUi {
         /// Complete public Vite output directory.
@@ -97,6 +122,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         bin_only: bool,
 
+        /// Build an embedded-UI SDK reference host with Modbus and ThingsBoard.
+        #[arg(long, conflicts_with = "bin_only")]
+        sdk_reference: bool,
+
         /// Skip deploying built drivers/plugins into `drivers/builtin` and `plugins/builtin`.
         #[arg(long, default_value_t = false)]
         no_deploy: bool,
@@ -137,6 +166,10 @@ enum Commands {
         /// Resolve the host-only build.
         #[arg(long)]
         bin_only: bool,
+
+        /// Resolve the SDK reference build.
+        #[arg(long, conflicts_with = "bin_only")]
+        sdk_reference: bool,
     },
 
     /// Clean build artifacts and deployed libraries
@@ -145,6 +178,70 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ArchitectureCommand {
+    /// Report architecture findings and incomplete policy coverage.
+    Check {
+        #[arg(long, value_enum, default_value_t = ArchitectureFormat::Text)]
+        format: ArchitectureFormat,
+    },
+    /// Audit function ownership and pending source-bound architecture reviews.
+    AuditFunctions {
+        #[arg(long, value_enum, default_value_t = ArchitectureFormat::Text)]
+        format: ArchitectureFormat,
+        #[arg(long)]
+        require_reviewed: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ArchitectureFormat {
+    Text,
+    Json,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Run configuration tests and the deployment renderers.
+    Check,
+}
+
+#[derive(Subcommand)]
+enum ContractsCommand {
+    /// Run the registered wire contract cases against current code.
+    Check,
+}
+
+#[derive(Subcommand)]
+enum SchemaCommand {
+    /// Run the registered SQLite cases against the current product crates.
+    Verify,
+}
+
+#[derive(Subcommand)]
+enum SystemCommand {
+    /// Run actual Cargo system cases and record their terminal outcomes.
+    Verify {
+        #[arg(long, value_enum)]
+        phase: VerificationPhase,
+    },
+}
+
+#[derive(Subcommand)]
+enum PerformanceCommand {
+    /// Execute the actual performance tests and retain their raw measurements.
+    Run {
+        #[arg(long, value_enum)]
+        phase: VerificationPhase,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum VerificationPhase {
+    #[value(name = "P01")]
+    PhaseOne,
 }
 
 /// Arguments for the `xtask build` command.
@@ -167,8 +264,8 @@ struct BuildCommandArgs<'a> {
     ui_out_dir: &'a Path,
     /// Whether to run `pnpm install --frozen-lockfile` before building UI.
     ui_install: bool,
-    /// Only build the gateway binary.
-    bin_only: bool,
+    /// Exact host and module selection.
+    kind: CohortKind,
     /// Skip deploying built drivers/plugins into builtin directories.
     no_deploy: bool,
     /// Caller-owned destination for the path of this successful build.
@@ -178,16 +275,58 @@ struct BuildCommandArgs<'a> {
 }
 
 fn main() -> ExitCode {
+    if architecture::compiler_audit::requested() {
+        return command_exit(architecture::compiler_audit::run());
+    }
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::CheckProtocolBoundaries => {
-            workspace_root().and_then(|root| protocol_boundary::check(&root))
-        }
-        Commands::CheckPublicPaths => {
-            workspace_root().and_then(|root| sdk_public_paths::check(&root))
-        }
-        Commands::CheckTestLayout => workspace_root().and_then(|root| test_layout::check(&root)),
+        Commands::Architecture {
+            command: ArchitectureCommand::Check { format },
+        } => workspace_root().and_then(|root| {
+            architecture::authored::check(
+                &root,
+                architecture::authored::Inspection::Architecture {
+                    json: matches!(format, ArchitectureFormat::Json),
+                },
+            )
+        }),
+        Commands::Architecture {
+            command:
+                ArchitectureCommand::AuditFunctions {
+                    format,
+                    require_reviewed,
+                },
+        } => workspace_root().and_then(|root| {
+            architecture::authored::check(
+                &root,
+                architecture::authored::Inspection::FunctionAudit {
+                    json: matches!(format, ArchitectureFormat::Json),
+                    require_reviewed,
+                },
+            )
+        }),
+        Commands::Config {
+            command: ConfigCommand::Check,
+        } => run_phase_one_verifier("config_check.py"),
+        Commands::Contracts {
+            command: ContractsCommand::Check,
+        } => run_phase_one_verifier("contracts_check.py"),
+        Commands::Schema {
+            command: SchemaCommand::Verify,
+        } => run_phase_one_verifier("schema_verify.py"),
+        Commands::System {
+            command:
+                SystemCommand::Verify {
+                    phase: VerificationPhase::PhaseOne,
+                },
+        } => run_phase_one_verifier("system_verify.py"),
+        Commands::Performance {
+            command:
+                PerformanceCommand::Run {
+                    phase: VerificationPhase::PhaseOne,
+                },
+        } => run_phase_one_verifier("performance_run.py"),
         Commands::StageUi { dist_dir, out_dir } => workspace_root().and_then(|root| {
             let input = if dist_dir.is_absolute() {
                 dist_dir
@@ -231,6 +370,7 @@ fn main() -> ExitCode {
             ui_out_dir,
             ui_install,
             bin_only,
+            sdk_reference,
             no_deploy,
             cohort_path_file,
             cargo_args,
@@ -242,7 +382,7 @@ fn main() -> ExitCode {
             ui_dist_dir: ui_dist_dir.as_ref(),
             ui_out_dir: &ui_out_dir,
             ui_install,
-            bin_only,
+            kind: CohortKind::from_flags(bin_only, sdk_reference),
             no_deploy,
             cohort_path_file: cohort_path_file.as_deref(),
             cargo_args: &cargo_args,
@@ -252,14 +392,26 @@ fn main() -> ExitCode {
             profile,
             target,
             bin_only,
+            sdk_reference,
         } => workspace_root()
-            .and_then(|root| selected_build(&root, &profile, target.as_deref(), bin_only))
+            .and_then(|root| {
+                selected_build(
+                    &root,
+                    &profile,
+                    target.as_deref(),
+                    CohortKind::from_flags(bin_only, sdk_reference),
+                )
+            })
             .map(|cohort| {
                 println!("{}", cohort.directory.display());
             }),
         Commands::Clean { all } => clean_command(all),
     };
 
+    command_exit(result)
+}
+
+fn command_exit(result: Result<()>) -> ExitCode {
     match result {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
@@ -267,6 +419,21 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_phase_one_verifier(script: &str) -> Result<()> {
+    let root = workspace_root()?;
+    let status = Command::new("python3.13")
+        .arg("-B")
+        .arg(root.join("ng-gateway-xtask/policy/phase-01").join(script))
+        .current_dir(root)
+        .status()
+        .with_context(|| format!("Launch Phase-01 verifier {script}"))?;
+    anyhow::ensure!(
+        status.success(),
+        "Phase-01 verifier {script} failed with {status}"
+    );
+    Ok(())
 }
 
 /// Return the cargo-like command to use for building workspace crates.
@@ -408,7 +575,11 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
 
     let workspace_root = workspace_root()?;
 
-    let inputs = BuildInputs::inspect(&workspace_root, args.cargo_args)?;
+    let mut cargo_args = args.cargo_args.to_vec();
+    if args.kind == CohortKind::SdkReference {
+        cargo_args.extend(["--features".into(), "ng-gateway-bin/ui-embedded".into()]);
+    }
+    let inputs = BuildInputs::inspect(&workspace_root, &cargo_args)?;
     let publication = BuildPublication::begin(&inputs.target_directory)?;
 
     let cargo_program = cargo_build_program();
@@ -447,18 +618,19 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     }
 
     // Discover drivers and plugins
-    let drivers = if args.bin_only {
-        Vec::new()
-    } else {
-        discover_packages(&workspace_root.join("ng-gateway-southward"))?
-    };
-    let plugins = if args.bin_only {
-        Vec::new()
-    } else {
-        discover_packages(&workspace_root.join("ng-gateway-northward"))?
+    let (drivers, plugins) = match args.kind {
+        CohortKind::Host => (Vec::new(), Vec::new()),
+        CohortKind::Full => (
+            discover_packages(&workspace_root.join("ng-gateway-southward"))?,
+            discover_packages(&workspace_root.join("ng-gateway-northward"))?,
+        ),
+        CohortKind::SdkReference => (
+            vec!["ng-driver-modbus".into()],
+            vec!["ng-plugin-thingsboard".into()],
+        ),
     };
 
-    if drivers.is_empty() && plugins.is_empty() && !args.bin_only {
+    if drivers.is_empty() && plugins.is_empty() && args.kind == CohortKind::Full {
         anyhow::bail!("No drivers or plugins found to build");
     }
 
@@ -486,6 +658,9 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     let ui_tree = UiArtifactStore::new(ui_store.clone(), UiBuildLimits::from_environment()?)?
         .current()?
         .map(|artifact| artifact.id.to_string());
+    if args.kind == CohortKind::SdkReference && ui_tree.is_none() {
+        anyhow::bail!("SDK reference requires a published UI tree");
+    }
     let mut cmd = Command::new(&cargo_program);
     cmd.current_dir(&workspace_root);
     cmd.env("NG_UI_ARTIFACT_STORE", ui_build_input);
@@ -521,13 +696,13 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
         "schema": 1,
         "packages": &packages,
         "profile": args.profile,
-        "cargo_args": args.cargo_args,
+        "cargo_args": &cargo_args,
         "ui_tree": ui_tree,
     });
     cmd.env("NG_GATEWAY_BUILD_CONTEXT", serde_json::to_string(&context)?);
 
     // Add user-provided cargo arguments
-    for arg in args.cargo_args {
+    for arg in &cargo_args {
         cmd.arg(arg);
     }
 
@@ -540,7 +715,7 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     // building/running xtask itself), and rely on `Cross.toml` passthrough to
     // forward them into the container.
     if cross {
-        if let Some(triple) = extract_target_triple(args.cargo_args) {
+        if let Some(triple) = extract_target_triple(&cargo_args) {
             if triple == "aarch64-unknown-linux-gnu" {
                 cmd.env("CC", "aarch64-linux-gnu-gcc");
                 cmd.env("CXX", "aarch64-linux-gnu-g++");
@@ -552,7 +727,7 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
     }
 
     let output = BuildOutput::run(&mut cmd, &inputs, &packages, cross)?;
-    let cohort = publication.publish(output, args.bin_only)?;
+    let cohort = publication.publish(output, args.kind)?;
 
     println!();
     println!("✅ Build completed successfully");
@@ -561,7 +736,7 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
 
     // Deploy drivers and plugins
     // Deploy only makes sense when we built drivers/plugins.
-    if !args.bin_only && !args.no_deploy {
+    if args.kind == CohortKind::Full && !args.no_deploy {
         deploy_from(&workspace_root, &cohort)?;
     }
     if let Some(path) = args.cohort_path_file {
@@ -574,7 +749,7 @@ fn build_command(args: BuildCommandArgs<'_>) -> Result<()> {
 /// Deploy built drivers and plugins
 fn deploy_command(profile: &str, target: Option<&str>) -> Result<()> {
     let workspace_root = workspace_root()?;
-    let cohort = selected_build(&workspace_root, profile, target, false)?;
+    let cohort = selected_build(&workspace_root, profile, target, CohortKind::Full)?;
     deploy_from(&workspace_root, &cohort)
 }
 
@@ -583,10 +758,10 @@ fn selected_build(
     workspace_root: &Path,
     profile: &str,
     target: Option<&str>,
-    bin_only: bool,
+    kind: CohortKind,
 ) -> Result<PublishedBuild> {
     let inputs = BuildInputs::inspect(workspace_root, &[])?;
-    PublishedBuild::current(&inputs.target_directory, profile, target, bin_only)
+    PublishedBuild::current(&inputs.target_directory, profile, target, kind)
 }
 
 fn deploy_from(workspace_root: &Path, cohort: &PublishedBuild) -> Result<()> {

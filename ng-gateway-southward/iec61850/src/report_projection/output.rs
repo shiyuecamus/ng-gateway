@@ -1,19 +1,22 @@
 //! GI and partial-report outputs keep the original staging credit through host receipt.
 
-use super::staging::{report_capacity, report_local_capacity};
-use super::{config_error, error, MmsCatalog, ReportProjection, StagedFields};
+use super::{
+    config_error, error,
+    staging::{report_capacity, report_local_capacity},
+    MmsCatalog, ReportProjection, StagedFields,
+};
 use crate::mapping;
 use chrono::Utc;
+use ng_gateway_models::sample::{
+    time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
+    PointSample,
+};
 use ng_gateway_sdk::{
     error::DriverResult,
     ingress::{IngressGeneration, PointPatch, SourceTimeUpdate},
     northward::{
         model::{AttributeData, TelemetryData},
         NorthwardData,
-    },
-    sample::{
-        time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
-        PointSample,
     },
     southward::types::DataPointType,
 };

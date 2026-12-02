@@ -7,7 +7,6 @@ use super::{
     error::{Error, SclNode},
     Profile,
 };
-use crate::xml::{Document, Node};
 use crate::{
     engineering::{
         AddressParameter, DataNode, DataSet, DataSetMember, DeclaredReportClient,
@@ -20,6 +19,7 @@ use crate::{
         codec::{ObjectName, VariableDefinition},
         report::rcb::Kind,
     },
+    xml::{Document, Node},
 };
 use std::{
     borrow::Cow,

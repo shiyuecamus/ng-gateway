@@ -1,27 +1,47 @@
 //! Private original derives and original ORM queries, independent of the new readers.
 use super::fixture::TestResult;
 use chrono::{DateTime, Utc};
-use ng_gateway_models::{
-    domain::{role::RolePageParams, user::UserPageParams},
-    entities::{
-        relation::{Column as RelationColumn, Entity as Relation},
-        role::{Column as RoleColumn, Entity as Role},
-        user::{Column as UserColumn, Entity as User},
-    },
-    enums::{
-        common::{EntityType, Status},
-        relation::RelationType,
-        role::RoleType,
-    },
-};
+use ng_gateway_contracts::management::{role::RolePageRequest, user::UserPageRequest};
+use ng_gateway_domain::enums::{common::Status, role::RoleType};
+use ng_gateway_test_support::sqlite_rows::SqliteInteger;
 use sea_orm::{
-    sea_query::{Expr, ExprTrait, Query},
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
     FromQueryResult, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
-    Statement,
+    Statement, Value as SqlValue,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+
+use original_user::{Column as UserColumn, Entity as User};
+
+/// Preserve the old catalogue query independently of production persistence.
+mod original_user {
+    use sea_orm::entity::prelude::{
+        ActiveModelBehavior, DateTimeUtc, DeriveEntityModel, DerivePrimaryKey, DeriveRelation,
+        EntityTrait, EnumIter, Json, PrimaryKeyTrait,
+    };
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
+    #[sea_orm(table_name = "user")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub username: String,
+        pub password: String,
+        pub nickname: String,
+        pub avatar: Option<String>,
+        pub phone: Option<String>,
+        pub email: Option<String>,
+        pub status: i16,
+        pub additional_info: Option<Json>,
+        pub created_at: Option<DateTimeUtc>,
+        pub updated_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
 
 #[derive(Debug, Serialize, FromQueryResult)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +52,7 @@ pub(super) struct OriginalUserInfo {
     pub(super) avatar: Option<String>,
     pub(super) phone: Option<String>,
     pub(super) email: Option<String>,
-    pub(super) status: Status,
+    pub(super) status: SqliteInteger<Status>,
     pub(super) additional_info: Option<Value>,
     pub(super) created_at: Option<DateTime<Utc>>,
     pub(super) updated_at: Option<DateTime<Utc>>,
@@ -44,8 +64,8 @@ pub(super) struct OriginalRoleInfo {
     pub(super) name: String,
     pub(super) code: String,
     pub(super) sort: Option<i32>,
-    pub(super) r#type: RoleType,
-    pub(super) status: Status,
+    pub(super) r#type: SqliteInteger<RoleType>,
+    pub(super) status: SqliteInteger<Status>,
     pub(super) additional_info: Option<Value>,
     pub(super) created_at: Option<DateTime<Utc>>,
     pub(super) updated_at: Option<DateTime<Utc>>,
@@ -83,19 +103,25 @@ fn users() -> sea_orm::Select<User> {
         UserColumn::UpdatedAt,
     ])
 }
-fn roles() -> sea_orm::Select<Role> {
-    Role::find().select_only().columns([
-        RoleColumn::Id,
-        RoleColumn::Name,
-        RoleColumn::Code,
-        RoleColumn::Sort,
-        RoleColumn::Type,
-        RoleColumn::Status,
-        RoleColumn::AdditionalInfo,
-        RoleColumn::CreatedAt,
-        RoleColumn::UpdatedAt,
-    ])
+const ROLE_ROWS: &str =
+    "SELECT id,name,code,sort,type,status,additional_info,created_at,updated_at FROM role";
+
+async fn role_rows(
+    db: &DatabaseConnection,
+    sql: &str,
+    values: Vec<SqlValue>,
+) -> Result<Vec<OriginalRoleInfo>, DbErr> {
+    db.query_all_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        sql,
+        values,
+    ))
+    .await?
+    .iter()
+    .map(|row| OriginalRoleInfo::from_query_result(row, ""))
+    .collect()
 }
+
 pub(super) async fn user_list(db: &DatabaseConnection) -> TestResult<Value> {
     Ok(serde_json::to_value(
         users().into_model::<OriginalUserInfo>().all(db).await?,
@@ -103,12 +129,12 @@ pub(super) async fn user_list(db: &DatabaseConnection) -> TestResult<Value> {
 }
 pub(super) async fn role_list(db: &DatabaseConnection) -> TestResult<Value> {
     Ok(serde_json::to_value(
-        roles().into_model::<OriginalRoleInfo>().all(db).await?,
+        role_rows(db, ROLE_ROWS, Vec::new()).await?,
     )?)
 }
 pub(super) async fn user_page(
     db: &DatabaseConnection,
-    params: &UserPageParams,
+    params: &UserPageRequest,
 ) -> TestResult<Value> {
     let query = users()
         .apply_if(params.username.as_ref(), |q, v| {
@@ -118,75 +144,133 @@ pub(super) async fn user_page(
         .apply_if(params.email.as_ref(), |q, v| {
             q.filter(UserColumn::Email.like(format!("%{v}%")))
         })
-        .apply_if(params.time_range.start_time, |q, v| {
+        .apply_if(params.start_time, |q, v| {
             q.filter(UserColumn::CreatedAt.gte(v.naive_utc()))
         })
-        .apply_if(params.time_range.end_time, |q, v| {
+        .apply_if(params.end_time, |q, v| {
             q.filter(UserColumn::CreatedAt.lte(v.naive_utc()))
         })
         .order_by(UserColumn::CreatedAt, Order::Desc);
-    let page = params.page.page.ok_or("missing fixture page")?;
-    let size = params.page.page_size.ok_or("missing fixture page size")?;
+    let page: u32 = params.page.as_deref().unwrap_or("1").parse()?;
+    let size: u32 = params.page_size.as_deref().unwrap_or("50").parse()?;
     let total = query.clone().count(db).await?;
-    let records = query
+    let records: Vec<_> = query
         .into_model::<OriginalUserInfo>()
         .paginate(db, u64::from(size))
         .fetch_page(u64::from(page - 1))
-        .await?;
+        .await?
+        .into_iter()
+        .map(|user| {
+            json!({
+                "id": user.id,
+                "username": user.username,
+                "nickname": user.nickname,
+                "avatar": user.avatar,
+                "phone": user.phone,
+                "email": user.email,
+                "status": user.status,
+                "additional_info": user.additional_info,
+                "created_at": user.created_at,
+                "updated_at": user.updated_at,
+            })
+        })
+        .collect();
     Ok(
-        json!({"records":records,"total":total,"pages":((total as f64)/(size as f64)).ceil() as u32,"page":page,"page_size":size}),
+        json!({"records":records,"total":total.to_string(),"pages":total.div_ceil(u64::from(size)),"page":page,"page_size":size}),
     )
 }
 pub(super) async fn role_page(
     db: &DatabaseConnection,
-    params: &RolePageParams,
+    params: &RolePageRequest,
 ) -> TestResult<Value> {
-    let query = roles()
-        .apply_if(params.name.as_ref(), |q, v| {
-            q.filter(RoleColumn::Name.like(format!("%{v}%")))
+    let fields: [(&str, Option<SqlValue>); 5] = [
+        (
+            "name LIKE ?",
+            params
+                .name
+                .as_ref()
+                .map(|value| format!("%{value}%").into()),
+        ),
+        ("status = ?", params.status.map(Into::into)),
+        (
+            "code LIKE ?",
+            params
+                .code
+                .as_ref()
+                .map(|value| format!("%{value}%").into()),
+        ),
+        (
+            "created_at >= ?",
+            params.start_time.map(|value| value.naive_utc().into()),
+        ),
+        (
+            "created_at <= ?",
+            params.end_time.map(|value| value.naive_utc().into()),
+        ),
+    ];
+    let (clauses, mut values): (Vec<_>, Vec<_>) = fields
+        .into_iter()
+        .filter_map(|(column, value)| value.map(|value| (column, value)))
+        .unzip();
+    let condition = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let page: u32 = params.page.as_deref().unwrap_or("1").parse()?;
+    let size: u32 = params.page_size.as_deref().unwrap_or("50").parse()?;
+    let count = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            format!("SELECT COUNT(*) AS total FROM role{condition}"),
+            values.clone(),
+        ))
+        .await?
+        .ok_or("baseline role count absent")?;
+    let total = u64::try_from(count.try_get::<i64>("", "total")?)?;
+    values.push(u64::from(size).into());
+    values.push((u64::from(page - 1) * u64::from(size)).into());
+    let sql = format!("{ROLE_ROWS}{condition} ORDER BY created_at DESC LIMIT ? OFFSET ?");
+    let records: Vec<_> = role_rows(db, &sql, values)
+        .await?
+        .into_iter()
+        .map(|role| {
+            json!({
+                "id": role.id,
+                "name": role.name,
+                "code": role.code,
+                "sort": role.sort,
+                "type": role.r#type,
+                "status": role.status,
+                "additional_info": role.additional_info,
+                "created_at": role.created_at,
+                "updated_at": role.updated_at,
+            })
         })
-        .apply_if(params.status, |q, v| q.filter(RoleColumn::Status.eq(v)))
-        .apply_if(params.code.as_ref(), |q, v| {
-            q.filter(RoleColumn::Code.like(format!("%{v}%")))
-        })
-        .apply_if(params.time_range.start_time, |q, v| {
-            q.filter(RoleColumn::CreatedAt.gte(v.naive_utc()))
-        })
-        .apply_if(params.time_range.end_time, |q, v| {
-            q.filter(RoleColumn::CreatedAt.lte(v.naive_utc()))
-        })
-        .order_by(RoleColumn::CreatedAt, Order::Desc);
-    let page = params.page.page.ok_or("missing fixture page")?;
-    let size = params.page.page_size.ok_or("missing fixture page size")?;
-    let total = query.clone().count(db).await?;
-    let records = query
-        .into_model::<OriginalRoleInfo>()
-        .paginate(db, u64::from(size))
-        .fetch_page(u64::from(page - 1))
-        .await?;
+        .collect();
     Ok(
-        json!({"records":records,"total":total,"pages":((total as f64)/(size as f64)).ceil() as u32,"page":page,"page_size":size}),
+        json!({"records":records,"total":total.to_string(),"pages":total.div_ceil(u64::from(size)),"page":page,"page_size":size}),
     )
 }
 pub(super) async fn assigned(
     db: &DatabaseConnection,
     user: i32,
 ) -> TestResult<Vec<OriginalRoleInfo>> {
-    Ok(roles()
-        .filter(RoleColumn::Status.eq(Status::Enabled))
-        .filter(
-            RoleColumn::Id.in_subquery(
-                Query::select()
-                    .column(RelationColumn::ToId)
-                    .and_where(Expr::column(RelationColumn::FromId).eq(user))
-                    .and_where(Expr::column(RelationColumn::FromType).eq(EntityType::User))
-                    .and_where(Expr::column(RelationColumn::ToType).eq(EntityType::Role))
-                    .and_where(Expr::column(RelationColumn::Type).eq(RelationType::Contains))
-                    .from(Relation)
-                    .to_owned(),
-            ),
-        )
-        .into_model::<OriginalRoleInfo>()
-        .all(db)
-        .await?)
+    let sql = format!(
+        "{ROLE_ROWS} WHERE status = ? AND id IN (
+            SELECT to_id FROM relation WHERE from_id = ? AND from_type = ?
+                AND to_type = ? AND type = ?)"
+    );
+    Ok(role_rows(
+        db,
+        &sql,
+        vec![
+            (Status::Enabled as i16).into(),
+            user.into(),
+            "USER".into(),
+            "ROLE".into(),
+            "contains".into(),
+        ],
+    )
+    .await?)
 }

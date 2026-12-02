@@ -2,7 +2,7 @@ use ng_gateway_sdk::retry::{RetryController, RetryDecision, RetryPolicy};
 use std::{error::Error, time::Duration};
 
 #[test]
-fn first_retry_uses_the_configured_initial_interval() -> Result<(), Box<dyn Error>> {
+fn first_retry_initial_delay() -> Result<(), Box<dyn Error>> {
     for initial in [1, 1_000, 7_000] {
         let policy = RetryPolicy {
             initial_interval_ms: initial,

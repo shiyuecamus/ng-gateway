@@ -19,10 +19,10 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
 };
-use ng_proto_iec61850::mms::model::Shape;
 use ng_proto_iec61850::mms::{
     codec as mms, control,
     data::AccessResult,
+    model::Shape,
     owner::{ReceiveOutcome, UnconfirmedFrame, WriteCompletion},
     report::{self, order, segments},
 };

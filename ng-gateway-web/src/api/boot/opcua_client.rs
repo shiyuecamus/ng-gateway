@@ -3,6 +3,7 @@
 use super::{
     certificate::preview::CertificatePreview,
     channel::{receiver, ROUTER_PREFIX as CHANNEL_PREFIX},
+    topology::TopologyReads,
 };
 use crate::{
     capability::{
@@ -11,30 +12,27 @@ use crate::{
     },
     extractors::ValidatedPath,
     ingress::RequestArrival,
-};
-use crate::{
     middleware::RequestContext,
     rbac::{has_any_role, has_resource_operation, has_scope},
-    AppState,
+    response::{error::WebError, WebResponse, WebResult},
+    ManagementServices,
 };
 use actix_web::{
     http::{header, Method},
     web, HttpResponse,
 };
-use ng_gateway_common::permission::NGPermChecker;
-use ng_gateway_error::{rbac::RBACError, web::WebError, WebResult};
-use ng_gateway_models::{
-    domain::{
-        capability::{CapabilityTarget, Observation, ObservationResponse},
-        common::PathId,
-    },
+use ng_gateway_domain::{
+    domain::{capability::CapabilityTarget, common::PathId, configuration::ConfigurationRevision},
     enums::common::{EntityType, Operation},
-    rbac::PermRule,
-    rbac::SYSTEM_ADMIN_ROLE_CODE,
-    web::{input::RequestInput, WebResponse},
-    Gateway, PermChecker,
+    error::rbac::RBACError,
+    ports::{
+        capability::{Capabilities, Observation, ObservationResponse},
+        channel_read::ChannelRead,
+    },
+    rbac::{PermRule, SYSTEM_ADMIN_ROLE_CODE},
+    web::input::RequestInput,
+    PermChecker,
 };
-use ng_gateway_repository::channel::ChannelRepository;
 use ng_gateway_sdk::southward::opcua_client::{ClientIdentity, CAPABILITY_PUBLIC_CERTIFICATE_BOOT};
 use serde::Serialize;
 use std::sync::Arc;
@@ -74,7 +72,7 @@ impl Serialize for RevisionDisplay {
 
 pub(crate) async fn init_rbac_rules(
     router_prefix: &str,
-    perm_checker: &NGPermChecker,
+    perm_checker: &dyn PermChecker,
 ) -> WebResult<(), RBACError> {
     for suffix in ["certificate", "certificate.der"] {
         perm_checker
@@ -95,13 +93,14 @@ pub(crate) async fn init_rbac_rules(
 
 async fn public_certificate_info(
     params: ValidatedPath<PathId>,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
     context: RequestContext,
     arrival: RequestArrival,
 ) -> WebResult<HttpResponse> {
     let certificate = load_public_certificate(
         params.id,
-        Arc::clone(&state.gateway),
+        &state.topology,
+        state.capabilities.as_ref(),
         Observation {
             principal: context.principal.ok_or(WebError::Unauthorized)?,
             received_at: context.received_at,
@@ -122,7 +121,7 @@ async fn public_certificate_info(
             configuration_revision: RevisionDisplay(certificate.configuration_revision),
             certificate: public,
         }))
-        .map_err(|error| WebError::from(ng_gateway_error::NGError::from(error)))?;
+        .map_err(|error| WebError::from(ng_gateway_domain::error::NGError::from(error)))?;
     let result = ObservationResponse::new(reply, publication).map_err(WebError::from)?;
     ObservationBody::from(result).into_response(
         HttpResponse::Ok()
@@ -136,13 +135,14 @@ async fn public_certificate_info(
 
 async fn download_public_certificate(
     params: ValidatedPath<PathId>,
-    state: web::Data<Arc<AppState>>,
+    state: web::Data<ManagementServices>,
     context: RequestContext,
     arrival: RequestArrival,
 ) -> WebResult<HttpResponse> {
     let certificate = load_public_certificate(
         params.id,
-        Arc::clone(&state.gateway),
+        &state.topology,
+        state.capabilities.as_ref(),
         Observation {
             principal: context.principal.ok_or(WebError::Unauthorized)?,
             received_at: context.received_at,
@@ -179,29 +179,40 @@ async fn download_public_certificate(
 
 async fn load_public_certificate(
     channel_id: i32,
-    gateway: Arc<dyn Gateway>,
+    topology: &TopologyReads,
+    authority: &dyn Capabilities,
     observation: Observation,
     receiving: RequestInput<()>,
 ) -> WebResult<CertificateMaterial> {
-    let snapshot = ChannelRepository::detail(channel_id, receiving.storage_credit())
-        .await
-        .map_err(receiver::failure)?
-        .ok_or(WebError::NotFound(EntityType::Channel.to_string()))?;
-    // Preserve the original persisted-data gate before inventory/admission; no runtime is read here.
-    let validated = receiver::receive_metadata(snapshot, receiving).await?;
+    let receiving = receiving.into_parts().retention;
+    let reader = topology.reader()?;
+    let snapshot = receiver::load(reader, ChannelRead::Detail(channel_id), &receiving).await?;
+    // Preserve the persisted-data gate before inventory admission without reading runtime fields.
+    let validated = receiver::receive_metadata(snapshot)?;
+    drop(receiving);
+    let revision: ConfigurationRevision = validated
+        .configuration
+        .as_ref()
+        .ok_or(WebError::ServiceUnavailable)?
+        .desired_revision
+        .parse()
+        .map_err(WebError::from)?;
     drop(validated);
-    let authority = gateway.capabilities();
     let inventory = authority
         .inventory(CapabilityTarget::Channel(channel_id), observation.clone())
         .await
         .map_err(WebError::from)?;
-    let revision = inventory.configuration_revision;
+    if inventory.configuration_revision != u64::from(revision) {
+        return Err(WebError::Conflict(
+            "channel certificate revision changed".into(),
+        ));
+    }
     drop(inventory);
     let invocation = authority
         .admit(
             CapabilityTarget::Channel(channel_id),
             CAPABILITY_PUBLIC_CERTIFICATE_BOOT.into(),
-            revision.to_string().parse().map_err(WebError::from)?,
+            revision,
             observation,
         )
         .await

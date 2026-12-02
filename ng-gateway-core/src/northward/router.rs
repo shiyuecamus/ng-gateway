@@ -26,13 +26,11 @@ type DeviceSubscriptions = DashMap<AppId, AppPriorityList>;
 
 static EMPTY_SUBSCRIPTIONS: LazyLock<AppPriorityList> = LazyLock::new(|| Arc::new(Vec::new()));
 
-#[inline]
 fn cmp_app_priority(a: &AppPriority, b: &AppPriority) -> Ordering {
     // Higher priority first; tie-break by app_id to keep ordering deterministic.
     b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
 }
 
-#[inline]
 fn sort_by_priority(entries: &mut [AppPriority]) {
     if entries.len() <= 1 {
         return;
@@ -41,7 +39,6 @@ fn sort_by_priority(entries: &mut [AppPriority]) {
     entries.sort_unstable_by(cmp_app_priority);
 }
 
-#[inline]
 fn insert_sorted(entries: &mut Vec<AppPriority>, value: AppPriority) {
     // Keep the vector sorted by (priority desc, app_id asc).
     // Binary search gives O(log n) lookup; insert is O(n) due to shifting.
@@ -148,7 +145,6 @@ pub struct MergedApps {
 }
 
 impl MergedApps {
-    #[inline]
     fn new(device: AppPriorityList, all: AppPriorityList) -> Self {
         Self {
             device,
@@ -162,7 +158,6 @@ impl MergedApps {
 impl Iterator for MergedApps {
     type Item = AppId;
 
-    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let dlen = self.device.len();
         let alen = self.all.len();
@@ -218,7 +213,6 @@ impl SubscriptionRouter {
     }
 
     /// Exact application/device scope without merging every application's route.
-    #[inline]
     pub fn permits(&self, app_id: i32, device_id: i32) -> bool {
         self.app_subscriptions.get(&app_id).is_some_and(|entry| {
             entry.all_devices || entry.device_ids().binary_search(&device_id).is_ok()
@@ -240,7 +234,6 @@ impl SubscriptionRouter {
     /// Return a merged iterator over subscribed apps for this device (priority desc).
     ///
     /// This avoids per-message allocations and avoids scanning the all-devices map.
-    #[inline]
     pub fn resolve_iter(&self, device_id: i32) -> MergedApps {
         let device = self
             .device_subscriptions
@@ -351,7 +344,6 @@ impl SubscriptionRouter {
         info!("Cleared all subscriptions");
     }
 
-    #[inline]
     fn refresh_all_devices_sorted(&self) {
         let mut entries: Vec<AppPriority> = self
             .all_devices_apps
@@ -362,7 +354,6 @@ impl SubscriptionRouter {
         self.all_devices_sorted.store(Arc::new(entries));
     }
 
-    #[inline]
     fn upsert_device_subscription(&self, device_id: i32, app_id: i32, priority: i16) {
         match self.device_subscriptions.entry(device_id) {
             DashEntry::Vacant(v) => {
@@ -376,7 +367,6 @@ impl SubscriptionRouter {
         }
     }
 
-    #[inline]
     fn remove_device_subscription(&self, device_id: i32, app_id: i32) {
         let Some(mut entry) = self.device_subscriptions.get_mut(&device_id) else {
             return;

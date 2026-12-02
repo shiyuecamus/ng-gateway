@@ -1,0 +1,690 @@
+#!/usr/bin/env python3.13
+"""Rebuild the two original roles and observe interleaved zero-rule Modbus comparisons."""
+
+import argparse
+from fractions import Fraction
+from itertools import chain
+import json
+import os
+from pathlib import Path
+import platform
+import re
+from statistics import median
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import tomllib
+from xml.sax.saxutils import escape
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from build_receipt import PROTOCOL_TESTS, build_events, input_paths, source_identity, toolchain, workspace_inputs
+from check import ROOT, digest, require
+from execution import MAXIMUM_LOG_BYTES, execute, save
+from performance.ingress import ingress_samples
+from performance.paired_receipt import (
+    OBSERVATION_FEATURE, check_zero_rule_limits, inside, read_receipt, verified_reference,
+)
+from performance.stage_observer import baseline_sources, stage_baseline, zero_rule_repair_patch
+
+SHEET = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+DOCUMENT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+RELATIONS = "http://schemas.openxmlformats.org/package/2006/relationships"
+CONTENT = "http://schemas.openxmlformats.org/package/2006/content-types"
+BENCHMARK = Path(__file__).resolve().with_name("admit-workbooks.mjs")
+REGISTRY = BENCHMARK.parents[1] / "performance-workloads.json"
+SCOPE = "zero_rules"
+DIRECTORY = "zero-rules"
+RECEIPT = "zero-rules-receipt.json"
+SCALES = (1000, 10_000, 100_000)
+PEER_ENV = "NG_GATEWAY_P01_MODBUS_REFERENCE_PEER"
+VALIDATOR_ENV = "NG__GENERAL__ENGINEERING__VALIDATOR_PATH"
+BUILD_TIMEOUT_SECONDS = 1800
+ROUND_TIMEOUT_SECONDS = 180
+COLLECTOR_COUNT = re.compile(r'^ng_gateway_southward_collect_cycle_seconds_count\{([^}]*)\}\s+([0-9]+)$')
+CHANNEL_LABEL = re.compile(r'(?:^|,)channel_id="([0-9]+)"(?=,|$)')
+RESULT_LABEL = re.compile(r'(?:^|,)result="(success|failed|timeout)"(?=,|$)')
+
+
+def worksheet(rows):
+    """Encode the deterministic test data as a native worksheet."""
+    output = [f'<worksheet xmlns="{SHEET}"><sheetData>']
+    for row, values in enumerate(rows, 1):
+        output.append(f'<row r="{row}">')
+        for column, value in enumerate(values):
+            coordinate = f"{chr(ord('A') + column)}{row}"
+            if isinstance(value, int):
+                output.append(f'<c r="{coordinate}"><v>{value}</v></c>')
+            else:
+                output.append(f'<c r="{coordinate}" t="inlineStr"><is><t>{escape(value)}</t></is></c>')
+        output.append("</row>")
+    output.append("</sheetData></worksheet>")
+    return "".join(output)
+
+
+def workbook(path, channel, count, *, names=None):
+    """Provide identical physical input bytes to both measurement roles."""
+    require(names is None or count == 1, "A named workload fixture needs exactly one point")
+    rows = []
+    for point in range(count):
+        device, address = divmod(point, 1000)
+        device_name, point_key = names or (f"Modbus reference {channel}/{device + 1}", f"p{channel}-{device}-{address}")
+        rows.append(
+            [
+                device_name,
+                "libmodbus",
+                device + 1,
+                f"Register {address}",
+                point_key,
+                "Telemetry",
+                "UInt16",
+                "Read",
+                "Read Holding Registers",
+                address,
+                1,
+            ]
+        )
+    write_workbook(path, rows)
+
+
+def write_workbook(path, rows):
+    """Write the normal Modbus device and point import format from registered physical coordinates."""
+    fields = ("Device Name", "Device Type", "Slave ID", "Name", "Key", "Type", "Data Type",
+              "Access Mode", "Function Code", "Address", "Quantity")
+    metadata = [
+        ["key", "value"],
+        ["driver_type", "modbus"],
+        ["boot_contract", "boot"],
+        ["entity", "device-points"],
+        ["locale", "en-US"],
+    ]
+    files = {
+        "[Content_Types].xml": f'<Types xmlns="{CONTENT}">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet2.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        "</Types>",
+        "_rels/.rels": f'<Relationships xmlns="{RELATIONS}">'
+        f'<Relationship Id="rId1" Type="{DOCUMENT}/officeDocument" Target="xl/workbook.xml"/>'
+        "</Relationships>",
+        "xl/workbook.xml": f'<workbook xmlns="{SHEET}" xmlns:r="{DOCUMENT}"><sheets>'
+        '<sheet name="Device Points" sheetId="1" r:id="rId1"/>'
+        '<sheet name="__meta__" sheetId="2" state="hidden" r:id="rId2"/>'
+        "</sheets></workbook>",
+        "xl/_rels/workbook.xml.rels": f'<Relationships xmlns="{RELATIONS}">'
+        f'<Relationship Id="rId1" Type="{DOCUMENT}/worksheet" Target="worksheets/sheet1.xml"/>'
+        f'<Relationship Id="rId2" Type="{DOCUMENT}/worksheet" Target="worksheets/sheet2.xml"/>'
+        "</Relationships>",
+        "xl/worksheets/sheet1.xml": worksheet(chain((fields,), rows)),
+        "xl/worksheets/sheet2.xml": worksheet(metadata),
+    }
+    with ZipFile(path, "x", ZIP_DEFLATED) as archive:
+        for name, original in files.items():
+            archive.writestr(ZipInfo(name), original, compress_type=ZIP_DEFLATED)
+
+
+MODBUS_IMAGE = ("ng-driver-modbus", "ng-gateway-southward/modbus", "ng_driver_modbus")
+
+
+def observed_products(events, checkout, images):
+    """Select non-test binaries from the approved Cargo manifests and library targets."""
+    products = {}
+    configurations = {}
+    for product in build_events(events):
+        if product["reason"] != "compiler-artifact" or product["profile"]["test"]:
+            continue
+        target = product["target"]["name"]
+        manifest = Path(product["manifest_path"])
+        if target == "ng-gateway-bin" and manifest == checkout / "ng-gateway-bin/Cargo.toml":
+            products["host"] = Path(product["executable"])
+            configurations["host"] = {"features": product["features"], "profile": product["profile"]}
+        elif "cdylib" in product["target"]["crate_types"]:
+            for role, (_, package, library) in images.items():
+                if target == library and manifest == checkout / package / "Cargo.toml":
+                    (products[role],) = [
+                        Path(file) for file in product["filenames"] if Path(file).suffix in {".so", ".dylib"}
+                    ]
+                    configurations[role] = {"features": product["features"], "profile": product["profile"]}
+    require(set(products) == {"host", *images}, "The Release build omitted the Gateway or a requested image")
+    return products, configurations
+
+
+def observed_build_command(images, features):
+    """Use the same Cargo profile for every requested dynamic role."""
+    return [
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "-p",
+        "ng-gateway-bin",
+        *(argument for package, _, _ in images.values() for argument in ("-p", package)),
+        *(("--features", ",".join(features)) if features else ()),
+        "--message-format=json-render-diagnostics",
+    ]
+
+
+def build(directory, checkout, environment, *, features=(OBSERVATION_FEATURE,), additional_images=None):
+    """Select and pin the host and requested dynamic images from one Cargo build."""
+    directory.mkdir()
+    build_target = Path(environment["CARGO_TARGET_DIR"])
+    events = directory / "cargo.jsonl"
+    images = {"image": MODBUS_IMAGE, **(additional_images or {})}
+    terminal = execute(observed_build_command(images, features), directory, build_target,
+                       BUILD_TIMEOUT_SECONDS, cwd=checkout,
+                       environment=environment, log_name=events.name, separate_stderr=True)
+    if terminal["state"] != "PASSED":
+        save(directory / "terminal.json", terminal)
+        excerpts = Path(terminal["stderr"]["path"]).read_text(errors="replace").splitlines()[-10:]
+        print("\n".join(excerpts), file=sys.stderr)
+    require(terminal["state"] == "PASSED", f"The observed Release build ended {terminal['state']}")
+    products, configurations = observed_products(events, checkout, images)
+    receipts, selected = {}, {}
+    for role, original in products.items():
+        require(
+            build_target / "release" in original.parents and original.resolve() == original,
+            f"Unexpected Release artifact path {original}",
+        )
+        local = directory / original.name
+        os.link(original, local)
+        receipts[role] = {"path": str(local), "sha256": digest(local)}
+        require(original.samefile(local), f"Cargo replaced its {role} output while it was being pinned")
+        selected[role] = build_selection(original, local, receipts[role])
+    save(directory / "terminal.json", {**terminal, "selected_products": selected})
+    return receipts, configurations
+
+
+def build_selection(original, pinned, receipt):
+    """Identify the original Cargo output and its privately pinned hard link."""
+    stat = pinned.stat()
+    return {**receipt, "cargo_path": str(original), "device": stat.st_dev, "inode": stat.st_ino}
+
+
+def verify_build(directory, checkout, target, features, images, products):
+    """Replay the terminal selection without rereading Cargo's mutable top-level aliases."""
+    terminal = read_receipt(directory / "terminal.json")
+    events = directory / "cargo.jsonl"
+    require(terminal["state"] == "PASSED" and type(terminal["exit_code"]) is int and terminal["exit_code"] == 0
+            and terminal["argv"] == observed_build_command(images, features)
+            and terminal["cwd"] == str(checkout) and terminal["target"] == str(target)
+            and verified_reference(terminal["log"]) == events
+            and not any(terminal[key] for key in ("environment_stop", "external_signal", "runner_error",
+                                                   "unretired_group_members_after_leader_exit")),
+            "The comparison needs this role's actual successful Cargo build")
+    verified_reference(terminal["stderr"])
+    actual, configurations = observed_products(events, checkout, images)
+    require(set(actual) == products.keys() == terminal["selected_products"].keys(),
+            "The comparison omitted a selected Cargo product")
+    for role, original in actual.items():
+        pinned = verified_reference(products[role])
+        require(target / "release" in original.parents and original.resolve() == original
+                and pinned == directory / original.name
+                and terminal["selected_products"][role] == build_selection(original, pinned, products[role]),
+                f"The comparison used a different pinned Cargo {role} output")
+    return configurations
+
+
+def collector_counts(path, channels):
+    """Read registered collection cycle counts for the exact admitted channels."""
+    expected = {(channel, state) for channel in channels for state in ("success", "failed", "timeout")}
+    result = {}
+    require(path.stat().st_size <= MAXIMUM_LOG_BYTES, f"Collector metrics exceed their size limit: {path}")
+    with path.open() as stream:
+        for line in stream:
+            if not (metric := COLLECTOR_COUNT.fullmatch(line.rstrip("\n"))):
+                continue
+            channel = CHANNEL_LABEL.search(metric[1])
+            state = RESULT_LABEL.search(metric[1])
+            if channel and state:
+                key = (int(channel[1]), state[1])
+                if key in expected:
+                    require(key not in result, f"Duplicate collection cycle series in {path}: {key}")
+                    result[key] = int(metric[2])
+    require(result.keys() == expected, f"Missing collection cycle series in {path}: {expected - result.keys()}")
+    return result
+
+
+def collector_window(output, channels):
+    """Recompute the clean collector progress corroborating an ingress trace."""
+    paths = {side: output / f"{side}.prom" for side in ("start", "end")}
+    start, end = (collector_counts(paths[side], channels) for side in paths)
+    deltas = {key: value - start[key] for key, value in end.items()}
+    require(all(count > 0 if key[1] == "success" else count == 0 for key, count in deltas.items()),
+            f"The measured collectors failed, timed out, stalled, or reset: {deltas}")
+    counts = {state: sum(deltas[channel, state] for channel in channels)
+              for state in ("success", "failed", "timeout")}
+    return {**counts, "scrapes_sha256": {side: digest(path) for side, path in paths.items()}}
+
+
+def collect(work, role, coordinates, observation):
+    """Run the actual registered workload and summarize the observed window."""
+    plan = work / f"{role}.json"
+    output = work / role
+    plan.write_text(json.dumps({"role": role, **coordinates}))
+    observed = execute(
+        ["node", str(BENCHMARK), str(plan), str(output)],
+        work, ROOT / "target", ROUND_TIMEOUT_SECONDS,
+        separate_stderr=True, log_name=f"{role}.stdout",
+        environment={**os.environ, "TMPDIR": str(work)},
+    )
+    save(work / f"{role}-terminal.json", observed)
+    if observed["state"] != "PASSED":
+        log = output / "gateway.log"
+        if log.is_file():
+            with log.open("rb") as stream:
+                stream.seek(max(0, log.stat().st_size - 32768))
+                print("\n".join(stream.read().decode(errors="replace").splitlines()[-12:]), file=sys.stderr)
+        diagnostics = Path(observed["stderr"]["path"]).read_text(errors="replace")
+        failure = next((line for line in diagnostics.splitlines()
+                        if line.startswith(("Error: ", "TypeError: ", "RangeError: "))), "")
+        raise ValueError(f"The {role} run ended {observed['state']} (exit {observed['exit_code']}). {failure}".strip())
+    return read_run(work, role, coordinates, observation)
+
+
+def read_run(work, role, coordinates, observation):
+    """Replay the original terminal and a complete aligned Modbus collection window."""
+    plan, output = work / f"{role}.json", work / role
+    observed = read_receipt(work / f"{role}-terminal.json")
+    require(observed["state"] == "PASSED" and type(observed["exit_code"]) is int and observed["exit_code"] == 0
+            and observed["argv"] == ["node", str(BENCHMARK), str(plan), str(output)]
+            and observed["cwd"] == str(ROOT) and observed["target"] == str(ROOT / "target")
+            and verified_reference(observed["log"]) == work / f"{role}.stdout"
+            and not any(observed[key] for key in ("environment_stop", "external_signal", "runner_error",
+                                                  "unretired_group_members_after_leader_exit"))
+            and read_receipt(plan) == {"role": role, **coordinates},
+            f"The {role} run lacks the original successful collection terminal")
+    verified_reference(observed["stderr"])
+    state = read_receipt(output / "report.json")
+    trace = output / "ingress.tsv"
+    dirty = coordinates.get("dirty")
+    scope = (dirty["scope"] + "_observation" if dirty else
+             "native_abi_observation" if coordinates.get("native_abi") is True else "zero_rule_observation")
+    configured_artifacts = [coordinates[key] for key in ("host", "image", "peer", "validator")] + coordinates["channels"]
+    if dirty:
+        configured_artifacts.append(dirty["image"])
+    require(
+        state["state"] == "PASSED" and state["scope"] == scope
+        and state["ingress_sha256"] == digest(trace) and state["role"] == role
+        and state["configuration_sha256"] == digest(output / "gateway.toml")
+        and state["points"] == coordinates["points"] and state["source_sha256"] == coordinates["source_sha256"]
+        and state["artifacts"] == configured_artifacts,
+        f"Invalid {role} observation output",
+    )
+    frame = ingress_samples(trace, observation)
+    require(frame["failed"] == 0, f"The {role} window includes a failed observation")
+    require(frame.get("committed_batch_ids"), f"The {role} ingress trace omitted actual batch identities")
+    require({"allocated_bytes", "coverage_checks", "coverage_dispositions", "point_key_copy_bytes"} <= frame.keys(),
+            f"The {role} ingress trace omitted actual resource counters")
+    channel_ids = {item["id"] for item in state["channels"]}
+    require(len(channel_ids) == len(coordinates["channels"]),
+            f"The {role} window does not have the registered number of distinct channels")
+    actual_topology = read_receipt(output / "sqlite-readback.json")
+    require(len(actual_topology) == len(channel_ids) and
+            {row["channel_id"] for row in actual_topology} == channel_ids
+            and sum(row["points"] for row in actual_topology) == coordinates["points"]
+            and all(row["points"] in {item["point_rows"] for item in coordinates["channels"]}
+                    and row["devices"] == row["points"] // 1000 for row in actual_topology),
+            f"The {role} workload used a different persisted physical topology")
+    collector = collector_window(output, channel_ids)
+    resources = json.loads((output / "process-resources.json").read_bytes())
+    start, end = (resources[key] for key in ("start", "end"))
+    require(int(end["monotonic_ns"]) > int(start["monotonic_ns"])
+            and end["cpu_time_ns"] >= start["cpu_time_ns"]
+            and all(snapshot[key] > 0 for snapshot in (start, end)
+                    for key in ("rss_bytes", "threads", "open_file_descriptors")),
+            f"Incomplete {role} resource observations")
+    resident = json.loads((output / "resident-owners.json").read_bytes())
+    for owner in ("native", "retained"):
+        start_owner, end_owner = (resident[key][owner] for key in ("start", "end"))
+        require(start_owner["ownerId"] == end_owner["ownerId"]
+                and start_owner["policyRevision"] == end_owner["policyRevision"]
+                and start_owner["accepting"] is end_owner["accepting"] is True,
+                f"The original {role} {owner} resource owner changed during measurement")
+    require(all(int(sample["native"]["images"]["used"]) > 0 and int(sample["native"]["bytes"]["used"]) > 0
+                and int(sample["native"]["loads"]["used"]) >= 0 and int(sample["retained"]["stagingUsedBytes"]) >= 0
+                for sample in resident.values()) and int(resident["end"]["retained"]["retained"]["used"]) > 0,
+            f"The original {role} image and retained sample charges were not observed")
+    retirement = json.loads((output / "process-retirement.json").read_bytes())
+    require(retirement["gateway"] == {"code": 0, "signal": None}
+            and len(retirement["peers"]) == len(coordinates["channels"]), f"The {role} workload has unretired owners")
+    peer_reads = []
+    for peer in retirement["peers"]:
+        raw = output / (peer["peer"] + ".jsonl")
+        require(raw.is_file() and raw.parent == output and peer["signal"] == "SIGTERM" and peer["drain"] is True,
+                "Invalid retired Modbus peer")
+        require(raw.stat().st_size <= MAXIMUM_LOG_BYTES, "Modbus peer trace exceeds its size limit")
+        with raw.open("rb") as stream:
+            first = stream.readline()
+            require(first, "Empty independent Modbus peer trace")
+            ready = json.loads(first)
+            latest = None
+            for line in stream:
+                latest = line
+        require(latest and ready["mode"] == "tcp" and ready["library"] == "3.2.0", "Missing independent Modbus trace")
+        stopped = json.loads(latest)
+        require(stopped.get("active") == 0 and stopped.get("reads", 0) > 0 and stopped.get("writes") == 0,
+                "The independent Modbus peer did not retire after real read-only traffic")
+        peer_reads.append({"reads": stopped["reads"], "trace_sha256": digest(raw)})
+    return {"state": "OBSERVED", "ingress": frame, "ingress_sha256": state["ingress_sha256"],
+            "configuration_sha256": state["configuration_sha256"],
+            "runner_seconds": observed["elapsed_seconds"], "collectors": collector,
+            "process": resources, "resident_owners": resident, "real_modbus_reads": peer_reads}
+
+
+def artifact(path):
+    path = path.resolve(strict=True)
+    return {"path": str(path), "sha256": digest(path)}
+
+
+def measure_scale(work, points, pair_count, policy, roles, peer, validator, *, replay=False):
+    """Measure the two already built roles on one registered input size."""
+    if not replay:
+        work.mkdir()
+    per_channel = 1000 if points == 1000 else 10_000
+    channels = []
+    for channel in range(1, points // per_channel + 1):
+        path = work / f"channel-{channel}.xlsx"
+        if not replay:
+            workbook(path, channel, per_channel)
+        channels.append({"channel": channel, "point_rows": per_channel, **artifact(path)})
+    observation = policy["observation"]
+    common = {
+        "points": points,
+        "period_ms": policy["workloads"]["zero_rules"]["baseline_topology"]["period_ms"],
+        "peer": peer,
+        "validator": validator,
+        "channels": channels,
+        "align_peer_start": True,
+        "runtime_storage_bytes": 512 * 1024 * 1024,
+        "observation": {key: observation[key] for key in ("warmup_seconds", "measurement_seconds")},
+    }
+    pairs = []
+    trace_digests = set()
+    for number in range(1, pair_count + 1):
+        order = list(roles) if number % 2 else list(reversed(roles))
+        folder = work / f"pair-{number}"
+        if not replay:
+            folder.mkdir()
+        measured = {}
+        for role in order:
+            try:
+                capture = read_run if replay else collect
+                result = capture(folder, role, {**common, **roles[role]}, observation)
+                digest_value = result["ingress_sha256"]
+                require(digest_value not in trace_digests, "The raw ingress trace repeated within the measured input size")
+                trace_digests.add(digest_value)
+                measured[role] = result
+            except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
+                if replay:
+                    raise
+                failure = {"state": "FAILED", "detail": str(error).replace(str(folder) + "/", "")}
+                trace = folder / role / "ingress.tsv"
+                if trace.is_file():
+                    try:
+                        failure.update(ingress=ingress_samples(trace, observation), ingress_sha256=digest(trace))
+                    except ValueError as invalid:
+                        failure["ingress_error"] = str(invalid)
+                measured[role] = failure
+        pairs.append({"pair": number, "order": order, "measured": measured})
+        if not replay and any(run["state"] != "OBSERVED" for run in measured.values()):
+            break
+    pairs_with_results = [row for row in pairs if all(run["state"] == "OBSERVED" for run in row["measured"].values())]
+    matching_pairs = []
+    for row in pairs_with_results:
+        thermal = [run["process"][edge]["thermal_state"]
+                   for run in row["measured"].values() for edge in ("start", "end")]
+        row["matching_thermal_observations"] = (len(set(thermal)) == 1 if all(thermal) else None)
+        if row["matching_thermal_observations"] is True:
+            matching_pairs.append(row)
+    summary = {}
+    comparison = {}
+    if pairs_with_results:
+        frames = {role: [row["measured"][role]["ingress"] for row in (matching_pairs or pairs_with_results)]
+                  for role in roles}
+        rates = {role: median(Fraction(run["accepted"] * 10**9, run["duration_ns"]) for run in rows)
+                 for role, rows in frames.items()}
+        latency = {role: median(Fraction(run["p99_ns"]) for run in rows) for role, rows in frames.items()}
+        require(all(value > 0 for value in (*rates.values(), *latency.values())),
+                "Zero-rule observations have no measurable throughput or ingress p99")
+        summary = {
+            role: {
+                "median_points_per_second": float(rates[role]),
+                "median_ingress_p99_ns": float(latency[role]),
+            }
+            for role in frames
+        }
+        throughput_ratio = rates["candidate"] / rates["baseline"]
+        latency_ratio = latency["candidate"] / latency["baseline"]
+        limits = policy["comparison"]
+        minimum = limits["throughput_retained_percent_minimum"]
+        target = limits["zero_rules_ingress_p99_optimization_target_percent"]
+        complete = len(matching_pairs) >= limits["minimum_pairs"]
+        comparison = {
+            "throughput_ratio": float(throughput_ratio), "ingress_p99_ratio": float(latency_ratio),
+            "ingress_p99_delta_ns": float(latency["candidate"] - latency["baseline"]),
+            "meets_minimum_throughput": throughput_ratio * 100 >= minimum if complete else None,
+            "meets_ingress_p99_target": latency_ratio * 100 <= target if complete else None,
+        }
+    return {
+        "points": points,
+        "workbook_sha256": [row["sha256"] for row in channels],
+        "pairs": pairs,
+        "pair_medians": summary,
+        "observed_pairs": len(pairs_with_results),
+        "thermally_matched_pairs": len(matching_pairs),
+        "comparison": comparison,
+    }
+
+
+def release_profile(checkout):
+    """Normalize Cargo's equivalent boolean and named Release settings."""
+    profile = tomllib.loads((checkout / "Cargo.toml").read_text())["profile"]["release"]
+    for name, enabled in (("lto", "fat"), ("strip", "symbols")):
+        if profile.get(name) is True:
+            profile[name] = enabled
+    return profile
+
+
+def observer_inputs(policy):
+    """Bind the aligned physical observer, compiler and fixture used by all registered scales."""
+    return input_paths() | {
+        Path(__file__).resolve(), BENCHMARK, REGISTRY, BENCHMARK.with_name("ingress.py"),
+        BENCHMARK.with_name("stage_observer.py"), PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",
+        ROOT / policy["baseline_reference"]["observer_sources"][SCOPE],
+        zero_rule_repair_patch(policy),
+    }
+
+
+def registered_scales(policy):
+    limits = policy["comparison"]
+    check_zero_rule_limits(limits)
+    require(limits["execution_order"] == ["baseline,candidate", "candidate,baseline"]
+            and limits["keep_failed_pairs"] is True, "Invalid zero-rule pair order or failure retention policy")
+    fixture = policy["workloads"][SCOPE]
+    requested = (fixture["baseline_topology"]["points"], *fixture["additional_load_points"])
+    require(requested == SCALES, "The requested Modbus sizes differ from the approved workload")
+    return requested
+
+
+def baseline_role(policy, points):
+    """Use the cancellation repair only for the registered affected scale."""
+    repair = policy["baseline_reference"]["zero_rules_cancellation_repair"]
+    return "baseline-repaired" if points in repair["points"] else "baseline"
+
+
+def summary(index, policy, scales):
+    """Summarize exactly the original P00 and current compiled roles and each scaled run."""
+    limits = policy["comparison"]
+    acceptable = [scale for scale in scales if scale["comparison"].get("meets_minimum_throughput") is True]
+    return {
+        "scope": SCOPE, "baseline_commit": index["baseline_commit"],
+        "baseline_source_sha256": index["baseline_git_source_sha256"],
+        "candidate_source_sha256": index["source_sha256"]["candidate"],
+        "compiler": index["compiler"], "machine": index["machine"], "profile": policy["host_profile"],
+        "features": [OBSERVATION_FEATURE], "scales": scales,
+        "peer_sha256": index["peer"]["sha256"], "validator_sha256": index["validator"]["sha256"],
+        "cargo_events_sha256": index["cargo_events_sha256"],
+        "roles": {name: {"source_sha256": index["source_sha256"][name],
+                         **{key + "_sha256": role[key]["sha256"] for key in ("host", "image")}}
+                  for name, role in index["products"].items()},
+        "formal_pairs": sum(scale["thermally_matched_pairs"] for scale in acceptable),
+        "complete": (tuple(scale["points"] for scale in scales) == registered_scales(policy)
+                     and len(acceptable) == len(scales)
+                     and all(scale["thermally_matched_pairs"] >= limits["minimum_pairs"] for scale in scales)),
+    }
+
+
+def compare_scales(work, policy, index, *, replay):
+    scales = []
+    for points in index["scales"]:
+        baseline = baseline_role(policy, points)
+        actual = {"baseline": baseline, "candidate": "candidate"}
+        roles = {role: {**index["products"][name], "source_sha256": index["source_sha256"][name]}
+                 for role, name in actual.items()}
+        scale = measure_scale(work / f"points-{points}", points, index["pairs"], policy, roles,
+                              index["peer"], index["validator"], replay=replay)
+        scales.append({**scale, "baseline_role": baseline, "baseline_observed_source_sha256": roles["baseline"]["source_sha256"]})
+    traces = [run["ingress_sha256"] for scope in scales for pair in scope["pairs"]
+              for run in pair["measured"].values() if run["state"] == "OBSERVED"]
+    require(len(traces) == len(set(traces)), "Zero-rule comparison reused an original ingress trace")
+    return scales
+
+
+def check_profiles(baseline, candidate, policy):
+    require(baseline == candidate and candidate["host"]["features"] == ["phase01-observation"]
+            and not candidate["image"]["features"]
+            and all(row["profile"]["opt_level"] == policy["host_profile"]["opt_level"] for row in candidate.values()),
+            "Zero-rule roles used a different Release profile or unregistered observation feature")
+
+
+def verify_zero_rules(receipt, policy, sources, *, points=None):
+    """Independently replay all original scaled runs and their actual Release builds."""
+    work = inside(receipt.parent / DIRECTORY)
+    index = read_receipt(receipt)
+    registered = registered_scales(policy)
+    expected = list(registered) if points is None else [points]
+    require(set(expected) <= set(registered) and index["schema_version"] == 2 and index["scales"] == expected
+            and type(index["pairs"]) is int and index["pairs"] >= policy["comparison"]["minimum_pairs"]
+            and index["machine"] == platform.machine() and index["compiler"] == toolchain(),
+            "Zero-rule comparison lacks all registered scales, pairs, machine or toolchain")
+    local = index["inputs_sha256"]
+    require({path.relative_to(ROOT).as_posix() for path in observer_inputs(policy)} <= local.keys()
+            and set(local) <= sources.keys() and all(sources[path] == value for path, value in local.items())
+            and source_identity(local) == index["source_sha256"]["candidate"],
+            "The measured source differs from the current zero-rule workload")
+    baselines = {baseline_role(policy, points) for points in index["scales"]}
+    roles = baselines | {"candidate"}
+    require(index["products"].keys() == index["source_sha256"].keys() == roles,
+            "The zero-rule comparison omitted a registered Release role")
+    observer = policy["baseline_reference"]["observer_sources"][SCOPE]
+    for name in ("peer", "validator"):
+        verified_reference(index[name])
+    configs = {}
+    for role, products in index["products"].items():
+        if role in baselines:
+            source, target = work / role, work / "baseline-target"
+            commit, frozen, _, overlay = baseline_sources(policy, SCOPE, cancellation_repair=role == "baseline-repaired")
+            staged = {**frozen, **overlay}
+            require(commit == index["baseline_commit"]
+                    and source_identity(frozen) == index["baseline_git_source_sha256"]
+                    and source_identity(staged) == index["source_sha256"][role]
+                    and staged[observer] == local[observer]
+                    and all(digest(source / path) == value for path, value in staged.items()),
+                    "The approved zero-rule Git baseline or its registered overlay differs")
+        else:
+            source, target = ROOT, ROOT / "target"
+        configs[role] = verify_build(work / f"{role}-build", source, target, (OBSERVATION_FEATURE,),
+                                     {"image": MODBUS_IMAGE}, products)
+    for role in baselines:
+        check_profiles(configs[role], configs["candidate"], policy)
+    require(index["cargo_events_sha256"] == {
+        role: digest(work / f"{role}-build" / "cargo.jsonl") for role in configs
+    }, "The actual zero-rule Cargo events changed")
+    return summary(index, policy, compare_scales(work, policy, index, replay=True))
+
+
+def paired_observations(work, policy, modbus_peer, validator, points, pair_count):
+    """Build and measure using the current workspace and the approved Git baseline."""
+    registered = registered_scales(policy)
+    selected = registered if points is None else (points,)
+    require(set(selected) <= set(registered) and pair_count > 0, "Invalid zero-rule comparison selection")
+    require(all(path.is_file() and os.access(path, os.X_OK) for path in (modbus_peer, validator)),
+            "Zero-rule comparison needs the independent Modbus peer and XML validator")
+    work.mkdir(exist_ok=True)
+    required = observer_inputs(policy)
+    sources = workspace_inputs(work / "source-before", required)
+    profile = release_profile(ROOT)
+    require(policy["host_profile"]["cargo_profile"] == "release"
+            and all(profile.get(key.replace("_", "-")) == value for key, value in policy["host_profile"].items()
+                    if key != "cargo_profile"), "The current build differs from the registered Release profile")
+    compiler = subprocess.check_output(
+        ["rustup", "show", "active-toolchain"], cwd=ROOT, text=True, timeout=15
+    ).split()[0]
+    environment = dict(os.environ, RUSTUP_TOOLCHAIN=compiler, CARGO_TARGET_DIR=str(ROOT / "target"))
+    environment.pop("CARGO_BUILD_BUILD_DIR", None)
+    environment.setdefault("CARGO_BUILD_JOBS", "2")
+    products, source_digests, baseline_configs = {}, {}, {}
+    baseline_environment = {**environment, "CARGO_TARGET_DIR": str(work / "baseline-target")}
+    for role in sorted({baseline_role(policy, count) for count in selected}):
+        checkout = work / role
+        reference, frozen, staged, _, _ = stage_baseline(
+            checkout, policy, SCOPE, cancellation_repair=role == "baseline-repaired",
+        )
+        require(release_profile(checkout) == profile and frozen["rust-toolchain.toml"] == sources["rust-toolchain.toml"],
+                "The baseline and current builds must share the registered Release profile and compiler")
+        products[role], baseline_configs[role] = build(work / f"{role}-build", checkout, baseline_environment)
+        source_digests[role] = source_identity(staged)
+    candidate, current = build(work / "candidate-build", ROOT, environment)
+    for config in baseline_configs.values():
+        check_profiles(config, current, policy)
+    products["candidate"] = candidate
+    source_digests["candidate"] = source_identity(sources)
+    index = {
+        "schema_version": 2, **reference, "scales": list(selected), "pairs": pair_count,
+        "baseline_git_source_sha256": source_identity(frozen), "inputs_sha256": sources, "source_sha256": source_digests,
+        "compiler": toolchain(), "machine": platform.machine(),
+        "peer": artifact(modbus_peer), "validator": artifact(validator),
+        "products": products,
+        "cargo_events_sha256": {role: digest(work / f"{role}-build" / "cargo.jsonl") for role in products},
+    }
+    scales = compare_scales(work, policy, index, replay=False)
+    require(sources == workspace_inputs(work / "source-after", required),
+            "The main source or registered zero-rule fixture changed during measurement")
+    save(work / RECEIPT, index)
+    return summary(index, policy, scales)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--modbus-peer", type=Path, required=True)
+    parser.add_argument("--validator", type=Path, required=True)
+    parser.add_argument("--points", choices=("all", *(str(points) for points in SCALES)), default="1000")
+    parser.add_argument("--pairs", type=int, default=1)
+    args = parser.parse_args()
+    if args.pairs < 1:
+        parser.error("The number of alternating pairs must be positive")
+    try:
+        policy = json.loads(REGISTRY.read_bytes())
+        points = None if args.points == "all" else int(args.points)
+        with TemporaryDirectory(prefix="phase01-zero-rules-", dir=ROOT / "target") as directory:
+            result = paired_observations(Path(directory), policy, args.modbus_peer, args.validator, points, args.pairs)
+        scales = result["scales"]
+        if points is not None:
+            result.update(result.pop("scales")[0])
+        print(json.dumps(result))
+        if any(run["state"] != "OBSERVED" for scope in scales for pair in scope["pairs"]
+               for run in pair["measured"].values()):
+            parser.exit(1, "At least one zero-rule comparison did not reach its observed terminal state.\n")
+        if any(scope["comparison"].get("meets_minimum_throughput") is False for scope in scales):
+            parser.exit(1, "At least one zero-rule input size is below the minimum throughput retention.\n")
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"Zero-rule comparison failed: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

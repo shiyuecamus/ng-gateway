@@ -9,16 +9,15 @@ use super::{
     },
 };
 use bytes::Bytes;
-use ng_gateway_runtime::{
+use ng_gateway_models::sample::PointSample;
+use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
-};
-use ng_gateway_sdk::{
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
     error::{NorthwardError, NorthwardResult},
     northward::{supervised::NorthwardHandle, types::TargetType, NorthwardData},
-    sample::PointSample,
 };
+
 use std::{
     collections::VecDeque,
     fmt::{self, Write as _},
@@ -482,8 +481,8 @@ mod tests {
     use super::*;
     use crate::config::{CommunicationConfig, ConnectionConfig};
     use chrono::{DateTime, Duration};
-    use ng_gateway_runtime::admission::ByteBudget;
-    use ng_gateway_sdk::{sample::Freshness, value::NGValue};
+    use ng_gateway_models::{sample::Freshness, value::NGValue};
+    use ng_gateway_sdk::admission::ByteBudget;
 
     /// Real ThingsBoard framing derives every group timestamp from its retained sample evidence.
     #[tokio::test]

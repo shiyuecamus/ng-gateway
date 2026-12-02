@@ -305,7 +305,7 @@ fn symbolic_setting_group_counts_stay_unknown_and_malformed_references_fail_clos
 /// Measure compiler cost and policy refusal separately; this is not a runtime or target-device capacity claim.
 #[test]
 #[ignore = "explicit SCL compile capacity evidence"]
-fn symbolic_count_compile_capacity_curve() -> Result<(), Box<dyn std::error::Error>> {
+fn symbolic_count_capacity_curve() -> Result<(), Box<dyn std::error::Error>> {
     let base = include_str!("fixtures/scl/symbolic.scd");
     let start = base
         .find("          <LN lnClass=\"GGIO\"")

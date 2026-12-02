@@ -15,17 +15,14 @@ use ng_gateway_sdk::{
     southward::{
         concurrency::CollectorConcurrencyProfile,
         model::SouthwardInitContext,
-        transport::{
-            connect_serial_metered,
-            tcp::{Connector as TcpConnector, Endpoint},
-            SerialConnectConfig, SouthwardTransportMeter,
-        },
+        transport::{connect_serial_metered, SerialConnectConfig, SouthwardTransportMeter},
     },
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
     },
 };
+use ng_gateway_southward_transport::tcp::{Connector as TcpConnector, Endpoint};
 use std::{
     sync::Arc,
     time::{Duration, Instant},

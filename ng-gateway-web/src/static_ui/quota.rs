@@ -1,7 +1,7 @@
 //! Readback of the original UI budget and accepted resource metadata.
 
 use super::{preparation::UiControl, response_quota::ResponseQuota};
-use ng_gateway_models::domain::resource_quota::{
+use ng_gateway_domain::domain::resource_quota::{
     web_ui_preparation::{WebUiPreparationQuotaSnapshot, WebUiQuotaSource},
     web_ui_response::WebUiResponseQuotaSnapshot,
     QuotaAmount, QuotaUsage,
@@ -79,15 +79,6 @@ impl UiQuota {
     }
 }
 
-fn usage(used: u64, limit: u64, peak: u64) -> QuotaUsage {
-    QuotaUsage {
-        limit: QuotaAmount(limit),
-        used: QuotaAmount(used),
-        peak: QuotaAmount(peak.max(used)),
-        available: QuotaAmount(limit.saturating_sub(used)),
-    }
-}
-
 impl WebUiQuotaSource for UiControl {
     fn sample_ui_preparation(&self) -> Option<WebUiPreparationQuotaSnapshot> {
         let prepared = self.quota.prepared.get()?;
@@ -101,20 +92,20 @@ impl WebUiQuotaSource for UiControl {
             accepting: !self.cancellation.is_cancelled(),
             source_mode: self.settings.web.ui.mode,
             tree_id: prepared.tree.to_string(),
-            files: usage(
-                prepared.files as u64,
-                limits.max_files as u64,
-                prepared.files as u64,
+            files: QuotaUsage::new(
+                limits.max_files.into(),
+                prepared.files.into(),
+                prepared.files.into(),
             ),
-            content_bytes: usage(
-                prepared.inputs.content_bytes,
-                limits.max_content_bytes,
-                prepared.inputs.content_bytes,
+            content_bytes: QuotaUsage::new(
+                QuotaAmount(limits.max_content_bytes),
+                QuotaAmount(prepared.inputs.content_bytes),
+                QuotaAmount(prepared.inputs.content_bytes),
             ),
-            retained_bytes: usage(
-                retained as u64,
-                self.budget.limit() as u64,
-                self.quota.retained_peak() as u64,
+            retained_bytes: QuotaUsage::new(
+                self.budget.limit().into(),
+                retained.into(),
+                self.quota.retained_peak().max(retained).into(),
             ),
             max_asset_bytes: QuotaAmount(limits.max_asset_bytes),
             max_manifest_bytes: limits.max_manifest_bytes.into(),

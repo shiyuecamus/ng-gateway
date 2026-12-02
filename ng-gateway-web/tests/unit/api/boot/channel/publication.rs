@@ -3,24 +3,18 @@
 //! Include as a child module of `channel_page_tests`. The fixture uses the real
 //! boot constraints and catalog APIs; it does not qualify route authorization.
 
-use super::fixture::{params, web_owner, Fixture, OwnedSystem, TestResult};
-use super::{load_page, page_data, RuntimeState};
-use chrono::Utc;
-use ng_gateway_error::{storage::StorageError, web::WebError};
-use ng_gateway_models::{
-    domain::{
-        common::SortOrder,
-        engineering::{AssetInfo, AssetSource, XmlEncoding},
-        engineering_publication::EngineeringPublicationRecord,
-    },
-    settings::{EngineeringPublicationQuotaLimits, EngineeringSettings},
+use super::{
+    fixture::{params, web_owner, Fixture, OwnedSystem, TestResult},
+    load_page, page_data, RuntimeState,
 };
-use ng_gateway_repository::{
-    channel_configuration::ChannelConfigurationRepository,
-    engineering_asset::EngineeringAssetRepository,
-    engineering_publication::{EngineeringPublicationRepository, PublicationInsert},
+use crate::response::error::WebError;
+use chrono::Utc;
+use ng_gateway_domain::{
+    domain::{common::SortOrder, engineering_publication::EngineeringPublicationRecord},
+    settings::EngineeringSettings,
 };
 use ng_gateway_sdk::engineering::AssetDigest;
+use ng_gateway_test_support::sqlite::database_cause;
 use sea_orm::{
     sqlx, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
 };
@@ -42,32 +36,37 @@ async fn publish(
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
-    let transaction = db.begin().await?;
-    let inserted = EngineeringPublicationRepository::insert(
-        &transaction,
-        &record,
-        "{}",
-        None,
-        &[],
-        &EngineeringPublicationQuotaLimits::from(&EngineeringSettings::default()),
-    )
-    .await?;
-    assert_eq!(inserted, PublicationInsert::Inserted);
-    transaction.commit().await?;
-    Ok(())
+    seed_publication(db, &record, record.created_at.into()).await
 }
 
 /// The boot schema accepts deterministic Julian-day text, whereas SQLx's
 /// chrono decoder only accepts RFC3339/the enumerated year-month-day formats.
-/// Insert a fresh immutable row; do not UPDATE or disable any publication guard.
 async fn insert_sqlite_valid_but_undecodable_date(
     db: &DatabaseConnection,
     channel_id: i32,
     source_digest: AssetDigest,
 ) -> TestResult {
+    let record = EngineeringPublicationRecord {
+        channel_id,
+        desired_revision: "1".into(),
+        base_revision: None,
+        source_digest,
+        preview_digest: AssetDigest::from([4; 32]),
+        published_by: "user:1".into(),
+        created_at: Utc::now(),
+    };
+    seed_publication(db, &record, "2451544.5".into()).await
+}
+
+/// Prepare real persisted reader fixtures without exposing the writer's helper.
+async fn seed_publication(
+    db: &DatabaseConnection,
+    record: &EngineeringPublicationRecord,
+    created_at: sea_orm::Value,
+) -> TestResult {
     let request_json = "{}";
     let contract_json = "null";
-    let published_by = "user:1";
+    let published_by = record.published_by.as_str();
     // Exactly the existing insert() charge with no contract documents/dependencies.
     let charged = request_json
         .len()
@@ -95,16 +94,16 @@ async fn insert_sqlite_valid_but_undecodable_date(
             DatabaseBackend::Sqlite,
             "INSERT INTO engineering_publication(channel_id,desired_revision,base_revision,source_digest,preview_digest,published_by,request_json,contract_json,charged_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             vec![
-                channel_id.into(),
-                1_i64.into(),
-                Option::<i64>::None.into(),
-                source_digest.to_string().into(),
-                AssetDigest::from([4; 32]).to_string().into(),
+                record.channel_id.into(),
+                record.desired_revision.parse::<i64>()?.into(),
+                record.base_revision.as_deref().map(str::parse::<i64>).transpose()?.into(),
+                record.source_digest.to_string().into(),
+                record.preview_digest.to_string().into(),
                 published_by.into(),
                 request_json.into(),
                 contract_json.into(),
                 charged.into(),
-                "2451544.5".into(),
+                created_at,
             ],
         ))
         .await?;
@@ -122,25 +121,12 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
         .seed_channel(1, "publication first", "{}", "{}", None, 0)
         .await?;
     let source_digest = AssetDigest::from([2; 32]);
-    EngineeringAssetRepository::insert(
-        &fixture.db,
-        &AssetInfo {
-            digest: source_digest,
-            size_bytes: 1,
-            source: AssetSource::Scl {
-                profile: "2007B4".into(),
-                encoding: XmlEncoding::Utf8,
-            },
-            imported_by: "user:1".into(),
-            created_at: Utc::now(),
-        },
-    )
-    .await?;
+    fixture.seed_reference(source_digest).await?;
     publish(&fixture.db, 1, 1, None, source_digest).await?;
     let owner = web_owner()?;
     let runtime = RuntimeState::new(1, "installed-fixture");
     let reply = load_page(
-        &fixture.db,
+        &fixture,
         params(1, 10, None, None, Some("id"), Some(SortOrder::Asc)),
         &owner,
         &runtime,
@@ -161,12 +147,16 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
     assert_eq!(configuration.desired_revision, "1");
     assert_eq!(publication.desired_revision, "1");
     assert_eq!(publication.base_revision, None);
-    assert_eq!(publication.source_digest, source_digest);
+    assert_eq!(publication.source_digest.0, <[u8; 32]>::from(source_digest));
     drop(reply);
 
-    ChannelConfigurationRepository::advance(&fixture.db, 1, 1).await?;
+    let updated = fixture.db.execute_raw(ng_gateway_test_support::sqlite_rows::statement(
+        "UPDATE channel_configuration SET desired_revision=2,state='pending',last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE channel_id=1 AND desired_revision=1",
+        [],
+    )).await?;
+    assert_eq!(updated.rows_affected(), 1);
     let reply = load_page(
-        &fixture.db,
+        &fixture,
         params(1, 10, None, None, Some("id"), Some(SortOrder::Asc)),
         &owner,
         &runtime,
@@ -195,7 +185,7 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
         .await?;
     publish(&fixture.db, 1, i64::MAX, Some(i64::MAX - 1), source_digest).await?;
     let reply = load_page(
-        &fixture.db,
+        &fixture,
         params(1, 10, None, None, Some("id"), Some(SortOrder::Asc)),
         &owner,
         &runtime,
@@ -222,15 +212,15 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
     );
     let wire = serde_json::to_value(page_data(&reply)?)?;
     assert_eq!(
-        wire["records"][0]["configuration"]["desiredRevision"],
+        wire["records"][0]["configuration"]["desired_revision"],
         i64::MAX.to_string()
     );
     assert_eq!(
-        wire["records"][0]["engineeringPublication"]["desiredRevision"],
+        wire["records"][0]["engineering_publication"]["desired_revision"],
         i64::MAX.to_string()
     );
     assert_eq!(
-        wire["records"][0]["engineeringPublication"]["baseRevision"],
+        wire["records"][0]["engineering_publication"]["base_revision"],
         (i64::MAX - 1).to_string()
     );
     drop(reply);
@@ -242,7 +232,8 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
     sqlx::query("DELETE FROM channel_configuration WHERE channel_id=1")
         .execute(fixture.db.get_sqlite_connection_pool())
         .await?;
-    let oracle = EngineeringPublicationRepository::list_current(&fixture.db, &[1, 2])
+    let oracle = fixture
+        .publication_timestamp(2)
         .await
         .expect_err("the existing publication reader must reject the stored chrono value");
     let expected = oracle.to_string();
@@ -251,7 +242,7 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
         "unexpected oracle error: {expected}"
     );
     let actual = load_page(
-        &fixture.db,
+        &fixture,
         params(1, 10, None, None, Some("id"), Some(SortOrder::Asc)),
         &owner,
         &runtime,
@@ -259,14 +250,17 @@ async fn publication_revision_matching_decimal_and_error_order_remain_exact() ->
     )
     .await;
     match actual {
-        Err(WebError::StorageError(StorageError::DBError(DbErr::Custom(message)))) => {
-            assert_eq!(message, expected);
-        }
         Err(error) => {
-            return Err(io::Error::other(format!(
-                "publication corruption lost its original precedence/category: {error}"
-            ))
-            .into())
+            let WebError::StorageError(cause) = &error else {
+                return Err(error.into());
+            };
+            let Some(DbErr::Custom(message)) = database_cause(cause) else {
+                return Err(io::Error::other(format!(
+                    "publication corruption lost its original precedence/category: {error}"
+                ))
+                .into());
+            };
+            assert_eq!(message, &expected);
         }
         Ok(reply) => {
             drop(reply);

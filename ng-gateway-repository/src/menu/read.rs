@@ -1,8 +1,12 @@
 //! Complete menu projections, with owned query text and native argument receipts.
 
+use crate::persistence::integer_enum::MenuType;
 use futures_util::StreamExt;
-use ng_gateway_error::storage::StorageError;
-use ng_gateway_models::enums::{common::Status, menu::MenuType};
+use ng_gateway_domain::{
+    enums::common::Status,
+    error::storage::StorageError,
+    ports::menu::{MenuFields, MenuReadError, MenuRows},
+};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
@@ -20,47 +24,32 @@ use std::mem::size_of;
 
 const SELECT: &str = "SELECT id,parent_id,name,type,path,component,sort,title,icon,affix_tab,keep_alive,hide_in_menu,hide_children_in_menu FROM menu";
 
-/// Keep original storage failures separate from receiving admission refusals.
-#[derive(Debug, thiserror::Error)]
-pub enum ReadError {
-    /// Original query, acquisition or native field failure.
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    /// The original byte domain or a fallible backing allocation refused growth.
-    #[error("menu receiving capacity exhausted")]
-    Capacity,
+fn storage(error: DbErr) -> MenuReadError {
+    MenuReadError::Storage(StorageError::database(error))
 }
 
-impl From<DbErr> for ReadError {
-    fn from(error: DbErr) -> Self {
-        Self::Storage(error.into())
-    }
+fn database(error: sqlx::Error) -> MenuReadError {
+    storage(DbErr::Query(RuntimeErr::SqlxError(error.into())))
 }
 
-fn database(error: sqlx::Error) -> ReadError {
-    DbErr::Query(RuntimeErr::SqlxError(error.into())).into()
-}
-
-fn acquire(error: sqlx::Error) -> ReadError {
-    match error {
+fn acquire(error: sqlx::Error) -> MenuReadError {
+    storage(match error {
         sqlx::Error::PoolTimedOut => DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
         sqlx::Error::PoolClosed => DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed),
         other => DbErr::Conn(RuntimeErr::SqlxError(other.into())),
-    }
-    .into()
-}
-
-fn native(row: &QueryResult) -> Result<&SqliteRow, ReadError> {
-    row.try_as_sqlite_row().ok_or_else(|| {
-        DbErr::BackendNotSupported {
-            db: "non-SQLite",
-            ctx: "menu receiving snapshot",
-        }
-        .into()
     })
 }
 
-fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, ReadError> {
+fn native(row: &QueryResult) -> Result<&SqliteRow, MenuReadError> {
+    row.try_as_sqlite_row().ok_or_else(|| {
+        storage(DbErr::BackendNotSupported {
+            db: "non-SQLite",
+            ctx: "menu receiving snapshot",
+        })
+    })
+}
+
+fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, MenuReadError> {
     let row = native(row)?;
     let raw = row.try_get_raw(column).map_err(database)?;
     if !raw.is_null() && !<Option<String> as Type<Sqlite>>::compatible(&raw.type_info()) {
@@ -72,83 +61,48 @@ fn text<'a>(row: &'a QueryResult, column: &str) -> Result<Option<&'a str>, ReadE
     row.try_get_unchecked(column).map_err(database)
 }
 
-fn deferred<T: TryGetable>(row: &QueryResult, column: &str) -> Result<Option<T>, ReadError> {
+fn deferred<T: TryGetable>(row: &QueryResult, column: &str) -> Result<Option<T>, MenuReadError> {
     match row.try_get_nullable("", column) {
         Ok(value) => Ok(Some(value)),
         Err(TryGetError::Null(_)) => Ok(None),
-        Err(TryGetError::DbErr(error)) => Err(error.into()),
+        Err(TryGetError::DbErr(error)) => Err(storage(error)),
     }
 }
 
-fn required<T>(value: Option<T>, column: &str) -> Result<T, ReadError> {
-    value.ok_or_else(|| DbErr::from(TryGetError::Null(format!("{column:?}"))).into())
+fn required<T>(value: Option<T>, column: &str) -> Result<T, MenuReadError> {
+    value.ok_or_else(|| storage(DbErr::from(TryGetError::Null(format!("{column:?}")))))
 }
 
-/// Original menu fields resolved only after all native decoding attempts succeed.
-pub struct MenuFields<'a> {
-    /// Menu identity.
-    pub id: i32,
-    /// Original parent identity; no authorization ancestor is fabricated.
-    pub parent_id: i32,
-    /// Borrowed required name.
-    pub name: &'a str,
-    /// Original menu type decoder result.
-    pub r#type: MenuType,
-    /// Original nullable path.
-    pub path: Option<&'a str>,
-    /// Original nullable component.
-    pub component: Option<&'a str>,
-    /// Original nullable sort value.
-    pub sort: Option<i32>,
-    /// Original nullable title.
-    pub title: Option<&'a str>,
-    /// Original nullable icon.
-    pub icon: Option<&'a str>,
-    /// Original required fixed-tab flag.
-    pub affix_tab: bool,
-    /// Original required keep-alive flag.
-    pub keep_alive: bool,
-    /// Original required hidden-menu flag.
-    pub hide_in_menu: bool,
-    /// Original required hidden-children flag.
-    pub hide_children_in_menu: bool,
-}
-
-/// Borrow a selected native row without exposing SQLx to Web.
-pub struct MenuRow<'a>(&'a QueryResult);
-
-impl MenuRow<'_> {
-    /// Preserve DerivePartialModel's DbErr-first and deferred-NULL field order.
-    pub fn fields(&self) -> Result<MenuFields<'_>, ReadError> {
-        let id = deferred(self.0, "id")?;
-        let parent_id = deferred(self.0, "parent_id")?;
-        let name = text(self.0, "name")?;
-        let kind = deferred(self.0, "type")?;
-        let path = text(self.0, "path")?;
-        let component = text(self.0, "component")?;
-        let sort = deferred(self.0, "sort")?;
-        let title = text(self.0, "title")?;
-        let icon = text(self.0, "icon")?;
-        let affix_tab = deferred(self.0, "affix_tab")?;
-        let keep_alive = deferred(self.0, "keep_alive")?;
-        let hide_in_menu = deferred(self.0, "hide_in_menu")?;
-        let hide_children_in_menu = deferred(self.0, "hide_children_in_menu")?;
-        Ok(MenuFields {
-            id: required(id, "id")?,
-            parent_id: required(parent_id, "parent_id")?,
-            name: required(name, "name")?,
-            r#type: required(kind, "type")?,
-            path,
-            component,
-            sort,
-            title,
-            icon,
-            affix_tab: required(affix_tab, "affix_tab")?,
-            keep_alive: required(keep_alive, "keep_alive")?,
-            hide_in_menu: required(hide_in_menu, "hide_in_menu")?,
-            hide_children_in_menu: required(hide_children_in_menu, "hide_children_in_menu")?,
-        })
-    }
+/// Preserve DerivePartialModel's DbErr-first and deferred-NULL field order.
+fn fields(row: &QueryResult) -> Result<MenuFields<'_>, MenuReadError> {
+    let id = deferred(row, "id")?;
+    let parent_id = deferred(row, "parent_id")?;
+    let name = text(row, "name")?;
+    let kind = deferred::<MenuType>(row, "type")?;
+    let path = text(row, "path")?;
+    let component = text(row, "component")?;
+    let sort = deferred(row, "sort")?;
+    let title = text(row, "title")?;
+    let icon = text(row, "icon")?;
+    let affix_tab = deferred(row, "affix_tab")?;
+    let keep_alive = deferred(row, "keep_alive")?;
+    let hide_in_menu = deferred(row, "hide_in_menu")?;
+    let hide_children_in_menu = deferred(row, "hide_children_in_menu")?;
+    Ok(MenuFields {
+        id: required(id, "id")?,
+        parent_id: required(parent_id, "parent_id")?,
+        name: required(name, "name")?,
+        r#type: required(kind, "type")?.into(),
+        path,
+        component,
+        sort,
+        title,
+        icon,
+        affix_tab: required(affix_tab, "affix_tab")?,
+        keep_alive: required(keep_alive, "keep_alive")?,
+        hide_in_menu: required(hide_in_menu, "hide_in_menu")?,
+        hide_children_in_menu: required(hide_children_in_menu, "hide_children_in_menu")?,
+    })
 }
 
 /// One application-owned SQL String retires before its exact backing receipt.
@@ -158,13 +112,13 @@ struct MenuSql {
 }
 
 impl MenuSql {
-    fn new(original: &ByteBudget, bytes: usize) -> Result<Self, ReadError> {
-        let credit = original.reserve(bytes).ok_or(ReadError::Capacity)?;
+    fn new(original: &ByteBudget, bytes: usize) -> Result<Self, MenuReadError> {
+        let credit = original.reserve(bytes).ok_or(MenuReadError::Capacity)?;
         let mut text = String::new();
         text.try_reserve_exact(bytes)
-            .map_err(|_| ReadError::Capacity)?;
+            .map_err(|_| MenuReadError::Capacity)?;
         if text.capacity() != bytes {
-            return Err(ReadError::Capacity);
+            return Err(MenuReadError::Capacity);
         }
         Ok(Self {
             text,
@@ -174,24 +128,24 @@ impl MenuSql {
 }
 
 /// The two real menu read queries own native rows until full receiving finishes.
-pub struct MenuSnapshot {
+pub(super) struct MenuSnapshot {
     rows: Buffer<QueryResult>,
 }
 
 impl MenuSnapshot {
     /// Preserve enabled/status selection and sort ASC without adding an id tie.
-    pub async fn with_status(
+    pub(super) async fn with_status(
         db: DatabaseConnection,
         status: Status,
         receiving: &Shared<DataLease>,
-    ) -> Result<Self, ReadError> {
+    ) -> Result<Self, MenuReadError> {
         Self::sqlite(&db)?;
         let original = receiving.budget();
         let owner = Self::argument_owner(original, 1)?;
         let mut arguments = SqliteArguments::default();
         arguments
             .retain_data(&owner)
-            .map_err(|_| ReadError::Capacity)?;
+            .map_err(|_| MenuReadError::Capacity)?;
         arguments
             .add(status as i16)
             .map_err(sqlx::Error::Encode)
@@ -200,7 +154,7 @@ impl MenuSnapshot {
         let size = SELECT
             .len()
             .checked_add(SUFFIX.len())
-            .ok_or(ReadError::Capacity)?;
+            .ok_or(MenuReadError::Capacity)?;
         let mut sql = MenuSql::new(original, size)?;
         sql.text.push_str(SELECT);
         sql.text.push_str(SUFFIX);
@@ -208,20 +162,20 @@ impl MenuSnapshot {
     }
 
     /// Preserve the original role-to-menu IN selection, including empty-id queries.
-    pub async fn assigned(
+    pub(super) async fn assigned(
         db: DatabaseConnection,
         roles: &[i32],
         status: Status,
         receiving: &Shared<DataLease>,
-    ) -> Result<Self, ReadError> {
+    ) -> Result<Self, MenuReadError> {
         Self::sqlite(&db)?;
         let original = receiving.budget();
-        let count = roles.len().checked_add(1).ok_or(ReadError::Capacity)?;
+        let count = roles.len().checked_add(1).ok_or(MenuReadError::Capacity)?;
         let owner = Self::argument_owner(original, count)?;
         let mut arguments = SqliteArguments::default();
         arguments
             .retain_data(&owner)
-            .map_err(|_| ReadError::Capacity)?;
+            .map_err(|_| MenuReadError::Capacity)?;
         arguments.reserve(count, 0);
         const WHERE: &str = " WHERE id IN (SELECT to_id FROM relation WHERE ";
         const SUFFIX: &str =
@@ -234,14 +188,14 @@ impl MenuSnapshot {
                 .checked_mul(2)
                 .and_then(|bytes| bytes.checked_sub(1))
                 .and_then(|bytes| bytes.checked_add("from_id IN (".len() + 1))
-                .ok_or(ReadError::Capacity)?
+                .ok_or(MenuReadError::Capacity)?
         };
         let size = SELECT
             .len()
             .checked_add(WHERE.len())
             .and_then(|bytes| bytes.checked_add(predicate))
             .and_then(|bytes| bytes.checked_add(SUFFIX.len()))
-            .ok_or(ReadError::Capacity)?;
+            .ok_or(MenuReadError::Capacity)?;
         let mut sql = MenuSql::new(original, size)?;
         sql.text.push_str(SELECT);
         sql.text.push_str(WHERE);
@@ -269,39 +223,36 @@ impl MenuSnapshot {
         Self::read_rows(&db, original, sql, arguments).await
     }
 
-    /// Borrow every selected record while the snapshot retains its native row leases.
-    pub fn rows(&self) -> impl ExactSizeIterator<Item = MenuRow<'_>> {
-        self.rows.iter().map(MenuRow)
-    }
-
-    fn argument_owner(original: &ByteBudget, count: usize) -> Result<Shared<DataLease>, ReadError> {
+    fn argument_owner(
+        original: &ByteBudget,
+        count: usize,
+    ) -> Result<Shared<DataLease>, MenuReadError> {
         let owner = Shared::try_new(original, || {
             DataLease::from(ByteLease::new(original.clone()))
         })
-        .map_err(|_| ReadError::Capacity)?;
+        .map_err(|_| MenuReadError::Capacity)?;
         // SQLx's i16 status encoder and i32 role encoder both store Int(i32).
         owner
             .grow(
                 count
                     .checked_mul(size_of::<i32>())
-                    .ok_or(ReadError::Capacity)?,
+                    .ok_or(MenuReadError::Capacity)?,
             )
-            .map_err(|_| ReadError::Capacity)?;
+            .map_err(|_| MenuReadError::Capacity)?;
         Ok(owner)
     }
 
-    fn sqlite(db: &DatabaseConnection) -> Result<(), ReadError> {
+    fn sqlite(db: &DatabaseConnection) -> Result<(), MenuReadError> {
         if matches!(
             &db.inner,
             DatabaseConnectionType::SqlxSqlitePoolConnection(_)
         ) {
             Ok(())
         } else {
-            Err(DbErr::BackendNotSupported {
+            Err(storage(DbErr::BackendNotSupported {
                 db: "non-SQLite",
                 ctx: "menu receiving snapshot",
-            }
-            .into())
+            }))
         }
     }
 
@@ -310,7 +261,7 @@ impl MenuSnapshot {
         original: &ByteBudget,
         sql: MenuSql,
         arguments: SqliteArguments,
-    ) -> Result<Self, ReadError> {
+    ) -> Result<Self, MenuReadError> {
         let mut connection = db
             .get_sqlite_connection_pool()
             .acquire()
@@ -335,14 +286,14 @@ impl MenuSnapshot {
                             match capacity {
                                 Some(capacity) => {
                                     if rows.try_grow_capacity(original, capacity).is_err() {
-                                        first_error = Some(ReadError::Capacity);
+                                        first_error = Some(MenuReadError::Capacity);
                                     }
                                 }
-                                None => first_error = Some(ReadError::Capacity),
+                                None => first_error = Some(MenuReadError::Capacity),
                             }
                         }
                         if first_error.is_none() && rows.try_push_with(|| row.into()).is_err() {
-                            first_error = Some(ReadError::Capacity);
+                            first_error = Some(MenuReadError::Capacity);
                         }
                     }
                     Ok(Either::Right(_)) => {}
@@ -363,5 +314,11 @@ impl MenuSnapshot {
             )));
         }
         Ok(Self { rows })
+    }
+}
+
+impl MenuRows for MenuSnapshot {
+    fn fields_at(&self, index: usize) -> Option<Result<MenuFields<'_>, MenuReadError>> {
+        self.rows.get(index).map(fields)
     }
 }

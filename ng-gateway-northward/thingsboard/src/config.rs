@@ -3,8 +3,7 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::PluginConfig,
 };
-use rumqttc::tokio_rustls::rustls::pki_types::ServerName;
-use rumqttc::QoS;
+use rumqttc::{tokio_rustls::rustls::pki_types::ServerName, QoS};
 use serde::{Deserialize, Serialize};
 use std::{fmt::Debug, io};
 fn invalid(reason: &'static str) -> io::Error {
@@ -213,7 +212,7 @@ pub struct CommunicationConfig {
     #[serde(default = "CommunicationConfig::default_max_payload_bytes")]
     pub max_payload_bytes: usize,
     /// MQTT Remaining Length ceiling checked by the native decoder before body reservation.
-    #[serde(default = "CommunicationConfig::default_max_incoming_packet_bytes")]
+    #[serde(default = "CommunicationConfig::default_incoming_packet_bytes")]
     pub max_incoming_packet_bytes: usize,
     /// MQTT keep-alive interval in seconds
     #[serde(default = "CommunicationConfig::default_keep_alive")]
@@ -356,7 +355,7 @@ impl CommunicationConfig {
     }
 
     /// Preserve the original native 10 KiB incoming frame default as an explicit operator policy.
-    fn default_max_incoming_packet_bytes() -> usize {
+    fn default_incoming_packet_bytes() -> usize {
         10 * 1024
     }
 
@@ -391,7 +390,7 @@ impl Default for CommunicationConfig {
             qos: CommunicationConfig::default_qos(),
             retain_messages: CommunicationConfig::default_retain_messages(),
             max_payload_bytes: CommunicationConfig::default_max_payload_bytes(),
-            max_incoming_packet_bytes: CommunicationConfig::default_max_incoming_packet_bytes(),
+            max_incoming_packet_bytes: CommunicationConfig::default_incoming_packet_bytes(),
             keep_alive: CommunicationConfig::default_keep_alive(),
             clean_session: CommunicationConfig::default_clean_session(),
             outbound_queue_capacity: CommunicationConfig::default_outbound_queue_capacity(),
@@ -500,7 +499,6 @@ impl ThingsBoardPluginConfig {
     }
 
     /// Get the MQTT broker host from connection config
-    #[inline]
     pub fn host(&self) -> &str {
         match &self.connection {
             ConnectionConfig::None { host, .. }
@@ -512,7 +510,6 @@ impl ThingsBoardPluginConfig {
     }
 
     /// Get the MQTT broker port from connection config
-    #[inline]
     pub fn port(&self) -> u16 {
         match &self.connection {
             ConnectionConfig::None { port, .. }
@@ -533,13 +530,11 @@ impl ThingsBoardPluginConfig {
     }
 
     /// Check if this configuration requires provision
-    #[inline]
     pub fn requires_provision(&self) -> bool {
         matches!(&self.connection, ConnectionConfig::Provision { .. })
     }
 
     /// Check if this configuration uses TLS
-    #[inline]
     pub fn uses_tls(&self) -> bool {
         self.communication.transport.tls
             || matches!(

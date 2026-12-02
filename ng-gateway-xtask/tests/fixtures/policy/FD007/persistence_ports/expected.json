@@ -1,0 +1,11 @@
+{
+  "external_storage_types": [
+    ["from_connection", "parameter:0", "DatabaseConnection"],
+    ["from_opaque", "parameter:0", "ConnectionTrait"],
+    ["from_parameter", "type_bound:C", "ConnectionTrait"],
+    ["from_where", "type_bound:C", "ConnectionTrait"],
+    ["query", "return", "SelectStatement"]
+  ],
+  "local_controlled_bound": ["public_node", "type_bound:C", "ConnectionTrait"],
+  "private_or_inactive": ["internal_read", "test_read"]
+}

@@ -247,8 +247,7 @@ fn invalid_type_owner_rejects_entire_batch_before_any_product_publication(
 }
 
 #[test]
-fn undeclared_csv_cannot_be_used_to_prepare_a_generation() -> Result<(), Box<dyn std::error::Error>>
-{
+fn reject_undeclared_csv() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     fs::write(root.path().join("nodes.csv"), "Example,123,Object\n")?;
     let config = CodeGenConfig {
@@ -704,15 +703,15 @@ fn csv_rejects_empty_input() -> Result<(), Box<dyn std::error::Error>> {
     assert_csv_rejected("")
 }
 #[test]
-fn csv_rejects_duplicate_numeric_identity() -> Result<(), Box<dyn std::error::Error>> {
+fn reject_duplicate_csv_ids() -> Result<(), Box<dyn std::error::Error>> {
     assert_csv_rejected("First,123,Object\nSecond,123,Variable\n")
 }
 #[test]
-fn csv_rejects_duplicate_symbol_identity() -> Result<(), Box<dyn std::error::Error>> {
+fn reject_duplicate_csv_symbols() -> Result<(), Box<dyn std::error::Error>> {
     assert_csv_rejected("First,123,Object\nFirst,124,Object\n")
 }
 #[test]
-fn csv_rejects_signed_decimal_spelling() -> Result<(), Box<dyn std::error::Error>> {
+fn reject_signed_csv_decimals() -> Result<(), Box<dyn std::error::Error>> {
     assert_csv_rejected("First,+123,Object\n")
 }
 
@@ -954,8 +953,7 @@ fn argument_producer_keeps_a_custom_homonym_in_its_declared_module(
 }
 
 #[test]
-fn argument_producer_rejects_an_ambiguous_catalog_before_output(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn reject_ambiguous_argument_catalog() -> Result<(), Box<dyn std::error::Error>> {
     let error = argument_recipe(
         "http://opcfoundation.org/UA/2008/02/Types.xsd",
         "opcua_types",

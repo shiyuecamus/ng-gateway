@@ -3,11 +3,12 @@ use crate::{
     config::{config_error, ChannelConfig, DeviceConfig, PointConfig},
     model::{ControlPoint, Device, MmsChannel, ParameterPoint, Point},
 };
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::DriverResult,
     southward::{
         model::{ActionModel, ChannelModel, DeviceModel, PointModel},
-        types::{AccessMode, CollectionType, DataType},
+        types::{AccessMode, CollectionType},
         RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
     supervision::converter::SouthwardModelConverter,
