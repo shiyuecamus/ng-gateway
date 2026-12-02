@@ -15,7 +15,9 @@ from retired_paths import compile_paths
 from rust_cases import WORKER_TIMEOUT, run_cases, write_report
 
 sys.path.insert(0, str(PROTOCOL_TESTS))
-from public_release import PACKAGES, REPOSITORY, TAG, VERSION, check_public_crates, check_consumers, frozen_commit, public_manifests
+from public_release import (
+    PACKAGES, REPOSITORY, TAG, VERSION, check_public_crates, check_consumers, public_manifests, publication_commit,
+)
 from public_sdk_journey import exercise as exercise_public_sdk, package_checksums
 from sdk_abi_layout import verify as verify_abi_layout
 
@@ -139,7 +141,7 @@ def published_sdk(directory, source, sources):
             "Anonymous empty-cache southward and northward installation, same SQLite restart and rollback on both Linux hosts",
         ]
     try:
-        commit = frozen_commit()
+        commit = publication_commit()
         build_target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
         package_override = os.environ.get("NG_GATEWAY_P01_SDK_PACKAGES")
         packages = Path(package_override or build_target / "package").resolve()
@@ -162,7 +164,7 @@ def published_sdk(directory, source, sources):
         require(peer.is_file() and os.access(peer, os.X_OK), "The independent Modbus peer is not executable")
         consumers = exercise_public_sdk(peer, checksums, index, children, manifests, blobs, authorization)
         check_consumers(consumers, index, children)
-        require(commit == frozen_commit() and checksums == package_checksums(packages, commit, sources),
+        require(commit == publication_commit() and checksums == package_checksums(packages, commit, sources),
                 "Frozen release inputs changed during the public SDK journey")
         return {
             "source_sha256": source, "source_commit": commit, "crates": crates, "consumers": consumers,

@@ -7,7 +7,8 @@ import subprocess
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from check import ROOT, SHA256, exact_keys, require
+from check import ROOT, SHA256, exact_keys, read_ledger, require
+from frozen_product import verify_frozen_product
 from source_policy import OBLIGATIONS
 
 PACKAGES = ("ng-gateway-error", "ng-gateway-models", "ng-gateway-plugin-wire", "ng-gateway-sdk")
@@ -69,6 +70,13 @@ def frozen_commit():
                                            text=True, timeout=15),
             "The installed UI checkout differs from the frozen gitlink")
     return commit
+
+
+def publication_commit():
+    """Resolve the actual published revision while later approval files evolve."""
+    release = read_ledger()["effective_scope"]["public_sdk_release"]
+    approved = release.get("frozen_commit")
+    return frozen_commit() if approved is None else verify_frozen_product(approved)
 
 
 def check_public_crates(crates):
@@ -146,7 +154,7 @@ def verify_publication(result, source_sha256):
     exact_keys(children.keys(), LINUX, "public SDK reference platforms")
     require(all(DIGEST.fullmatch(value) for value in children.values()), "Missing public SDK platform manifest digest")
     check_consumers(result.get("consumers", []), index, children)
-    commit = frozen_commit()
+    commit = publication_commit()
     require(result["source_commit"] == commit, "The public release belongs to another frozen checkout")
     check_public_crates(result.get("crates", []))
     actual, *_ = public_manifests(index, commit)

@@ -24,7 +24,7 @@ from performance.observe_delivery import (
 )
 from performance.observe_dirty import (
     DIRECTORY as DIRTY_DIRECTORY, RECEIPT as DIRTY_RECEIPT, SCOPES as DIRTY_SCOPES,
-    paired_dirty, shapes as dirty_shapes, verify_dirty_pairs,
+    FIXED_REUSE_ENV, complete_observation, paired_dirty, shapes as dirty_shapes, verify_dirty_pairs,
 )
 from performance.observe_mapped_json import (
     RECEIPT as MAPPING_RECEIPT, ROUND_TIMEOUT_SECONDS as MAPPING_TIMEOUT_SECONDS, SCOPE as MAPPING_SCOPE,
@@ -46,6 +46,7 @@ from performance.observe_snapshot import (
 from performance.observe_zero_rules import (
     BUILD_TIMEOUT_SECONDS, DIRECTORY as ZERO_DIRECTORY, PEER_ENV, RECEIPT as ZERO_RECEIPT,
     ROUND_TIMEOUT_SECONDS, SCALES, SCOPE as ZERO_SCOPE, VALIDATOR_ENV, paired_observations, verify_zero_rules,
+    ZERO_REUSE_ENV,
 )
 from performance.paired_receipt import RECEIPT_ENV, inside, verify_pairs
 from rust_cases import WORKER_TIMEOUT, write_report
@@ -146,12 +147,27 @@ def live_zero_rules(directory, registry, sources):
         return None, ["zero_rules needs the registered executables at " + ", ".join(missing)]
     required = registry["comparison"]["minimum_pairs"]
     try:
-        result = paired_observations(directory / ZERO_DIRECTORY, registry, Path(peer), Path(validator), None, required)
-        if result["complete"]:
+        retained = os.environ.get(ZERO_REUSE_ENV)
+        selected = (1000, 10_000) if retained else None
+        result = paired_observations(directory / ZERO_DIRECTORY, registry, Path(peer), Path(validator), selected, required)
+        ready = retained and len(result["scales"]) == len(selected) and all(
+            row["thermally_matched_pairs"] >= required and row["comparison"]["meets_minimum_throughput"] is True
+            for row in result["scales"]
+        )
+        if result["complete"] or ready:
             receipt = directory / ZERO_RECEIPT
             copyfile(directory / ZERO_DIRECTORY / ZERO_RECEIPT, receipt)
-            require(result == verify_zero_rules(receipt, registry, sources),
-                    "Zero-rule report differs from independently replayed observations")
+            if ready:
+                index = read_json(receipt)
+                index["retained_100000"] = str(inside(retained))
+                receipt.write_text(json.dumps(index))
+                combined = verify_zero_rules(receipt, registry, sources)
+                require(combined["scales"][:len(selected)] == result["scales"],
+                        "Current zero-rule scopes differ from their independently replayed observations")
+                result = combined
+            else:
+                require(result == verify_zero_rules(receipt, registry, sources),
+                        "Zero-rule report differs from independently replayed observations")
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         return None, [f"zero_rules capture failed: {error}"]
     remaining = []
@@ -322,12 +338,23 @@ def live_dirty(directory, registry, sources):
         detail = "change-only workloads need the registered executables at " + ", ".join(missing)
         return None, {scope: [detail] for scope in DIRTY_SCOPES}
     try:
+        retained = os.environ.get(FIXED_REUSE_ENV)
+        selected = [shape for shape in dirty_shapes(registry) if shape["scope"] == "sparse_dirty"] if retained else None
         result = paired_dirty(directory / DIRTY_DIRECTORY, registry,
                               Path(os.environ[PEER_ENV]).resolve(strict=True),
-                              Path(os.environ[VALIDATOR_ENV]).resolve(strict=True))
-        if result["complete"]:
+                              Path(os.environ[VALIDATOR_ENV]).resolve(strict=True), selected=selected)
+        receipt = directory / DIRTY_RECEIPT
+        if retained and len(result["observations"]) == len(selected) and all(
+            complete_observation(row, registry["comparison"]["minimum_pairs"]) for row in result["observations"]
+        ):
+            index = read_json(receipt)
+            index["retained_fixed"] = str(inside(retained))
+            receipt.write_text(json.dumps(index))
+            result = verify_dirty_pairs(receipt, registry, sources)
+        elif result["complete"]:
             require(result == verify_dirty_pairs(directory / DIRTY_RECEIPT, registry, sources),
                     "The dirty report differs from its independently replayed observations")
+        if result["complete"]:
             return result, {scope: [] for scope in DIRTY_SCOPES}
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         return None, {scope: [f"{scope} capture failed: {error}"] for scope in DIRTY_SCOPES}
@@ -341,6 +368,13 @@ def live_dirty(directory, registry, sources):
             remaining[scope].append(f"{label}: no terminal result")
             continue
         if row["complete"]:
+            continue
+        if row.get("baseline_status") == "limited":
+            remaining[scope].append(f"{label}: {row['successful_candidate_rounds']}/"
+                                    f"{registry['comparison']['minimum_pairs']} valid candidate rounds")
+            remaining[scope].extend(f"{label} round {sample['round']}: {outcome['detail']}"
+                                    for sample in row["candidate_rounds"] for outcome in sample["results"].values()
+                                    if outcome["state"] != "PASSED")
             continue
         remaining[scope].append(f"{label}: {row['thermally_matched_pairs']}/{registry['comparison']['minimum_pairs']} "
                                 f"comparable pairs and throughput ratio {row['throughput_ratio']}")

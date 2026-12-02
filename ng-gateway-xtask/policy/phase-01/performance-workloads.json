@@ -34,6 +34,42 @@
       "warmup_and_measurement_windows"
     ]
   },
+  "fixed_dirty_baseline_limits": {
+    "original_baseline_commit": "4a60f5659dea89761e947d323e8a271a7924fef1",
+    "frozen_candidate_commit": "f96e681e65d67238898affaa2caae858a83c048b",
+    "coordinates": [
+      {
+        "points": 10000,
+        "changed": 1,
+        "original_valid_pairs": 3,
+        "original_pair_subset": {
+          "throughput_ratio": 0.9987827145465612,
+          "confirmed_throughput_ratio": 0.9939393939393939
+        },
+        "original_failure": "Pair 4: P00 timed out waiting for a held-register reply and channel 1 missed the shutdown deadline."
+      },
+      {
+        "points": 100000,
+        "changed": 1,
+        "original_valid_pairs": 1,
+        "original_pair_subset": {
+          "throughput_ratio": 1.023938695239387,
+          "confirmed_throughput_ratio": 1.0413793103448277
+        },
+        "original_failure": "Pair 2: P00 channel 5 missed the shutdown deadline and the host exited 1."
+      },
+      {
+        "points": 100000,
+        "changed": 100,
+        "original_valid_pairs": 0,
+        "original_pair_subset": {
+          "throughput_ratio": null,
+          "confirmed_throughput_ratio": null
+        },
+        "original_failure": "Pair 1: the P00 host was killed after it failed to complete shutdown."
+      }
+    ]
+  },
   "observation": {
     "unit": "batch",
     "clock": "process-local monotonic nanoseconds",

@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "phase": "P01",
-  "updated_at_utc": "2026-12-01T18:27:04Z",
+  "updated_at_utc": "2026-12-02T09:06:45Z",
   "authority": {
     "plan": "Phase-01 V2",
     "approved": true,
@@ -11,7 +11,7 @@
     "source_policy": "ng-gateway-xtask/policy/phase-01/source_policy.py",
     "release_and_platform_scope_amendment": {
       "path": "ng-gateway-xtask/policy/phase-01/platform-and-release-scope.md",
-      "sha256": "44fd1cced215c7599b0139b4b48851ea2398f3cccc6bf0d91e0d5e68f7b06cc9"
+      "sha256": "a01be93b8bc2a21c0b53674115f28c642d973e4ca2091afcd5739d469e302cc6"
     },
     "zero_rule_comparison_policy": "ng-gateway-xtask/policy/phase-01/performance-workloads.json"
   },
@@ -164,16 +164,17 @@
     },
     {
       "id": "P01.A2",
-      "state": "active",
+      "state": "verified",
       "work": "实现 32 项 AR/RS/FD/CT 规则并迁移现有检查能力",
-      "exit_condition": "规则、独立期望、每条 fixture、首次全仓坏例和 CI 确认齐备",
+      "exit_condition": "规则、独立期望、每条 fixture、首次全仓坏例及本机同源架构入口齐备",
       "evidence": [
         "ng-gateway-xtask/policy/phase-01/fixture-cases.json",
         "ng-gateway-xtask/policy/phase-01/semantic-queries.json",
         ".github/workflows/check-build.yml",
         "ng-gateway-xtask/src/architecture/authored/coverage.rs"
       ],
-      "remaining": [
+      "remaining": [],
+      "history": [
         "主仓源码指纹 a6a117336f4f51477ac9e82e4c1b10c0cf939eacb2957f9fe378f3a1f57a0dc3 的两个正式架构入口均已核定 FD001、FD004、FD005、RS007 的用例。长名 3,016 项有效，待审和失效均为零。RS007 接纳 549 个代码项、1,198 个位点，102 个精确 Cargo 用例通过，测试配置确认 17 个手写宏位置及 1 个上游展开。薄转发与多输入的冻结候选已按真实调用方审查，12 个生产调用点的 crate 与定义由同一份编译结果核对。四条规则在本批检查范围内均为零 Hard、零未处置 Review。",
         "SDK 日志与网络链路两个父模块已迁到 mod.rs。正式布局扫描违规为零，SDK 和 Core 严格 Clippy 通过，原生描述符读包与 EOF、SDK 日志借用与两类队列预算共四项定向 Release 通过。",
         "本轮重新核对 87 个已有测试名称，当前 FD001 有效 3,015 项、待审与失效为零，RS001 静态读回为零。共享 Release 执行了全部 102 个原生具名用例，当前 549 个登记项与 1,198 个位点的源码和 ABI 绑定已对账；后续三条导入变更的绑定也用同批三项 Modbus 回归重新核对。",
@@ -188,12 +189,15 @@
         "源码 ac407c1048af212e5e90c8e9bac40c2431c7093e1c2ded176d7c018488453e33 的两个架构入口均核定 32 条规则及四种合法 Cargo 配置，默认与测试配置分别回读 213 和 204 个根。116 个定向用例全部实跑通过，原四个缺见证的用例由相同 SDK 构建身份修复。外层仅余 5 条采集运行器摘要绑定。原生 Modbus 实际计量为 9 次请求、424 字节。共享 Release 另有一个迟到零发送夹具超时，后续修正夹具并复验。",
         "源码 f99789aa6c7873bd4e07cf8d9dba6318def40ad85b31b4a114ee4398f200a796 的共享 Release 4,079 项通过、0 项失败、217 项忽略。两个架构报告均核定 32 条规则及全部 554 条原生审查，唯一外层阻断为两处 AR008 的旧 Cargo 摘要。已逐字复原并核实原差异只有 Core 对 Storage 的冗余依赖。修正绑定后，两个实际编译调用均通过定向所有权验证，七项原登记行为在同一 Release 逐项通过。完整两个入口待下次正式同源批次复验。",
         "源码 ec7751be7be951af45042889cd13925ef98b2dcc6d81e02271a27ec43c7cba35 的两个架构入口均退出 0。32 条规则全部核定，FD001 有效 3,015 项且无待审或过期，RS007 接纳 554 项、1,207 处、未审 0。四种合法 Cargo 配置及 116 个定向用例通过。普通开发 CI 仍需在冻结提交上实际执行。",
-        "当前源码 5e9397776be3f51583976ae1d8e80dffc96a2f4ba9996aae4d4df177201edd55 上两个正规架构入口退出 0。32 条规则、1,207 个已验证原生位点、具名测试和四种合法 Cargo 配置均在同一批读回。普通开发 CI 待冻结提交与可验收的 runner。"
+        "当前源码 5e9397776be3f51583976ae1d8e80dffc96a2f4ba9996aae4d4df177201edd55 上两个正规架构入口退出 0。32 条规则、1,207 个已验证原生位点、具名测试和四种合法 Cargo 配置均在同一批读回。普通开发 CI 待冻结提交与可验收的 runner。",
+        "冻结主仓 f96e681e65d67238898affaa2caae858a83c048b 的远端 Rust CI 46803511966 确认两项失败。干净树台账因 /docs/ 忽略现有技术计划而退出 1，补入唯一所需计划的干净树复验退出 0。冻结 UI 在锁定 Node 22.21.1 和 pnpm 10.28.2 上复现生成声明步骤缺 @vben/eslint-config/dist/index.mjs。恢复同一仓内 postinstall 步骤后，39 个契约根、77 个生成声明及消费编译全部复验通过。",
+        "两处修正以 8224a0144ca2a80a735a43377b234dfaeb338b49 推到主仓 main。2026-12-02 裁决将远端 CI 后续排错和签收移交维护者，保留远端实际红单。本机正常入口、fmt、严格 Clippy、Release、UI 和实际业务仍按本阶验收。 移交前范围稿可从冻结提交 f96e681e 重建，原 SHA-256 为 44fd1cced215c7599b0139b4b48851ea2398f3cccc6bf0d91e0d5e68f7b06cc9。",
+        "主仓当前源码 05ac1cc3da36961395203dd9aa3cdcaafa9dca2fdfe3f560a3484399a974c22b、共享 Release Cargo 事件 5d39c04a1bd18301bad86e567656b65b6b88e413190feed76edbc5e0a564e726。两条本机正常架构入口均实际退出 0、覆盖完整；严格审计核定 32 条规则，四种合法 Cargo 配置的严格 Clippy 通过。"
       ]
     },
     {
       "id": "P01.A3",
-      "state": "active",
+      "state": "verified",
       "work": "接入 7 个 xtask 门禁与一组证据格式",
       "exit_condition": "真配置/SQLite/运行/性能。缺用例、超时、失效复用、身份不符均失败",
       "evidence": [
@@ -201,11 +205,14 @@
         "ng-gateway-xtask/policy/phase-01/command_receipt.py",
         ".github/workflows/check-build.yml"
       ],
-      "remaining": [
+      "remaining": [],
+      "history": [
         "源码 8174e6e46d52f5aff870cf2f5dc0045427ab59f51e7389c66d863ec89ae2f2b2 的共享 Release 273 组共 4,074 项通过、0 项失败、217 项忽略。Config、Schema 9 项和 Contracts 86 项的正常入口退出 0，39 组方向性用例由同一登记提供实际测试身份。System 的 54 项本地用例通过，外层继续等待公开 SDK 消费。两个架构入口及 Performance 的完整验收仍开放。",
         "普通 CI 已改为在实际 UI gitlink 和同一工作区 Release 上执行七个正常入口。继续复核工具和产品后续改动的当前终态。",
         "源码 ec7751be7be951af45042889cd13925ef98b2dcc6d81e02271a27ec43c7cba35 七入口已实跑。两个架构入口、Contracts、Config、Schema 外层退出 0。System 本机 54 项及 15 条不变量通过，公开验装缺失使外层退出 1。Performance 保留实际红单，修正后的专项复验与完整入口退出分别登记。",
-        "当前七入口摘要已绑定源码 5e9397776be3f51583976ae1d8e80dffc96a2f4ba9996aae4d4df177201edd55、Cargo 事件 26c01513deecb546305e6c824abce3d8b14460c1bfb70fe9b78e956b5c002244。共享 Release 273 份汇总为 4,081 通过、0 失败、217 忽略。格式、四种严格 Clippy 配置、UI lint 和两套类型检查通过，UI 单测 395 项通过。两个架构入口、Contracts 86 项、Config 和 Schema 9 项退出 0。System 本机 54 项及 15 条不变量通过，公开 SDK 条件未齐，外层退出 1。Performance 退出 1 并保留实际配对缺口。"
+        "当前七入口摘要已绑定源码 5e9397776be3f51583976ae1d8e80dffc96a2f4ba9996aae4d4df177201edd55、Cargo 事件 26c01513deecb546305e6c824abce3d8b14460c1bfb70fe9b78e956b5c002244。共享 Release 273 份汇总为 4,081 通过、0 失败、217 忽略。格式、四种严格 Clippy 配置、UI lint 和两套类型检查通过，UI 单测 395 项通过。两个架构入口、Contracts 86 项、Config 和 Schema 9 项退出 0。System 本机 54 项及 15 条不变量通过，公开 SDK 条件未齐，外层退出 1。Performance 退出 1 并保留实际配对缺口。",
+        "冻结 f96e681e65d67238898affaa2caae858a83c048b 的 cargo xtask system verify --phase P01 在干净本机 checkout 上实际退出 0，覆盖完整。54 个登记用例实跑通过，15 条不变量均有登记。C／Rust ABI 核对 109 个结构和 558 个字段偏移，Cargo 事件 2fbb476393101857e1cf92a92adc9df9d4892bf4a79e6c2ed49ef813cd529b85。真实公开四包、双 Linux OCI 与匿名验装同时由正常 System 入口复验。",
+        "当前本机七入口外层均退出 0、覆盖完整。共享 Release 源码 05ac1cc3da36961395203dd9aa3cdcaafa9dca2fdfe3f560a3484399a974c22b、Cargo 事件 5d39c04a1bd18301bad86e567656b65b6b88e413190feed76edbc5e0a564e726，保留冻结 Git f96e681e65d67238898affaa2caae858a83c048b 的 Config、Schema 和 System 原始终态。20 个来源项、32 条规则以及 15 条业务不变量由本次实际入口和公开发行结果共同复核。"
       ]
     },
     {
@@ -295,16 +302,17 @@
     },
     {
       "id": "P01.D3",
-      "state": "active",
+      "state": "verified",
       "work": "SDK 0.2.0 四个 crates.io 包、Docker Hub 双 Linux 参考宿主与公开验收，以及同源配对性能",
-      "exit_condition": "同机至少五对完整正确且绑定现行输入的性能、吞吐保留至少 95%、其余负载硬要求继续。Modbus 零规则入口 p99 优化目标为 1.10，超出须记录同批基线、候选、绝对差值、比值和偏差追踪。四个 0.2.0 crate 在 crates.io 具备实际发布收据。Docker Hub 独立 SDK 参考宿主以同源 Linux ARM64 和 AMD64 镜像组成不可变 OCI index。实际按 digest 拉取与核对双 Linux 制品，并由匿名空缓存仓外工程构建独立南向及北向插件、实装与重启。保留批准 V2 的发行恢复和回退契约。",
+      "exit_condition": "同机配对独立测量须绑定现行输入、每个普通组合至少五对，吞吐保留至少 95%。三档具名的固定变更基线受限组合各需冻结主仓五轮独立成功。Modbus 零规则入口 p99 优化目标为 1.10，超出须记录同批基线、候选、绝对差值、比值和偏差追踪。四个 0.2.0 crate 在 crates.io 具备实际发布收据。Docker Hub 独立 SDK 参考宿主以同源 Linux ARM64 和 AMD64 镜像组成不可变 OCI index。实际按 digest 拉取与核对双 Linux 制品，并由匿名空缓存仓外工程构建独立南向及北向插件、实装与重启。保留批准 V2 的发行恢复和回退契约。",
       "evidence": [
         "ng-gateway-xtask/policy/phase-01/performance-workloads.json",
         "deploy/sdk-release-and-platform-validation.md",
         "ng-gateway-xtask/policy/phase-01/performance/observe_mapped_json.py",
         "ng-gateway-xtask/policy/phase-01/performance/observe_native_abi.py"
       ],
-      "remaining": [
+      "remaining": [],
+      "history": [
         "四个本地归档和双 Linux OCI 子清单已核对校验和。双 Linux 隔离排练覆盖空缓存构建、业务、同库重启和恢复安装前快照。System 已接入公开索引、无镜像缓存下载及四个独立 Cargo 消费者，真实公开制品和匿名验装仍待冻结发布。零规则 1,000 点已完成五对交错诊断，十轮各提交 200,000 点且零失败，两端吞吐中位数均为 10,000 点/秒。入口 p99 中位数从 2,005,375 ns 升至 2,293,959 ns，差值 288,584 ns、比值 1.143905，超过 1.10 优化目标。一组带新增观测的对照实测两端各有 200,000 次覆盖校验和处理、各驻留一个原生镜像。基线与主仓的分配请求分别为 1,000 与 201,800 次，主仓 C ABI 点位键复制 1,578,000 字节。其他复制路径及十类负载正式配对继续开放。",
         "主仓零规则对照源码 e2f584a301e17c56172cac1f47fdb15673baa61094e1f03cbf2a95aa1a2ba920。本机交错诊断在 1,000 点取得五对同热状态结果，双方吞吐中位数 10,000 点/秒，入口 p99 从 2,620,208 ns 到 2,457,084 ns。10,000 点四对有效，基线一次被夹具强制终止。100,000 点无有效对，候选导入 429，基线有退出失败。夹具等待已对齐两个宿主的 60 秒停机预算，继续定位候选原始预算拒绝。三组诊断尚未作为完整性能签收。",
         "100,000 点准入时原生转换曾在 536,870,912 字节的原始预算内拒绝，拒绝前已用 536,847,415 字节。宿主按真实属性字符串容量计费后，已导入从 40,000 点增至 70,000 点。SDK 再按 Modbus 点位实际持有的 backing 归还转换预留后，原预算下真实 SQLite 回读 10 个渠道、100,000 点，独立对端采集和正常退出通过。实际 Modbus 原生模型转换与计费 Release 回归通过。",
@@ -347,12 +355,25 @@
         "相同制品的固定 1,000／1 与 10,000／100 各五对，二十轮原始复验一致。提交吞吐保留 100%／99.62%，下游确认保留 100%／98.92%。10,000／1 首对主仓通过、P00 失败。P00 独立对端计 1,242 帧和 14 次变化，放行后 13.18 秒停止读帧，稳态统计无新增采集，保持帧为零，退出 SIGKILL。",
         "同制品固定 100,000／100 第一对有效，提交吞吐保留 99.66%，下游确认保留 127.08%，第二对主仓通过。P00 第二对首渠道计 7,272 帧和 80 次变化，此渠道放行后 22.40 秒停止读帧，保持帧为零，退出 SIGKILL。该档仍为 1／5，旧正式红单保留，七入口总摘要仍待按更新后的采样输入执行。",
         "对冻结 P00 的固定 10,000／1 保留符号诊断。独立对端记录 12,852 帧、零保持帧，P00 进程退出 SIGKILL。测量后停机卡住的 301 个原生栈样本均把采集线程定位在 NGCollector::collect_channel_data → Parent::cancelled 等待器析构 → Tokio Notify::drop_notified → parking_lot RawMutex::lock_slow。诊断宿主 SHA-256 b505c15bf7d388f693ffffaab3ddef09776d6ad1b30417de634e2b3896d46943，原栈 SHA-256 ea64d071541a6081ebfe1fc201e6841ee91a2c486b66f5a73d370d8d5be85a8f。",
-        "P00 把携带宿主 Tokio CancellationToken 的 CollectionContext 传给 Modbus Rust 动态驱动，实际宿主与已加载的 Modbus 库分别含私有 parking_lot_core HASHTABLE。证据指向跨镜像等待与唤醒归属，具体丢唤醒事件未直接观测。当前 C ABI 由插件创建本地取消所有者，宿主通过原生句柄和回调取消并保留终态。三项当前 Release native operation reception 用例通过。诊断未计入正式配对，基线裁决继续开放。",
+        "P00 把携带宿主 Tokio CancellationToken 的 CollectionContext 传给 Modbus Rust 动态驱动，实际宿主与已加载的 Modbus 库分别含私有 parking_lot_core HASHTABLE。证据指向跨镜像等待与唤醒归属，具体丢唤醒事件未直接观测。当前 C ABI 由插件创建本地取消所有者，宿主通过原生句柄和回调取消并保留终态。三项当前 Release native operation reception 用例通过。诊断记录原基线故障，未计入正式配对。",
         "公开同源校验已接入 System 与最终台账入口。四个 Cargo 归档以当前源码清单核对 Rust 文件、原始清单及 SDK ABI/boot 资料，并验证冻结提交标记。Docker Hub 两份 Linux 配置按子清单的 digest 和长度回读，要求每份配置的目标平台及 OCI revision 与冻结提交一致。实际本地 Buildx 双架构夹具通过；既有未冻结参考镜像缺 revision，工作区打包的 Cargo 归档也按正式条件拒绝。37 项证据回归通过，正式外发和公共消费待冻结提交与放行。",
         "标准 target/package 的四个阶段内归档实际都带 dirty 标记。正式 System 入口先核冻结 checkout，再从标准 Cargo 目标复用已匹配的归档或执行 cargo package --locked 刷新失效缓存，显式发行归档仍逐件验真。38 项证据回归通过。真实未冻结 checkout 在打包和公开查询前失败，四份实际归档 checksum 已前后复核。",
         "以 Skopeo 1.25.1 将既有本地 OCI 归档按 oci-archive 源、--all 和 --preserve-digests 复制到临时回环 registry。实际匿名读回标签及不可变索引 sha256:d783433fb18631d1525ae2bf4bf4f45e6d738fa8496d940e3ff1203b372567d7，两个 Linux 清单及两个 attestation 清单逐字相同。17 个配置和层共 107,289,811 字节逐一通过实际摘要复核。归档复制路径已补到发行手册，正式外发仍待带冻结 revision 的制品及放行。",
-        "P00 取消修正评估基于原提交 4a60f5659dea89761e947d323e8a271a7924fef1，两侧同一观测配置、Release、工作簿和物理对端。评估中原版观测源为 079e2026862408a500e9764b23f5524ee31be86fed53627731fd6c3226681975，修正版为 a6dd225214c9333a4f6b00fd4022047c3920c473fa6a1793ecfbad872b0ba7e7。源码只在 collector.rs 和 collection.rs 有差异，入口计时、固定变更观察器、工具链和 Cargo 输入逐字一致。10,000 点零规则五对同热状态均正常结束，原版和修正版中位吞吐 74,650、74,150 点/秒，入口 p99 为 2,429,958、2,399,292 ns。正式入口仅为同负载受影响的 100,000 点档选用该修正，并独立记录实际对照源码与制品。该档五对实测仍待终态。",
-        "固定 10,000 点／100 变化点五对中三对均通过且热状态一致。三对采集中位吞吐从 81,950 到 81,300 点/秒，真实 MQTT 确认从 470.95 到 260.70 变化点/秒，保留 55.36%。第二对修正版在测量窗内出现 8 次采集失败和 1 次超时，外层和进程正常退出。第五对原版等不到保持寄存器的实际回复。固定变更继续使用原 P00。固定变更所用对照待裁决，历史红单继续保留。"
+        "P00 取消修正评估基于原提交 4a60f5659dea89761e947d323e8a271a7924fef1，两侧同一观测配置、Release、工作簿和物理对端。评估中原版观测源为 079e2026862408a500e9764b23f5524ee31be86fed53627731fd6c3226681975，修正版为 a6dd225214c9333a4f6b00fd4022047c3920c473fa6a1793ecfbad872b0ba7e7。源码只在 collector.rs 和 collection.rs 有差异，入口计时、固定变更观察器、工具链和 Cargo 输入逐字一致。10,000 点零规则五对同热状态均正常结束，原版和修正版中位吞吐 74,650、74,150 点/秒，入口 p99 为 2,429,958、2,399,292 ns。正式入口仅为同负载受影响的 100,000 点档选用该修正，并独立记录实际对照源码与制品。",
+        "固定 10,000 点／100 变化点五对资格评估中三对均通过且热状态一致。三对采集中位吞吐从 81,950 到 81,300 点/秒，真实 MQTT 确认从 470.95 到 260.70 变化点/秒，保留 55.36%。首对两边各产生 16,700 个变化值，原版与修正版分别确认 10,405 和 5,383 个，分别被替换 6,295 和 11,317 个。第二对修正版在测量窗内出现 8 次失败和 1 次超时，外层和进程正常退出。第五对原版等不到保持寄存器的实际回复。保留五对资格评估和历史红单。",
+        "2026-12-02 裁决确认六个固定变更组合统一使用原 P00 4a60f5659dea89761e947d323e8a271a7924fef1 及已登记观察器。冻结主仓对原 P00 的实际提交吞吐、MQTT 确认及替换情况按既定五对和硬门槛读取。若同一输入复现原 P00 停机或保持回复故障，记录组合和有效对数并将该组合标为受基线限制。100,000 点零规则仍按限定使用取消修正。",
+        "冻结主仓 f96e681e65d67238898affaa2caae858a83c048b 的 100,000 点零规则定向复验取得五对同热状态窗口。冻结主仓观测源 d24e53382aaa21e5aee1c021c6767535173d070d6f79bb54fde824fffcf69bff，修正后的零规则基线观测源 265f3cbe1fb37f0abfd5fde90c1e51fa13106e1661894ca9a2d2c224053daf74。十轮独立复读验证实际采集、零失败、Gateway 退出 0 及每轮十个 Modbus 对端清退。中位吞吐从 722,150 到 739,250 点/秒，保留 102.37%。入口 p99 从 852,292 到 1,243,084 ns，差值 390,792 ns，比值 1.458519，登记 1.10 优化目标偏差。",
+        "干净冻结主仓 f96e681e65d67238898affaa2caae858a83c048b 固定 UI b98b56e0a58504f47deb40e1f13230e63899612e。四个 0.2.0 归档按发行顺序的 SHA-256 为 5f2e2345c1f22bd91cd201138a74a1b60cb26ba8d316bbe2683b64716ccd6c83、bb7647c2bec168a2e5e5e501df3ddb37c2f1b44c9d621679d40dc2d173385205、e7b55f5fb8e4d3a06155009ebf5be972dfced8af33d8352ab5fb106be3fa393e、f82d2b50ad2107381d3e496b43b5bc78b7493439f56b38f182d3b6d7c9331e14。四包归档实际源码与 Git 标记均核验。",
+        "本地冻结 OCI 索引 sha256:895d127a8fd851a25bfb52c565943e89fceaa2a1cb186cdfa9dddb3348213f0e，linux/amd64 子清单 sha256:665d3306d6169c86c04c38fb3a0da257864c7aae079b9bc5f535768442daf805，linux/arm64 子清单 sha256:9b9d4900f7bfbfcdb2af65b255e92783717a7e09840b68c9f2d102546169fae2。两份镜像配置的 OCI revision 均为冻结主仓 SHA。四个隔离 Linux 消费者空缓存构建验证四包 checksum。两台宿主逐一实际安装并各取得三组十条信号、一次 Modbus 物理写入、MQTT PUBACK、同库重启、原操作号重放和安装前回退。公开 crate、Docker Hub 同摘要和匿名公共消费继续开放。",
+        "固定变更定向验收使用原 P00 观测源码 079e2026862408a500e9764b23f5524ee31be86fed53627731fd6c3226681975 和冻结主仓观测源码 bbfc6ed8ae07020960b01481dd99ef57baaa61a329cf9ecfd072ee6b982a5d50。冻结主仓 22 轮通过，原 P00 19 轮通过、3 轮失败。成功轮次均逐轮独立复读 SQLite 拓扑、真实 Modbus 帧、MQTT PUBACK 和进程终态。",
+        "固定 1,000／1、1,000／100、10,000／100 均完成五对。提交吞吐分别保留 100%、100%、98.15%，MQTT 确认速率分别保留 100%、94.36%、112.19%，每测量窗被后续值替换的变化点中位数分别为 0→0、8,633→9,274、3,628→1,724。",
+        "固定 10,000／1 为 3／5，原 P00 第四对等不到保持寄存器实际回复，渠道 1 未在原截止时间清退。有效对提交吞吐和 MQTT 确认速率分别保留 99.88% 和 99.39%，替换 0→0。100,000／1 为 1／5，原 P00 第二对因渠道 5 未在原截止时间清退而退出 1，有效对提交和确认分别保留 102.39% 和 104.14%，替换 2→0。100,000／100 为 0／5，原 P00 首对 Gateway 退出等候后被 SIGKILL。三档均为基线受限、该组合未完成，保留原始失败并结束同输入重复尝试。 2026-12-02 已批准仅此三档继续按五轮冻结主仓实测签收。原 P00 配对数及失败如实保留，相对比率标为不可比较。",
+        "公开 crates.io 按批准顺序提供了四个 0.2.0，四包 checksum 与冻结归档逐一一致。SDK 单包在线重打仅改变归档内 Cargo.lock 的 flate2、tokio 坐标。独立构建原归档的锁文件通过，随后按 crates.io 发布协议上传这份原归档并读回批准 checksum。Docker Hub sdk-0.2.0 已匿名读回原 OCI 索引 895d127a8fd851a25bfb52c565943e89fceaa2a1cb186cdfa9dddb3348213f0e、两份相同 Linux 子清单及冻结 revision。",
+        "冻结主仓 f96e681e65d67238898affaa2caae858a83c048b、验装源码 faf58f29a3deab3bea96cd8bf3bffb22bd74839980506f2daf9b2b9499030f62 的公开仓外验装退出 0。双 Linux 从空镜像归档匿名下载，四个隔离消费者从空 Cargo 缓存依赖四份公开 crate。两平台的南北向构建、真实安装、Modbus/MQTT 业务、同库重启和安装前回退共 20 个实际断言通过。T59、T60 的公开发行谓词已复核。",
+        "三档基线受限固定变更复用了相同宿主、Modbus 和 ThingsBoard 镜像、对端、工作簿及窗口。既有 22 轮候选和八轮补测逐轮复读，三档各五轮通过。10,000／1、100,000／1、100,000／100 的提交速率中位数分别为 81,150、711,500、714,200 点/秒，独立 MQTT 确认中位数分别为 8.10、7.15、716.35 变化点/秒，每窗替换中位数分别为 0、0、132。原 P00 配对 3、1、0 保留。单边补测相对吞吐不可比较，原有效对子集的比率单列。",
+        "零规则 100,000 和固定变更的原始采样源码分别为 d24e53382aaa21e5aee1c021c6767535173d070d6f79bb54fde824fffcf69bff 和 bbfc6ed8ae07020960b01481dd99ef57baaa61a329cf9ecfd072ee6b982a5d50。从原始工件复核已采样源码与 f96 仅有 vendor benchmark helper 的 CRLF／LF 差异，实际 Cargo 只编译该包的 lib.rs。源码原始摘要及产品身份继续分别记录。本机 Performance 正常入口用于复验其余同输入场景和整体验收。",
+        "正式 Performance 的零规则分项已原始复读，共 15 对同热状态。1,000 点吞吐保留 100.00%，入口 p99 2,744,583→3,840,458 ns，差值 1,095,875 ns，比值 1.399287。10,000 点吞吐保留 100.64%，入口 p99 4,019,917→4,559,875 ns，差值 539,958 ns，比值 1.134321。100,000 点吞吐保留 102.37%，入口 p99 852,292→1,243,084 ns，差值 390,792 ns，比值 1.458519。三档达吞吐硬条件，偏离 1.10 优化目标已登记。",
+        "正式 Performance 正常入口退出 0，10 类负载的原始观察与最终结果已验真。三档获准基线受限的固定变更各五轮冻结主仓通过，原 P00 有效配对数 3／1／0 和原失败全部保留。其余适用组合满足五对与吞吐硬条件。公开四包、原 OCI 摘要、双 Linux 四条匿名空缓存仓外路径均完成。"
       ]
     },
     {
@@ -2245,10 +2266,8 @@
         "performance": []
       },
       "retired_paths": [],
-      "remaining": [
-        "配置、Schema、HTTP 契约、架构和本机拒绝用例已通过。正式性能仍需完成固定 P00 的可比较配对。"
-      ],
-      "state": "active",
+      "remaining": [],
+      "state": "verified",
       "evidence": [
         "ng-gateway-xtask/src/main.rs",
         ".github/workflows/check-build.yml",
@@ -2259,7 +2278,11 @@
         "ng-gateway-xtask/policy/phase-01/fixture-cases.json",
         "ng-gateway-xtask/policy/phase-01/performance-workloads.json"
       ],
-      "receipts": []
+      "receipts": [],
+      "history": [
+        "配置、Schema、HTTP 契约、架构和本机拒绝用例已通过。正式性能仍需完成固定 P00 的可比较配对。",
+        "当前 Config、Schema、Contracts、System、Architecture 和 Performance 的实际绑定均通过。"
+      ]
     },
     "T58": {
       "owner": "P01.A2",
@@ -2309,10 +2332,8 @@
         "release": []
       },
       "retired_paths": [],
-      "remaining": [
-        "同源 Release、合法 Cargo 配置、UI 和本地运行已验证。正式性能仍有固定 P00 配对红单，公开四包与双 Linux 匿名验装待签收。"
-      ],
-      "state": "active",
+      "remaining": [],
+      "state": "verified",
       "evidence": [
         ".github/workflows/check-build.yml",
         "ng-gateway-xtask/policy/phase-01/config_check.py",
@@ -2320,7 +2341,11 @@
         "ng-gateway-xtask/policy/phase-01/performance-workloads.json",
         "deploy/sdk-release-and-platform-validation.md"
       ],
-      "receipts": []
+      "receipts": [],
+      "history": [
+        "冻结发行的四个公开包及双 Linux 匿名验装已验证。正式性能仍有三档受原 P00 限制，七个本机入口的当前完整摘要待签收。远端 CI 移交维护者。",
+        "当前 Config、System、Performance 与冻结四包和双 Linux 公开验装均通过。固定变更具名例外的原 P00 红单已保留。"
+      ]
     },
     "T60": {
       "owner": "P01.D3",
@@ -2347,10 +2372,8 @@
         "release": []
       },
       "retired_paths": [],
-      "remaining": [
-        "SQLite 物理池、排队和执行中的事务清退、原生任务联接等本机用例已通过。真实公开宿主的仓外验装与回退待签收。"
-      ],
-      "state": "active",
+      "remaining": [],
+      "state": "verified",
       "evidence": [
         "ng-gateway-xtask/policy/phase-01/system_verify.py",
         "ng-gateway-xtask/src/main.rs",
@@ -2358,7 +2381,11 @@
         "ng-gateway-xtask/policy/phase-01/system-current-cases.json",
         "deploy/sdk-release-and-platform-validation.md"
       ],
-      "receipts": []
+      "receipts": [],
+      "history": [
+        "冻结 f96e681e 的正常 System 已完整通过，包含排队和执行中的事务清退、原生任务联接及双 Linux 公开宿主的仓外安装、业务、同库重启和回退。冻结 Schema 的当前正常入口待复验。",
+        "冻结 f96e681e 的 Schema、System 和双 Linux 公开匿名验装均由实际入口复核通过。"
+      ]
     },
     "T65": {
       "owner": "P01.D2",
@@ -31837,6 +31864,7 @@
         "linux/amd64"
       ],
       "reference_image_identity": "immutable_oci_index_digest",
+      "frozen_commit": "f96e681e65d67238898affaa2caae858a83c048b",
       "anonymous_external_install": true
     },
     "product_version_contract": {

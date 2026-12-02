@@ -8,7 +8,7 @@
 
 ## 阶段内验证和发行
 
-七个正式入口、适用工程检查、普通开发 CI、合法 Cargo feature 和平台条件的静态分析、本机同源 SDK 与 C ABI、真实南北向插件安装及原库重启继续验收。保留所有本阶段业务不变量、失败恢复和完整的同机端到端配对性能矩阵。
+七个本机正式入口、适用工程检查、合法 Cargo feature 和平台条件的静态分析、本机同源 SDK 与 C ABI、真实南北向插件安装及原库重启继续验收。保留所有本阶段业务不变量、失败恢复和既定负载。三档原 P00 基线受限的固定变更按[当前退出标准](exit-criteria.md)验收，其他组合沿用原配对要求。按 2026-12-02 裁决，普通远端 GitHub CI 的后续处理和签收移交维护者。
 
 向 crates.io 正式发布 `ng-gateway-error`、`ng-gateway-models`、`ng-gateway-plugin-wire` 和 `ng-gateway-sdk` 的 `0.2.0` 四个包。Docker Hub 的独立 SDK 参考宿主镜像应交付同一 OCI index 下的 Linux ARM64 和 Linux AMD64 制品。验收按不可变 index digest 拉取并核对各架构制品，以公共匿名、空缓存的仓外工程构建独立南向和北向插件并实际安装到同源宿主。保留 V2 的发行资格、恢复和回退契约。双 Linux SDK 参考镜像的构建、拉取和消费由本段验收。
 

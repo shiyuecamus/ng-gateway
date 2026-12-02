@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 from fractions import Fraction
 from hashlib import sha256
+from math import isfinite
 import os
 from pathlib import Path
 import platform
@@ -11,8 +12,9 @@ import subprocess
 import sys
 
 from build_receipt import source_identity, toolchain, workspace_inputs
-from check import ROOT, digest, require
+from check import ROOT, digest, read_ledger, require
 from execution import save
+from frozen_product import verify_frozen_product
 from performance.dirty import verify_dirty
 from performance.mqtt_fanout import MAX_LANE_RECORDS, SCALED_LANE_RECORDS, SCALED_PENDING_PACKETS
 from performance.observe_delivery import (
@@ -30,6 +32,7 @@ from performance.stage_observer import baseline_sources, stage_baseline
 SCOPES = ("sparse_dirty", "fixed_dirty")
 DIRECTORY = "change-only"
 RECEIPT = "dirty-receipt.json"
+FIXED_REUSE_ENV = "NG_GATEWAY_P01_CURRENT_FIXED_OBSERVATIONS"
 OBSERVER = "ng-gateway-core/src/dirty_observation.rs"
 RELAY_SHAPE = {"destinations": 1, "slow_ack_delay_ms": 0}
 IMAGES = {"image": MODBUS_IMAGE, "thingsboard": THINGSBOARD}
@@ -48,6 +51,78 @@ def shapes(registry):
 
 def coordinate(shape):
     return f"{shape['scope']}-{shape['points']}-{shape['changed']}"
+
+
+def approved_baseline_limits(registry):
+    """Apply the three explicitly approved limits to the original product only."""
+    approval = registry.get("fixed_dirty_baseline_limits")
+    if approval is None:
+        return {}
+    expected = {(10_000, 1): 3, (100_000, 1): 1, (100_000, 100): 0}
+    rows = approval["coordinates"]
+    limits = {(row["points"], row["changed"]): row for row in rows}
+    require(len(rows) == len(limits) == len(expected)
+            and {key: row["original_valid_pairs"] for key, row in limits.items()} == expected
+            and all(row["original_failure"] for row in rows)
+            and approval["original_baseline_commit"] == registry["baseline_reference"]["gateway_commit"],
+            "The original fixed-change baseline limits differ from the approved coordinates")
+    for row in rows:
+        subset = row["original_pair_subset"]
+        require(subset.keys() == {"throughput_ratio", "confirmed_throughput_ratio"}
+                and (all(type(value) in (int, float) and isfinite(value) and value > 0 for value in subset.values())
+                     if row["original_valid_pairs"] else all(value is None for value in subset.values())),
+                "The original fixed-change subset has invalid throughput data")
+    commit = approval["frozen_candidate_commit"]
+    require(commit == read_ledger()["effective_scope"]["public_sdk_release"]["frozen_commit"],
+            "The fixed-change approval is for another frozen product")
+    verify_frozen_product(commit)
+    return limits
+
+
+def candidate_scope(shape, limit, rounds, minimum):
+    """Qualify a limited coordinate using only real candidate windows."""
+    valid = []
+    for sample in rounds:
+        actual = sample["results"]["candidate"]
+        if actual["state"] == "PASSED":
+            temperatures = [actual["resources"][edge]["thermal_state"] for edge in ("start", "end")]
+            if all(temperatures) and temperatures[0] == temperatures[1]:
+                valid.append(actual)
+    medians = None
+    if valid:
+        medians = {
+            "committed_points_per_second": float(median(
+                Fraction(row["accepted_points"] * 10**9, row["window_ns"]) for row in valid)),
+            "mqtt_confirmed_points_per_second": float(median(
+                Fraction(row["confirmed_dirty_points"] * 10**9, row["window_ns"]) for row in valid)),
+            "subsequent_value_replacements": median(len(row["superseded_ids"]) for row in valid),
+            "ending_rss_bytes": median(row["resources"]["end"]["rss_bytes"] for row in valid),
+            "ending_threads": median(row["resources"]["end"]["threads"] for row in valid),
+            "ending_file_descriptors": median(row["resources"]["end"]["open_file_descriptors"] for row in valid),
+        }
+    original_pairs = limit["original_valid_pairs"]
+    return {
+        **shape, "baseline_status": "limited", "original_valid_pairs": original_pairs,
+        "original_failure": limit["original_failure"], "thermally_matched_pairs": original_pairs,
+        "original_pair_subset": {"valid_pairs": original_pairs, **limit["original_pair_subset"]},
+        "throughput_ratio": None, "confirmed_throughput_ratio": None, "candidate_rounds": rounds,
+        "successful_candidate_rounds": len(valid), "candidate_medians": medians,
+        "complete": len(valid) == len(rounds) and len(valid) >= minimum,
+    }
+
+
+def paired_scope(shape, pairs, registry):
+    """Read the ordinary matched pair and independent MQTT throughput metrics."""
+    result = {**shape, **compare(pairs, registry["comparison"])}
+    matched = [pair for pair in pairs if pair["thermal_match"]]
+    confirmed = None
+    if matched:
+        rates = {role: median(Fraction(row["results"][role]["confirmed_dirty_points"],
+                                      row["results"][role]["window_ns"]) for row in matched)
+                 for role in ("baseline", "candidate")}
+        confirmed = float(rates["candidate"] / rates["baseline"])
+    result["confirmed_throughput_ratio"] = confirmed
+    return result
 
 
 def relay_shape(shape):
@@ -137,12 +212,14 @@ def observe_round(work, index, role, shape, recipe):
 def make_observations(work, index, registry, *, replay):
     """Observe every registered size independently and keep scheduled red pairs."""
     recipe = recipe_for(registry)
+    limits = approved_baseline_limits(registry)
     measurements, traces = [], set()
     previous_end = None
     for shape in index["shapes"]:
+        limit = limits.get((shape["points"], shape["changed"])) if shape["scope"] == "fixed_dirty" else None
         pairs = []
         for pair in range(1, index["pairs"] + 1):
-            order, results = execution_order(pair), {}
+            order, results = ["candidate"] if limit else execution_order(pair), {}
             for role in order:
                 folder = work / f"{coordinate(shape)}-{pair}-{role}"
                 try:
@@ -166,26 +243,27 @@ def make_observations(work, index, registry, *, replay):
                     actual = {"state": "FAILED", "detail": str(error).replace(str(work) + "/", "")}
                 results[role] = actual
                 if not replay:
-                    print(f"{coordinate(shape)} pair {pair} {role} {actual['state']} {actual.get('detail', '')}",
+                    label = "round" if limit else "pair"
+                    print(f"{coordinate(shape)} {label} {pair} {role} {actual['state']} {actual.get('detail', '')}",
                           file=sys.stderr, flush=True)
-            pairs.append({"pair": pair, "order": order, "results": results})
+            pairs.append({"round" if limit else "pair": pair, "order": order, "results": results})
             if any(result["state"] != "PASSED" for result in results.values()):
                 break
-        result = {**shape, **compare(pairs, registry["comparison"])}
-        matched = [pair for pair in pairs if pair["thermal_match"]]
-        confirmed = None
-        if matched:
-            rates = {role: median(Fraction(row["results"][role]["confirmed_dirty_points"],
-                                          row["results"][role]["window_ns"]) for row in matched)
-                     for role in ("baseline", "candidate")}
-            confirmed = float(rates["candidate"] / rates["baseline"])
-        result["confirmed_throughput_ratio"] = confirmed
-        measurements.append(result)
+        if limit:
+            measurements.append(candidate_scope(shape, limit, pairs, registry["comparison"]["minimum_pairs"]))
+            continue
+        measurements.append(paired_scope(shape, pairs, registry))
         if not replay and shape == index["shapes"][0] and len(pairs) == 1 and any(
             side["state"] != "PASSED" for side in pairs[-1]["results"].values()
         ):
             break
     return measurements
+
+
+def complete_observation(row, count):
+    rounds = row["candidate_rounds"] if row.get("baseline_status") == "limited" else row["pairs"]
+    return (row["complete"] and len(rounds) == count
+            and all(outcome["state"] == "PASSED" for sample in rounds for outcome in sample["results"].values()))
 
 
 def summary(index, observations, registry):
@@ -198,9 +276,7 @@ def summary(index, observations, registry):
         "products": {role: {name: part["sha256"] for name, part in refs.items()}
                      for role, refs in index["products"].items()},
         "complete": (index["shapes"] == shapes(registry) and len(observations) == len(index["shapes"])
-                     and all(row["complete"] and len(row["pairs"]) == index["pairs"]
-                             and all(outcome["state"] == "PASSED" for pair in row["pairs"]
-                                     for outcome in pair["results"].values()) for row in observations)),
+                     and all(complete_observation(row, index["pairs"]) for row in observations)),
     }
 
 
@@ -208,7 +284,9 @@ def verify_dirty_pairs(receipt, registry, sources):
     """Recompute all registered dirty coordinates on the same frozen host and image pairs."""
     work = inside(receipt.parent / DIRECTORY)
     index = read_receipt(receipt)
-    requested = shapes(registry)
+    all_shapes = shapes(registry)
+    retained = index.get("retained_fixed")
+    requested = [shape for shape in all_shapes if shape["scope"] == "sparse_dirty"] if retained else all_shapes
     require(index["schema_version"] == 1 and index["shapes"] == requested and index["broker"] == MOSQUITTO
             and type(index["pairs"]) is int and index["pairs"] >= registry["comparison"]["minimum_pairs"]
             and index["machine"] == platform.machine() and index["compiler"] == toolchain()
@@ -240,7 +318,19 @@ def verify_dirty_pairs(receipt, registry, sources):
     compare_builds(configurations, registry)
     require(index["cargo_events_sha256"] == {role: digest(work / f"{role}-build" / "cargo.jsonl") for role in products},
             "The actual Cargo dirty-workload build events changed")
-    return summary(index, make_observations(work, index, registry, replay=True), registry)
+    observations = make_observations(work, index, registry, replay=True)
+    if not retained:
+        return summary(index, observations, registry)
+    from performance.frozen_observations import replay_fixed
+
+    fixed = replay_fixed(retained, registry)
+    combined = [*observations, *fixed["observations"]]
+    result = summary({**index, "shapes": all_shapes}, combined, registry)
+    result["retained_fixed_sampling"] = fixed["sampling"]
+    result["retained_fixed_products"] = {
+        role: {name: part["sha256"] for name, part in refs.items()} for role, refs in fixed["products"].items()
+    }
+    return result
 
 
 def paired_dirty(work, registry, peer, validator, *, selected=None):

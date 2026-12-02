@@ -365,15 +365,17 @@ def compact_performance(report):
     for name in ("scales", "observations"):
         if name in report:
             compact[name] = [compact_performance(row) for row in report[name]]
-    if "pairs" in report:
-        compact["pairs"] = []
-        for pair in report["pairs"]:
-            row = dict(pair)
+    for field in ("pairs", "candidate_rounds"):
+        if field not in report:
+            continue
+        compact[field] = []
+        for sample in report[field]:
+            row = dict(sample)
             for name in ("results", "measured"):
                 if name in row:
                     row[name] = {role: {key: outcome[key] for key in ("state", "exit_code", "detail")
                                         if key in outcome} for role, outcome in row[name].items()}
-            compact["pairs"].append(row)
+            compact[field].append(row)
     return compact
 
 

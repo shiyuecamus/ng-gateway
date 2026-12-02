@@ -182,13 +182,25 @@ def summarize(command, output, common):
                                for row in monitor["scales"]],
                 }
             if gate == "performance" and (dirty := payload.get("dirty")) is not None:
+                fields = ("scope", "points", "changed", "thermally_matched_pairs", "throughput_ratio",
+                          "confirmed_throughput_ratio", "complete")
+                limited_fields = ("baseline_status", "successful_candidate_rounds", "candidate_medians",
+                                  "original_valid_pairs", "original_failure", "original_failed_rounds",
+                                  "original_pair_subset")
+                scales = []
+                for row in dirty["observations"]:
+                    scaled = {key: row[key] for key in fields}
+                    if row.get("baseline_status") == "limited":
+                        scaled.update({key: row[key] for key in limited_fields if key in row})
+                    scales.append(scaled)
                 observed["dirty"] = {
                     "source_sha256": dirty["source_sha256"],
                     "complete": dirty["complete"],
-                    "scales": [{key: row[key] for key in ("scope", "points", "changed", "thermally_matched_pairs",
-                                                         "throughput_ratio", "confirmed_throughput_ratio", "complete")}
-                               for row in dirty["observations"]],
+                    "scales": scales,
                 }
+                if "retained_fixed_sampling" in dirty:
+                    observed["dirty"]["retained_fixed_sampling"] = dirty["retained_fixed_sampling"]
+                    observed["dirty"]["retained_fixed_products"] = dirty["retained_fixed_products"]
             if gate == "performance":
                 for name in ("snapshot", "native_abi"):
                     if (measurement := payload.get(name)) is not None:
@@ -499,7 +511,7 @@ def capture():
                 os.environ[key] = value
 
 
-def verify_structure(result, current):
+def verify_structure(result, current, *, commands=PLAN_COMMANDS):
     """Validate source and command identities in the retained summary without raw artifacts."""
     require(not result.get("input_changes"),
             "Phase-01 inputs changed during the recorded run: " + ", ".join(result.get("input_changes", ())))
@@ -508,7 +520,14 @@ def verify_structure(result, current):
             "Current result summary is from different source or toolchain inputs")
     release = result["release"]
     rows = result["commands"]
-    exact_keys((row["command"] for row in rows), PLAN_COMMANDS, "current command result set")
+    exact_keys((row["command"] for row in rows), commands, "current command result set")
+    frozen = result.get("frozen_nonperformance")
+    if frozen is not None:
+        from public_release import publication_commit
+
+        require(frozen["commit"] == publication_commit() and
+                all(SHA256.fullmatch(frozen[field]) for field in ("source_sha256", "verification_inputs_sha256")),
+                "The retained non-performance evidence is for another product or verification identity")
     require(release["source_sha256"] == current["source_sha256"], "Current shared Release uses different source inputs")
     if release.get("state") == "UNVERIFIED":
         require(release["cargo_events_sha256"] is None and release["detail"]
@@ -536,6 +555,49 @@ def verify_structure(result, current):
                        f"{gate} verified invariants")
 
 
+def combine_frozen_local(frozen, frozen_identity, local, system_log, publication, performance, current):
+    """Assemble the normal outcomes from the same product and the current Performance decision."""
+    from public_release import publication_commit, verify_publication
+    from system_verify import registered_cases
+
+    commands = PLAN_COMMANDS - {COMMANDS_BY_GATE["system"], COMMANDS_BY_GATE["performance"]}
+    verify_structure(frozen, frozen_identity, commands=commands)
+    recorded = {row["command"]: row for row in frozen["commands"]}
+    retained = {COMMANDS_BY_GATE[name] for name in ("config", "schema")
+                if recorded[COMMANDS_BY_GATE[name]]["coverage"] == "complete"}
+    verify_structure(local, current, commands=commands - retained)
+    commit = publication_commit()
+    records = [json.loads(line) for line in system_log.read_text().splitlines() if line.startswith("{")]
+    (system,) = [record for record in records if record.get("phase") == "P01"]
+    require(system["state"] == "PASSED" and system["exit_code"] == 0 and system["coverage"] == "complete"
+            and system["scope"] == "current_registered_baseline_cases"
+            and system["passed"] == len(registered_cases())
+            and system["missing_source_scenarios"] == [] and system["invariants_outside_registry"] == []
+            and system["failed_cases"] == {} and all(not system[key] for key in (
+                "environment_stop", "runner_error",
+            )), "The frozen System input is not a completed normal command")
+    abi = system["native_abi_layout"]
+    require(abi["structures"] > 0 and abi["field_offsets"] > 0 and SHA256.fullmatch(abi["cargo_events_sha256"]),
+            "The frozen System outcome lacks the actual C and Rust layout")
+    verify_publication(publication, frozen_identity["source_sha256"])
+    system_row = {
+        "command": COMMANDS_BY_GATE["system"], "state": "PASSED", "exit_code": system["exit_code"],
+        "worker_exit": 0, "scope": system["scope"], "coverage": system["coverage"],
+        "report_sha256": digest(system_log), "native_abi_layout": abi, "publication": publication,
+        "claims": {"sources": sorted(source_claims("system")), "rules": [], "invariants": sorted(PLAN_INVARIANTS)},
+    }
+    rows = {row["command"]: row for row in (*local["commands"], system_row, performance)}
+    rows.update({name: recorded[name] for name in retained})
+    result = {
+        **local, **current, "commands": [rows[name] for name in COMMANDS_BY_GATE.values()],
+        "frozen_nonperformance": {"commit": commit, **{key: frozen_identity[key] for key in (
+            "source_sha256", "verification_inputs_sha256",
+        )}, "retained_commands": sorted({system_row["command"], *retained})},
+    }
+    verify_structure(result, current)
+    return result
+
+
 def require_complete_commands(result):
     require(not result.get("input_changes"),
             "Phase-01 inputs changed during the recorded run: " + ", ".join(result.get("input_changes", ())))
@@ -545,6 +607,27 @@ def require_complete_commands(result):
     remaining = [f"{row['command']} (exit {row['exit_code']})"
                  for row in result["commands"] if row["coverage"] != "complete"]
     require(not remaining, "Current commands are incomplete: " + ", ".join(remaining))
+    from performance.observe_dirty import approved_baseline_limits
+    from performance.observe_zero_rules import REGISTRY
+
+    measurement_policy = read(REGISTRY)
+    limits = approved_baseline_limits(measurement_policy)
+    if limits:
+        performance = next(row for row in result["commands"] if row["command"] == COMMANDS_BY_GATE["performance"])
+        scales = performance.get("dirty", {}).get("scales")
+        require(isinstance(scales, list), "The performance result lacks actual fixed-change outcomes")
+        limited = [row for row in scales if row.get("baseline_status") == "limited"]
+        exact_keys(((row["points"], row["changed"]) for row in limited), limits.keys(), "limited fixed-change results")
+        for row in limited:
+            limit = limits[row["points"], row["changed"]]
+            pairs = limit["original_valid_pairs"]
+            require(row["scope"] == "fixed_dirty" and row["complete"] is True
+                    and row["successful_candidate_rounds"] >= measurement_policy["comparison"]["minimum_pairs"]
+                    and row["candidate_medians"] and row["original_valid_pairs"] == pairs
+                    and row["thermally_matched_pairs"] == pairs and row["original_failure"] == limit["original_failure"]
+                    and row["original_pair_subset"] == {"valid_pairs": pairs, **limit["original_pair_subset"]}
+                    and row["throughput_ratio"] is None and row["confirmed_throughput_ratio"] is None,
+                    "An approved fixed-change exception lacks its actual candidate or historical result")
     totals = release.get("tests", {})
     require(totals.get("suites", 0) > 0 and totals.get("passed", 0) > 0 and totals.get("failed") == 0,
             "Current Release lacks its successful workspace test results")
@@ -584,7 +667,9 @@ def verify(*, required=False):
         from public_release import verify_publication
 
         system = next(row for row in result["commands"] if row["command"] == COMMANDS_BY_GATE["system"])
-        release_sources = verify_publication(system.get("publication"), current["source_sha256"])
+        frozen = result.get("frozen_nonperformance")
+        source = result["release"]["source_sha256"] if frozen is None else frozen["source_sha256"]
+        release_sources = verify_publication(system.get("publication"), source)
         sources = {identity for row in result["commands"] for identity in row["claims"]["sources"]}
         exact_keys(sources | release_sources, PLAN_SOURCE_ITEMS, "verified Phase-01 source items")
     return result

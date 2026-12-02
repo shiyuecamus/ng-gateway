@@ -357,7 +357,8 @@ class CommandReceipt(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lacks a verified successful result"):
             verify_structure(summary, source)
 
-    def test_completion_requires_current_clippy_and_embedded_ui(self):
+    @patch("performance.observe_dirty.approved_baseline_limits", return_value={})
+    def test_completion_requires_current_clippy_and_embedded_ui(self, _limits):
         sha = "b" * 64
         checkout = "a" * 40
         result = {
@@ -379,6 +380,15 @@ class CommandReceipt(unittest.TestCase):
         result["cargo_profiles"]["profiles"].pop("bench_opcua")
         with self.assertRaisesRegex(ValueError, "four strict Clippy"):
             require_complete_commands(result)
+
+    def test_completion_rejects_a_missing_approved_fixed_change_result(self):
+        result = {
+            "release": {"exit_code": 0},
+            "commands": [{"command": name, "coverage": "complete"} for name in COMMANDS_BY_GATE.values()],
+        }
+        with patch("performance.observe_dirty.approved_baseline_limits", return_value={(10_000, 1): {}}):
+            with self.assertRaisesRegex(ValueError, "lacks actual fixed-change outcomes"):
+                require_complete_commands(result)
 
     def test_capture_writes_all_commands_into_the_current_summary(self):
         current = {"source_sha256": "a" * 64, "toolchain": "fixture", "source_bindings_sha256": "b" * 64}
@@ -777,7 +787,7 @@ class PublicSdkRelease(unittest.TestCase):
                         env["NG_GATEWAY_P01_SDK_PACKAGES"] = str(override)
                     cache = [ValueError("Archived from an earlier checkout"), checksums] if stale else [checksums]
                     with (patch.dict(os.environ, env, clear=True),
-                          patch("system_verify.frozen_commit", return_value=commit),
+                            patch("system_verify.publication_commit", return_value=commit),
                           patch("system_verify.package_checksums", side_effect=cache) as read,
                           patch("system_verify.run_recorded", return_value=(0, None)) as cargo,
                           patch("system_verify.check_public_crates", side_effect=ValueError("fixture stops before lookup"))

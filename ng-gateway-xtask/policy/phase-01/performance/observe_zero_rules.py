@@ -36,6 +36,7 @@ REGISTRY = BENCHMARK.parents[1] / "performance-workloads.json"
 SCOPE = "zero_rules"
 DIRECTORY = "zero-rules"
 RECEIPT = "zero-rules-receipt.json"
+ZERO_REUSE_ENV = "NG_GATEWAY_P01_CURRENT_ZERO_100000"
 SCALES = (1000, 10_000, 100_000)
 PEER_ENV = "NG_GATEWAY_P01_MODBUS_REFERENCE_PEER"
 VALIDATOR_ENV = "NG__GENERAL__ENGINEERING__VALIDATOR_PATH"
@@ -511,6 +512,17 @@ def registered_scales(policy):
     return requested
 
 
+def selected_scales(policy, points):
+    """Select registered coordinates while preserving their actual order."""
+    registered = registered_scales(policy)
+    if points is None:
+        return registered
+    selected = (points,) if type(points) is int else tuple(points)
+    require(selected and selected == tuple(count for count in registered if count in selected),
+            "Invalid zero-rule comparison selection")
+    return selected
+
+
 def baseline_role(policy, points):
     """Use the cancellation repair only for the registered affected scale."""
     repair = policy["baseline_reference"]["zero_rules_cancellation_repair"]
@@ -562,21 +574,22 @@ def check_profiles(baseline, candidate, policy):
             "Zero-rule roles used a different Release profile or unregistered observation feature")
 
 
-def verify_zero_rules(receipt, policy, sources, *, points=None):
-    """Independently replay all original scaled runs and their actual Release builds."""
+def read_zero_index(receipt, policy, points):
+    """Read the exact requested observation roster and its original environment."""
     work = inside(receipt.parent / DIRECTORY)
     index = read_receipt(receipt)
-    registered = registered_scales(policy)
-    expected = list(registered) if points is None else [points]
-    require(set(expected) <= set(registered) and index["schema_version"] == 2 and index["scales"] == expected
+    expected = list(selected_scales(policy, points))
+    require(index["schema_version"] == 2 and index["scales"] == expected
             and type(index["pairs"]) is int and index["pairs"] >= policy["comparison"]["minimum_pairs"]
             and index["machine"] == platform.machine() and index["compiler"] == toolchain(),
             "Zero-rule comparison lacks all registered scales, pairs, machine or toolchain")
+    return work, index
+
+
+def replay_zero_index(work, index, policy):
+    """Replay the actual builds and physical observations in the original roster."""
     local = index["inputs_sha256"]
-    require({path.relative_to(ROOT).as_posix() for path in observer_inputs(policy)} <= local.keys()
-            and set(local) <= sources.keys() and all(sources[path] == value for path, value in local.items())
-            and source_identity(local) == index["source_sha256"]["candidate"],
-            "The measured source differs from the current zero-rule workload")
+    require(source_identity(local) == index["source_sha256"]["candidate"], "The recorded zero-rule source changed")
     baselines = {baseline_role(policy, points) for points in index["scales"]}
     roles = baselines | {"candidate"}
     require(index["products"].keys() == index["source_sha256"].keys() == roles,
@@ -608,11 +621,40 @@ def verify_zero_rules(receipt, policy, sources, *, points=None):
     return summary(index, policy, compare_scales(work, policy, index, replay=True))
 
 
+def verify_zero_rules(receipt, policy, sources, *, points=None):
+    """Independently replay current scales and an eligible retained 100,000-point scope."""
+    retained = read_receipt(receipt).get("retained_100000")
+    require(not retained or points is None, "A retained zero-rule scope may only supplement the complete roster")
+    work, index = read_zero_index(receipt, policy, (1000, 10_000) if retained else points)
+    local = index["inputs_sha256"]
+    require({path.relative_to(ROOT).as_posix() for path in observer_inputs(policy)} <= local.keys()
+            and set(local) <= sources.keys() and all(sources[path] == value for path, value in local.items()),
+            "The measured source differs from the current zero-rule workload")
+    result = replay_zero_index(work, index, policy)
+    if not retained:
+        return result
+    from performance.frozen_observations import replay_large_zero_scale
+
+    prior = replay_large_zero_scale(retained, policy)
+    result["scales"].extend(prior["measurement"]["scales"])
+    result["retained_100000"] = {
+        **prior["sampling"], "roles": prior["measurement"]["roles"],
+        "cargo_events_sha256": prior["measurement"]["cargo_events_sha256"],
+    }
+    limits = policy["comparison"]
+    result["complete"] = (
+        tuple(scale["points"] for scale in result["scales"]) == registered_scales(policy)
+        and all(scale["thermally_matched_pairs"] >= limits["minimum_pairs"]
+                and scale["comparison"]["meets_minimum_throughput"] is True for scale in result["scales"])
+    )
+    result["formal_pairs"] += prior["measurement"]["formal_pairs"]
+    return result
+
+
 def paired_observations(work, policy, modbus_peer, validator, points, pair_count):
     """Build and measure using the current workspace and the approved Git baseline."""
-    registered = registered_scales(policy)
-    selected = registered if points is None else (points,)
-    require(set(selected) <= set(registered) and pair_count > 0, "Invalid zero-rule comparison selection")
+    selected = selected_scales(policy, points)
+    require(pair_count > 0, "Invalid zero-rule comparison selection")
     require(all(path.is_file() and os.access(path, os.X_OK) for path in (modbus_peer, validator)),
             "Zero-rule comparison needs the independent Modbus peer and XML validator")
     work.mkdir(exist_ok=True)
