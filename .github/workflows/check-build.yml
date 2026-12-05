@@ -287,7 +287,7 @@ jobs:
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
           pnpm --dir ng-gateway-ui run postinstall
           pnpm --dir ng-gateway-ui/apps/web-antd run typecheck
-          pnpm --dir ng-gateway-ui/apps/web-antd run build
+          pnpm --dir ng-gateway-ui run build:antd
           store="$CARGO_TARGET_DIR/phase-01-ui"
           cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir "$store"
           cargo xtask verify-ui --dir "$store"
